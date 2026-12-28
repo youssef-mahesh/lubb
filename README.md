@@ -31,7 +31,9 @@ OVMF firmware. The emulator dominates the boot number: firmware alone is about
 | Frame time, steady state | 9.7 to 12.8 ms |
 | Frame rate | 62.5 fps, from a 16 ms frame target |
 | Damaged area, typical frame | about 135,000 px in 4 regions |
-| Host tests | 14 in the tree, plus 63 in the memory crate (not yet wired) |
+| Timer | 1000 Hz, calibrated against the TSC at 62,620,740 counts a second |
+| Input cost per frame | 0 us typical, 11 us worst, measured inside the input service |
+| Host tests | 14 in the tree, plus 65 in the memory crate |
 
 - **Boot.** Limine hands over the framebuffer and the memory map. x86_64, UEFI
   only, no BIOS path.
@@ -41,9 +43,16 @@ OVMF firmware. The emulator dominates the boot number: firmware alone is about
 - **Glass.** Each panel is a sheet over the scene behind it: blurred, tinted and
   refracted at the bevel, with a shadow under it. The scene is ridges in mist
   with one soft light.
-- **Input.** PS/2 keyboard and mouse, polled by the kernel: modifiers, arrows,
-  enter, escape, and enough layout to type a command. A compositor-drawn
-  pointer that moves without a frame of lag.
+- **Interrupts.** The legacy 8259 pair is masked and the local APIC runs the
+  machine: one IOAPIC found through the firmware's own MADT, the keyboard on
+  IRQ1 and the mouse on IRQ12, both routed to their own vectors. The APIC timer
+  is calibrated against the TSC at 1000 Hz and drives a tick counter the frame
+  loop reads. There is no polling path left: the controller raises a line and
+  the handler drains it, so the input the frame loop takes costs 0 us in the
+  common case and 11 us at worst.
+- **Input.** PS/2 keyboard and mouse on interrupts: modifiers, arrows, enter,
+  escape, and enough layout to type a command. A compositor-drawn pointer that
+  moves without a frame of lag.
 - **Interaction.** Rail items highlight on hover and switch the main panel.
   ctrl-k focuses the command bar. Typing appears. `grid` draws the layout grid;
   `overview`, `system`, `input` and `power` switch the panel. Everything that
@@ -59,10 +68,15 @@ OVMF firmware. The emulator dominates the boot number: firmware alone is about
 - **The frame loop.** Damage rectangles, not full repaints. Each frame reports
   its own cost and its damaged-region count on screen, where it can be checked
   against the table above.
+- **No before-and-after for the input cost.** The polling path was deleted
+  rather than disabled, so there is no version of this kernel that takes input
+  the old way and no honest pair of numbers to compare. What is measured is the
+  queue drain itself, and the fact that the frame loop no longer calls into the
+  controller at all.
 
 ## What does not work yet
 
-Phase 1 of 9. This is a preview, not a system to use.
+Phase 3 of 9. This is a preview, not a system to use.
 
 - **No user mode, no syscalls, no program loader.** Nothing runs on Lubb except
   the desktop compiled into the image.
@@ -167,10 +181,12 @@ the default. The scene behind the glass is in the same file.
 1. **The kernel and the desktop** - boot, framebuffer, the kit, four zones. This
    repository today. *Done.*
 2. **Failure and memory** - the fault screen, the physical frame allocator,
-   4-level paging, the heap, guard pages. *In progress: the fault screen is
-   done, the memory crate is written and tested but not yet wired.*
+   4-level paging, the heap, guard pages. *Done, except guard pages: the kernel
+   builds and walks its own tables at boot and the buffers come from a heap.*
 3. **CPU and time** - GDT and IDT, APICs, syscall entry, TSC and HPET, the timer
-   queue, preemption.
+   queue, preemption. *Done, except syscall entry, the timer queue and
+   preemption: the IDT is split between exceptions and interrupts, the APIC
+   pair runs the machine, and the timer ticks at 1000 Hz.*
 4. **Processes** - threads, a scheduler, context switch, ring 3, a program
    loader.
 5. **Communication** - message passing, shared memory, pipes, capability
