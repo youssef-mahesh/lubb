@@ -368,7 +368,11 @@ A window's backdrop is its own buffer, taken from the composited frame at the mo
 
 G11c. **The rim is a distance ramp, not an outline.** For each pixel inside the surface, take the signed distance to the edge; the rim is a ramp over the first three pixels of it, so its strength is a function of depth and nothing else. Colour it from the distance field's own gradient - the outward normal - against the light: the lit side is the surface's own colour brightened, the unlit side is the surface's own colour. The straight runs and the arcs are then one expression, a corner cannot break, and no stub can exist.
 
-Walking the outline produced all three failures at once: a one-pixel stroke of (151,144,143) on a fill of (71,38,35), neutral grey on a warm surface; a dimmer arc with a tick sticking out where it met the straight edge; and the wrong edges lit, because the walk had no normal. Measured after: the left edge 140,75,69 at the edge falling to 71,38,35 over three pixels, the bottom 76,48,50 falling to 59,39,40, the top and right carrying no rim at all - which is what a light below and to the left gives.
+Walking the outline produced all three failures at once: a one-pixel stroke of (151,144,143) on a fill of (71,38,35), neutral grey on a warm surface; a dimmer arc with a tick sticking out where it met the straight edge; and the wrong edges lit, because the walk had no normal. Measured after: the left edge 140,75,69 at the edge falling to 71,38,35 over three pixels, the bottom 76,48,50 falling to 59,39,40 - a light below and to the left.
+
+**The unlit side is a floor, not nothing.** A pane in a lit room has an edge on its shadow side too: darker than the fill, and a touch more saturated, because the light that passes through glass and bends leaves the shadow edge carrying the colour. Without it the boundary dissolves into whatever the surface sits on and the surface stops reading as an object, however good its gradient is. Measured: the top edge 61,34,31 against a fill of 66,38,35, ramping back to the fill over three pixels; the right edge 45,36,38 against 50,41,45. Both are the same ramp as the lit side, one more term in the same expression.
+
+**The gain is a function of the size.** A small surface has less rim to carry its edge, so it gains more per pixel; a large one gains less. The constant is anchored per 280 pixels of short side and clamped, the way the face's falloff is a function of the rectangle, so a future window does not arrive looking wrong because nobody retuned a number.
 
 ## 8 Current deviations
 
