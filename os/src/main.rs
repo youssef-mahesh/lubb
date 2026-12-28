@@ -76,6 +76,11 @@ struct Buffers {
     canvas: Canvas,
     window: Canvas,
     window_shadow: &'static mut [u8],
+    /// The frame under the window, downsampled by four and blurred. A window
+    /// samples what is behind it, and what is behind it is the composited
+    /// frame, so this is a copy of that frame taken before the window is
+    /// painted - the window is not in its own backdrop.
+    window_backdrop: &'static mut [u32],
     panels: [GlassBuffers; 4],
 }
 
@@ -132,9 +137,16 @@ const fn panel_shadow(rect: Rect) -> usize {
 
 /// Exactly what `buffers` asks for, so a short heap is caught at claim time
 /// rather than half-way through the first frame.
+/// How much smaller than the window the backdrop is kept: four to one, the same
+/// downsample the panels use, so a blur radius means the same thing on both.
+const WINDOW_DOWN: usize = 4;
+const WINDOW_SMALL_W: usize = WINDOW_WIDTH / WINDOW_DOWN;
+const WINDOW_SMALL_H: usize = WINDOW_HEIGHT / WINDOW_DOWN;
+
 const fn heap_bytes() -> usize {
     let words = SCREEN_WIDTH * SCREEN_HEIGHT * 2
         + WINDOW_WIDTH * WINDOW_HEIGHT
+        + WINDOW_SMALL_W * WINDOW_SMALL_H
         + panel_words(RAIL_RECT)
         + panel_words(MAIN_RECT)
         + panel_words(RIGHT_RECT)
@@ -165,6 +177,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     let canvas = make_canvas(heap, SCREEN_WIDTH, SCREEN_HEIGHT)?;
     let window = make_canvas(heap, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     let window_shadow = heap.bytes(shadow_pixels(WINDOW_RECT), 1).ok_or(short)?;
+    let window_backdrop = heap.words(WINDOW_SMALL_W * WINDOW_SMALL_H).ok_or(short)?;
     let panels = [
         panel(heap, RAIL_RECT)?,
         panel(heap, MAIN_RECT)?,
@@ -176,6 +189,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
         canvas,
         window,
         window_shadow,
+        window_backdrop,
         panels,
     })
 }
@@ -589,6 +603,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         canvas,
         window,
         window_shadow,
+        window_backdrop,
         panels: [rail, main_panel, right_panel, bar],
     } = match buffers(&mut heap) {
         Ok(buffers) => buffers,
@@ -655,6 +670,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         compositor.paint_shadows(&layers);
     }
 
+    // The window samples the frame, so the frame has to exist first. This
+    // composites the desktop - the scene, the panels, their shadows and their
+    // rims - to the screen once, before the window is added. The window is
+    // painted after this and is therefore not in its own backdrop, and the
+    // window's shadow goes in with the window, not before this, so that the
+    // blur sees the frame without either of them.
+    {
+        let layers = desktop.layers();
+        let mut whole = Damage::new();
+        whole.add_all();
+        compositor.present(
+            screen,
+            &mut whole,
+            &layers,
+            &mut |surface, region| desktop.paint(surface, region),
+            &mut |surface, region| desktop.paint_overlay(surface, region),
+        );
+    }
+
     // The second window. Its canvas is its own size, and it is painted once
     // into that canvas; the compositor puts it where its rectangle says.
     {
@@ -702,12 +736,24 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 .push_str(", a surface above the stack\n");
             boot::debug_print(line.as_str());
         }
+        // The backdrop the face derives from: the frame under this rect,
+        // downsampled and blurred. Its origin is the window's, so the face
+        // samples it where it sits and the whole of it is behind the glass.
+        let backdrop = unsafe {
+            Surface::from_buffer(
+                window_backdrop.as_mut_ptr(),
+                WINDOW_SMALL_W,
+                WINDOW_SMALL_H,
+                format,
+            )
+        };
+        compositor.window_backdrop(screen, rect, &backdrop);
         desktop::paint_window(
             &surface,
             Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
             WINDOW_RADIUS,
-            compositor.backdrop(),
-            (WINDOW_X, WINDOW_Y),
+            &backdrop,
+            (0, 0),
             raised,
         );
         // The window's own shadow, built from the window's own silhouette in
