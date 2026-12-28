@@ -379,6 +379,13 @@ G11d. **The corner composite.** A rounded surface is not a rectangle, and its la
 
 The test is the one this guide keeps returning to: at a corner, the pixel just outside the rounded edge must equal the scene's own value there, to the level. Measured after the fix on the overview panel's top-left: 12,10,20 at (112,24) and 9,7,17 at (113,25), against the scene's 15,13,24 just outside. Before: 0,0,0.
 
+
+G11e. **Elevation carries the separation, not the rim.** A window whose face is derived from the panel under it through the same function, then lifted by three percent, comes out the same value as that panel - measured 72,38,34 on the panel against 71,38,35 on the window at y=450. Two planes at different heights cannot be the same colour, and when they are, the only thing telling the eye there are two objects is the rim, which is why the rim had to shout and why the result reads as a frame inside a frame.
+
+`SURFACE_ABOVE` is a real lift, sized to the shadow it casts. At white 0x13 over the face the window reads 98,81,79 against the panel's 71,41,34 - a delta of 27, 40 and 45 levels, visible with the rim off. The rim then goes quiet on both surfaces: the same ramp, the same coverage, the same light, one rule for every surface in the system, differing only in elevation and size.
+
+Known weakness: a white lift costs chroma in proportion to how far it lifts, so the window's warm face goes grey as it rises. A multiplicative lift holds the hue; it is the next thing to try if the grey reads wrong.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
