@@ -7,6 +7,8 @@ and it is not a Linux distribution.**
 "Lubb" means the core of a thing. The name belongs to the kernel; the system
 that will sit on top of it does not have a name yet.
 
+![The desktop, running on the kernel's own page tables](docs/screenshots/lubb-desktop.png)
+
 ## Why
 
 Everything here is built around one rule: nothing exists without a need. A
@@ -23,8 +25,8 @@ OVMF firmware. The emulator dominates the boot number: firmware alone is about
 
 | | |
 | --- | --- |
-| Power-on to first frame | 5376 ms (firmware 3998, bootloader 294, kernel 1072) |
-| Kernel entry to first frame | 1072 ms |
+| Power-on to first frame | 5468 to 5693 ms across runs (firmware about 3.9 s of it) |
+| Kernel entry to first frame | 1192 to 1283 ms |
 | Frame time, steady state | 9.7 to 12.8 ms |
 | Frame rate | 62.5 fps, from a 16 ms frame target |
 | Damaged area, typical frame | about 135,000 px in 4 regions |
@@ -93,9 +95,30 @@ Phase 3 of 9. This is a preview, not a system to use.
 - **The desktop is an example consumer in this repository.** It is not part of
   the kernel and will move to its own repository.
 
-<!-- TODO(video): add the line pointing at docs/video/lubb-desktop.mp4 once the
-recording is final. It is left out here on purpose: the frame loop changes next,
-so the recording would be replaced. -->
+## What it looks like
+
+![The performance panel](docs/screenshots/lubb-panel.png)
+
+The right panel, at full size: frame time, the interval it targets, the damaged
+region count and area, frames drawn, timer ticks, interrupts taken, and the
+frame allocator's counters. Ticks and interrupts are separate numbers on
+purpose - equal means no device has interrupted, a ticks count that stops
+moving means the timer has died.
+
+![The fault screen](docs/screenshots/lubb-fault-tables.png)
+
+The fault screen, after a deliberate read of an address nothing maps. Exception,
+vector, error code, faulting address, instruction pointer, stack pointer, all
+fifteen registers, and the last stage the kernel said it was in. It carries its
+own 5x7 bitmap font, because a fault path must not depend on the render stack
+that may have caused it.
+
+[The desktop running, 6.8 seconds](docs/video/lubb-desktop.mp4) - recorded from
+QEMU at 1280x800, 44 fps.
+
+The component gallery is in [gallery/](gallery/): every widget, every state,
+rendered on the host by `cargo run --release --target x86_64-unknown-linux-gnu
+--bin gallery`.
 
 ## Build and run
 
