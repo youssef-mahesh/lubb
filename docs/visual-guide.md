@@ -233,3 +233,5 @@ Where the tree does not yet follow this guide. Each is a decision for him, not a
 7. `Glass::rebuild` captures the backdrop from the screen buffer, correct only while panels do not overlap. G6 makes that a rule; nothing enforces it yet.
 8. `tokens::glass::IOR` is not an index of refraction: the shift is `max_shift * (IOR - 100) / 50`, so 150 is a gain of exactly 1.0 and 100 switches the bevel off. Treat it as a gain or rename it, but do not compute Snell with it.
 9. `RIM` is the peak colour at grazing incidence; the effective alpha over most of the band is far lower, which is why the measured rim is +7 levels rather than +82. Check 11 keeps it visible.
+
+10. The resolver exists - `kit/src/material.rs`, seven requests, six realisations, nine reasons, one host test per reason - but no painter calls it yet, so G13 is still violated everywhere. The window surface is its first caller, in the commit after this one.
