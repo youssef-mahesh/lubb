@@ -411,6 +411,11 @@ The backdrop is kept 22 pixels outside each panel, so the sample has room: the m
 
 G11k. **A shadow may not flatten what it falls on.** Full opacity cost the backplate its detail under the panels - the block detail went 2.07 to 0.85 - and a shadow that flattens the scene is not a shadow. The detail wins: the shadow reads about 15 levels rather than 42, and the window still floats because its face stands 20 above the panel. If both are ever needed, the shadow has to darken without covering.
 
+
+G11l. **A raised element is the material, not white over it.** `RAISED` was white at eight percent, which lifts every channel toward white: the command field inside the bar measured saturation 3.9 against 22 to 24 everywhere else - the last neutral on the screen, in the element a person types in. It is the material's own colour at the same alphas now (0xffc49e at 0x0a), and the field reads 66,50,39 at hue 24, saturation 26, against the bar's 31,23,19 at hue 20, saturation 24. Any future "step above a surface" is a lighter version of the surface, never white on top of it.
+
+**Known trap, not fixed:** the bleed rects that make a surface flush with the screen edge live in two places - `Layout::for_screen` and the `*_RECT` constants in `os/src/main.rs` that size the panel buffers. They disagreed once and the buffers overran, which is a panic at boot rather than a visual defect. They are in step now; making the constants derive from the layout is the next thing that will bite.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
