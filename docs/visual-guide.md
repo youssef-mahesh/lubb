@@ -145,7 +145,16 @@ G22. A painter never assembles a face, a blur and a rim itself. It asks the reso
 
 One primitive: the closed-form spring. A duration with a curve is forbidden, for M3.
 
-`x'' + 2ζω₀x' + ω₀²x = 0`, `x` measured from the target, `ω₀ = sqrt(k/m)`, `ζ = c / (2 sqrt(km))`, mass always 1. Solved for the elapsed time, never integrated:
+It is described the way Apple describes it, because that is the vocabulary everyone reading this already has: a **duration and a bounce**. The duration is the undamped period. The bounce is how much overshoot it is allowed.
+
+```
+ω₀ = 2π / duration
+bounce ≥ 0:  ζ = 1 - bounce
+bounce < 0:  ζ = 1 / (1 + bounce)
+ζ  = c / (2 sqrt(km)),  mass always 1
+```
+
+Solved for the elapsed time, never integrated:
 
 ```
 ζ < 1:  wd = ω₀√(1-ζ²), a = ζω₀, b = (v₀ + a x₀)/wd
@@ -156,12 +165,14 @@ One primitive: the closed-form spring. A duration with a curve is forbidden, for
 
 Four speeds, and nothing else. Every animation uses one of these.
 
-| name | k | c | ζ | settles | overshoot | use |
+| name | duration | bounce | ζ | settles | overshoot | use |
 |---|---|---|---|---|---|---|
-| `SNAP` | 3060 | 111 | 1.00 | 120 ms | 0 | hover, press, focus, any colour or alpha |
-| `SETTLE` | 1100 | 66 | 1.00 | 200 ms | 0 | content arriving, a value changing |
-| `TRAVEL` | 256 | 29 | 0.91 | 320 ms | 0.1% | the rail indicator, anything crossing the screen |
-| `EMERGE` | 190 | 28 | 1.02 | 480 ms | 0 | a surface opening or closing, with a launch |
+| `SNAP` | 114 ms | 0.00 | 1.00 | 120 ms | 0 | hover, press, focus, any colour or alpha |
+| `SETTLE` | 190 ms | 0.005 | 0.995 | 200 ms | 0 | content arriving, a value changing |
+| `TRAVEL` | 393 ms | 0.09 | 0.91 | 320 ms | 0.1% | the rail indicator, anything crossing the screen |
+| `EMERGE` | 456 ms | -0.015 | 1.016 | 480 ms | 0 | a surface opening or closing, with a launch |
+
+The same springs as stiffness and damping, which is what `crates/motion` holds: `SNAP` 3060/111, `SETTLE` 1100/66, `TRAVEL` 256/29, `EMERGE` 190/28, mass 1. A row's duration is `2π/√k`, and its bounce follows from `ζ = c/(2√k)` by the mapping above. Change one and you have changed the other.
 
 "settles" is time to within 1% of the distance, measured against the closed form at a 1/480 s step.
 
@@ -181,7 +192,7 @@ M7. An animating surface damages its own rect plus `space::XS`, and nothing else
 
 M8. Nothing animates that he did not cause. One exception: the entry fade, once per session, 300 ms, and it is a spring.
 
-M9. No animation over 500 ms, and none is decorative.
+M9. No animation over 500 ms, and none is decorative. One exception, and it is not decorative: the jelly's landing spring at 660 ms (M14 to M18), which deforms a shape rather than moving anything and never delays an input response.
 
 ### 4.1 Interaction
 
@@ -208,6 +219,29 @@ M11. A press with `scale` uses 0.97 of the resting size at full press, on `SETTL
 M12. A press with `glow` peaks at 0.22 added light and falls to zero over 44 px from the pointer. It is additive only into headroom, so it never clips a light surface to white.
 
 M13. Hover, press and focus arrive as amounts from 0 to 1, never as booleans, so a shell can ease between them. The component is a pure painter and never owns the state.
+
+### 4.2 The jelly: shape, not position
+
+A lens that travels (the tab selection, the slider thumb, the rail indicator) deforms on the way. Position is one spring. The shape is four more, each with its own duration and bounce, each expressed as a ratio of the surface's own width so it is the same effect on any surface.
+
+| channel | amount | timing |
+|---|---|---|
+| stretch | 0.19 of the width, released after a 120 ms hold | 410 ms, bounce 0.15; peaks near 0.12 at about 150 ms whatever the distance |
+| thinning | 0.55 per unit of stretch | rides the stretch spring |
+| flatten | 0.04 | 350 ms, 280 ms hold, 200 ms relax |
+| landing squish | bulge 1.15, capped at 0.40, scaled 0.95 / 0.90 / 0.80 for one, two and four steps of travel | the trailing edge alone, 660 ms at bounce 0.31, anchored 0.95 to the trailing side |
+
+M14. The leading edge leads and the trailing edge lags. The squish on landing is the trailing edge arriving late, not the whole shape scaling down. The 0.95 anchor is what keeps the leading edge pinned at the destination, which is the part the eye follows.
+
+M15. It never moves the surface's rect. The rect is the position spring's output. The jelly deforms only the painted shape inside it, so layout, focus ring, shadow and reported bounds are the undeformed rect on every frame.
+
+M16. It never changes what is under the pointer. Hit testing uses the undeformed rect, never the deformed shape, so a stretching lens cannot steal or lose a click mid-flight.
+
+M17. It stops when the surface is at rest. Every jelly ratio is within 0.001 of its resting value, which snaps the shape exactly to the rect. No residual deformation survives a frame where nothing moves.
+
+M18. Deform the outline, not a field. The squircle's control points move and the shape is re-tessellated, a few hundred vertices. That is the only version of this that is affordable without a GPU.
+
+The four numbers are measured from a live tab bar, so they are a fit rather than a derivation, and they carry a version with them. If a later system disagrees, re-measure. Do not average the two.
 
 ## 5 Components and materials
 
@@ -248,7 +282,8 @@ Five states everywhere: default, hover, pressed, focused, disabled. Rows add sel
 | 1, a fill on an existing panel | row, card, grouped section, divider, badge, form field, progress, stepper, disclosure, section header | 0.02 ms | rows `scaleOnly` |
 | 2, its own small glass | button, icon button, switch, segmented control, then search bar, chip, page control | 0.03 to 0.06 ms | buttons `scaleOnly`, the segmented control `full` on the selected segment |
 | 3, a moving lens | slider thumb, tab selection | 0.01 to 0.03 ms per frame, one at a time | `full`, and the lens lifts 2 px while held |
-| 4, a bar | command bar, app bar with its scroll edge effect | 0.15 to 0.25 ms while scrolling, zero when still | `glowOnly` |
+| 4, a bar | command bar, app bar | 0.15 to 0.25 ms while scrolling, zero when still | `glowOnly` |
+| 4b, the scroll edge effect | the graduated blur under an app bar or a rail, over scrolling content | 0.7 ms as a quarter-res band, zero when still | none of its own; it follows the bar's scroll offset |
 | 5, never glass | menu, popover, sheet, toast, dialog, tooltip | 0.15 ms as a fill, 0.5 ms if it samples the panel beneath | a `RaisedFill` on the panel it opens over |
 
 Class 5 is Apple's rule as much as ours: glass on glass is forbidden (G15), and a second backdrop capture is the most expensive thing on this list.
@@ -256,6 +291,10 @@ Class 5 is Apple's rule as much as ours: glass on glass is forbidden (G15), and 
 C6. Build in class order: fills, then button, switch, segmented, field and search, then the slider lens, then the bar with its scroll edge effect, then the overlays as fills. Anything out of order is a change nobody asked for.
 
 C7. A component paints and never owns its state; the shell owns it. Every component paints in all five states in the gallery before it ships.
+
+C8. A merge is a normal-weighted smooth-min, not a metaball. Two shapes join with `w = ½(1 - n₁·n₂)`, gated by `smoothstep(-k, 0, max(d₁,d₂))`, at a gate width `k` of 0 to 28 pt. The neck is exactly `k` wide and does not bulge. Build it as an outline of the two nearest shapes, never as a field.
+
+C9. The scroll edge effect is a separable gaussian whose sigma follows the gradient: `σ = maxSigma (1 - g)^1.2`, `maxSigma` 18, and a passthrough below `σ = 0.5`. Run it at quarter resolution and hide the loss by subtracting the resample's own variance: `σ' = √(σ² - σ_loss)`. It works because sigma goes to zero at the sharp edge, so the region that could show the resolution loss is the region with no blur to lose.
 
 ## 6 Forbidden, and what to do instead
 
