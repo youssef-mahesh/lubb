@@ -435,6 +435,14 @@ G12c. **Rhythm comes from a scale, not from a ratio.** Padding is absolute - the
 
 The scale is 4, 8, 12, 16, 24, 32. As applied: heading to subtitle 4; subtitle to the first section 24; section to section 24; inside a section 16 and 8; the panel's own inset 16; the gutter between two surfaces 16. Every gap on the screen is one of those six numbers.
 
+G12d. **The rim is a fixed number of levels, and it takes them from the face.** A percentage of the surface's own value is a different edge on every surface: the window's face is bright, so a percentage of it was a rim you could follow with your eye, and a panel's face is dark, so the same percentage was nothing at all. That is why every panel's left edge was a dark line while the window's was a light one, and why the fix looked like a colour problem when it was an arithmetic one. The rim adds the same number of levels to every face - seventeen over the face it sits on - and scales the surface's own colour so the hue survives.
+
+It reads that colour from where the face has settled, a little inside the bevel band, and not from the pixel it is painting. That pixel is the bevel's: the backdrop refracted, dark, and different on every surface. Lifting it is lifting the wrong number, and it is why the window's rim moved whenever its bevel did.
+
+One light for the room. The direction is the scene's light taken from the middle of the screen, not from each surface's own centre: a per-surface direction made the rail's left edge the shadow side - the rail sits to the left of the light - and the right panel's edge several times the rail's, because each surface was lit by its own distance to the light. Every surface is lit from the same direction, and the left edge of all five is lit by the same amount.
+
+Measured 28 Dec, edge against the face at the same height: window +17/+13/+11, rail +17/+13/+10, Overview +17/+13/+10, Performance +17/+13/+10, command bar +23/+16/+5 (its face is the sixteen-pixel band between its own edge and the field inside it, so the same absolute lift is a larger step on a darker face). The shadow side is the top edge, at -4 to -8 everywhere.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
