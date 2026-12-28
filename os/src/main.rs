@@ -568,9 +568,13 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     damage.add_all();
     {
         let layers = desktop.layers();
-        compositor.present(screen, &mut damage, &layers, &mut |surface, region| {
-            desktop.paint(surface, region)
-        });
+        compositor.present(
+            screen,
+            &mut damage,
+            &layers,
+            &mut |surface, region| desktop.paint(surface, region),
+            &mut |surface, region| desktop.paint_overlay(surface, region),
+        );
     }
 
     let t4 = boot::rdtsc();
@@ -686,14 +690,18 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             visible: true,
         };
         if previous_cursor.x != cursor.x || previous_cursor.y != cursor.y {
+            // Erasing is content work, drawing is overlay work: the old
+            // position has to be repainted, the new one only drawn over.
             damage.add(previous_cursor.bounds().inset(-2));
-            damage.add(cursor.bounds().inset(-2));
+            damage.add_overlay(cursor.bounds().inset(-2));
         }
         compositor.set_cursor(cursor);
 
         let update_end = boot::rdtsc();
         let regions = damage.count();
         let area = damage.area();
+        let overlay_regions = damage.overlay_count();
+        let overlay_area = damage.overlay_area();
         let mut content_ticks = 0u64;
         {
             let layers = desktop.layers();
@@ -701,6 +709,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 let content_start = boot::rdtsc();
                 desktop.paint(surface, region);
                 content_ticks += boot::rdtsc().saturating_sub(content_start);
+            }, &mut |surface, region| {
+                desktop.paint_overlay(surface, region);
             });
         }
 
@@ -723,6 +733,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 .push_u64(regions as u64)
                 .push_str(" regions, ")
                 .push_u64(area.max(0) as u64)
+                .push_str(" px, ")
+                .push_u64(overlay_regions as u64)
+                .push_str(" overlay, ")
+                .push_u64(overlay_area.max(0) as u64)
                 .push_str(" px\n");
             boot::debug_print(line.as_str());
         }
