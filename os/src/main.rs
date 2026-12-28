@@ -392,7 +392,7 @@ fn build_window(
             format,
         )
     };
-    compositor.window_backdrop(behind, rect, &backdrop);
+    compositor.window_backdrop(slot, behind, rect, &backdrop);
     // The band's backdrop: the sharp frame under the window, with the margin
     // the refraction reaches into. Its origin is the window's, so a sample at
     // the window's own coordinates lands where it should.
@@ -418,6 +418,13 @@ fn build_window(
             WINDOW_BAND_W[index] as i32,
             WINDOW_BAND_H[index] as i32,
         ),
+    );
+    // The band is the sharp frame, so the windows under this one have to be in
+    // it as well: the bevel bends what is actually behind the edge.
+    compositor.stamp_below(
+        slot,
+        &raw,
+        (rect.x - WINDOW_MARGIN as i32, rect.y - WINDOW_MARGIN as i32),
     );
     let band = raw.with_origin(-(WINDOW_MARGIN as i32), -(WINDOW_MARGIN as i32));
 
