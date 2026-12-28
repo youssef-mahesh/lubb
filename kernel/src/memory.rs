@@ -394,8 +394,12 @@ pub fn take_over(handover: &Handover) -> Result<(), &'static str> {
     let direct_slot = (handover.direct_map_base as usize >> 39) & 511;
 
     // 3. The direct map, rebuilt as 2 MiB pages. RAM keeps the caching the
-    // bootloader chose for it; the framebuffer keeps its own, which is
-    // write-combining, so pixels do not fill the cache.
+    // bootloader chose for it, and the framebuffer keeps its own flags too.
+    // This kernel does not choose its framebuffer caching, it inherits it: the
+    // page the bootloader left carries PWT and PAT and not PCD, which selects
+    // write-through, not write-combining, and the MTRRs are not read here
+    // either, so the effective type is only known once someone prints it. A
+    // comment claiming write-combining would be a claim this code cannot make.
     let mut pdpt = alloc_frame()?;
     zero_frame(pdpt, offset);
     let mut chunk = 0usize;
