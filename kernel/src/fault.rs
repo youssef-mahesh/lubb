@@ -84,9 +84,16 @@ struct Descriptor {
     base: u64,
 }
 
-static mut IDT: [Gate; 32] = [Gate {
+static mut IDT: [Gate; 256] = [Gate {
     offset_low: 0, selector: 0, ist: 0, flags: 0, offset_mid: 0, offset_high: 0, zero: 0,
-}; 32];
+}; 256];
+
+/// The first vector hardware interrupts use, and how many there are.
+pub const IRQ_FIRST: usize = 32;
+pub const IRQ_COUNT: usize = 16;
+
+/// The vector the local APIC reports a spurious interrupt on.
+const SPURIOUS_VECTOR: u8 = 0xFF;
 
 /// Installs the handlers. Every vector goes to its own stub so the handler can
 /// say which one fired.
@@ -125,23 +132,37 @@ pub fn install() {
         fault_stub_30,
         fault_stub_31,
     ];
+    let irqs: [unsafe extern "C" fn(); IRQ_COUNT] = [
+        irq_stub_0, irq_stub_1, irq_stub_2, irq_stub_3,
+        irq_stub_4, irq_stub_5, irq_stub_6, irq_stub_7,
+        irq_stub_8, irq_stub_9, irq_stub_10, irq_stub_11,
+        irq_stub_12, irq_stub_13, irq_stub_14, irq_stub_15,
+    ];
     let selector: u16;
     unsafe {
         asm!("mov {0:x}, cs", out(reg) selector);
-        for (index, stub) in stubs.iter().enumerate() {
-            let address = *stub as usize as u64;
+        let mut set = |index: usize, stub: usize| {
             IDT[index] = Gate {
-                offset_low: address as u16,
+                offset_low: stub as u16,
                 selector,
                 ist: 0,
+                // Present, ring 0, 64-bit interrupt gate: the CPU clears
+                // interrupts on entry and the handler decides when to return.
                 flags: 0x8E,
-                offset_mid: (address >> 16) as u16,
-                offset_high: (address >> 32) as u32,
+                offset_mid: (stub >> 16) as u16,
+                offset_high: (stub >> 32) as u32,
                 zero: 0,
             };
+        };
+        for (index, stub) in stubs.iter().enumerate() {
+            set(index, *stub as usize);
         }
+        for (index, stub) in irqs.iter().enumerate() {
+            set(IRQ_FIRST + index, *stub as usize);
+        }
+        set(SPURIOUS_VECTOR as usize, irq_spurious as usize);
         let descriptor = Descriptor {
-            limit: (::core::mem::size_of::<[Gate; 32]>() - 1) as u16,
+            limit: (::core::mem::size_of::<[Gate; 256]>() - 1) as u16,
             base: ::core::ptr::addr_of!(IDT) as u64,
         };
         asm!("lidt [{}]", in(reg) &descriptor, options(readonly, nostack, preserves_flags));
@@ -185,6 +206,14 @@ extern "C" { fn fault_stub_31(); }
 // A vector that pushes an error code already has one on the stack, so its stub
 // pushes only the vector number; every other vector gets a zero in the error
 // slot so one frame layout describes all of them.
+extern "C" {
+    fn irq_stub_0(); fn irq_stub_1(); fn irq_stub_2(); fn irq_stub_3();
+    fn irq_stub_4(); fn irq_stub_5(); fn irq_stub_6(); fn irq_stub_7();
+    fn irq_stub_8(); fn irq_stub_9(); fn irq_stub_10(); fn irq_stub_11();
+    fn irq_stub_12(); fn irq_stub_13(); fn irq_stub_14(); fn irq_stub_15();
+    fn irq_spurious();
+}
+
 ::core::arch::global_asm!(
     ".global fault_stub_0\nfault_stub_0:\n    push 0\n    push 0\n    jmp fault_common\n    .global fault_stub_1\nfault_stub_1:\n    push 0\n    push 1\n    jmp fault_common\n    .global fault_stub_2\nfault_stub_2:\n    push 0\n    push 2\n    jmp fault_common\n    .global fault_stub_3\nfault_stub_3:\n    push 0\n    push 3\n    jmp fault_common\n    .global fault_stub_4\nfault_stub_4:\n    push 0\n    push 4\n    jmp fault_common\n    .global fault_stub_5\nfault_stub_5:\n    push 0\n    push 5\n    jmp fault_common\n    .global fault_stub_6\nfault_stub_6:\n    push 0\n    push 6\n    jmp fault_common\n    .global fault_stub_7\nfault_stub_7:\n    push 0\n    push 7\n    jmp fault_common\n    .global fault_stub_8\nfault_stub_8:\n    push 8\n    jmp fault_common\n    .global fault_stub_9\nfault_stub_9:\n    push 0\n    push 9\n    jmp fault_common\n    .global fault_stub_10\nfault_stub_10:\n    push 10\n    jmp fault_common\n    .global fault_stub_11\nfault_stub_11:\n    push 11\n    jmp fault_common\n    .global fault_stub_12\nfault_stub_12:\n    push 12\n    jmp fault_common\n    .global fault_stub_13\nfault_stub_13:\n    push 13\n    jmp fault_common\n    .global fault_stub_14\nfault_stub_14:\n    push 14\n    jmp fault_common\n    .global fault_stub_15\nfault_stub_15:\n    push 0\n    push 15\n    jmp fault_common\n    .global fault_stub_16\nfault_stub_16:\n    push 0\n    push 16\n    jmp fault_common\n    .global fault_stub_17\nfault_stub_17:\n    push 17\n    jmp fault_common\n    .global fault_stub_18\nfault_stub_18:\n    push 0\n    push 18\n    jmp fault_common\n    .global fault_stub_19\nfault_stub_19:\n    push 0\n    push 19\n    jmp fault_common\n    .global fault_stub_20\nfault_stub_20:\n    push 0\n    push 20\n    jmp fault_common\n    .global fault_stub_21\nfault_stub_21:\n    push 21\n    jmp fault_common\n    .global fault_stub_22\nfault_stub_22:\n    push 0\n    push 22\n    jmp fault_common\n    .global fault_stub_23\nfault_stub_23:\n    push 0\n    push 23\n    jmp fault_common\n    .global fault_stub_24\nfault_stub_24:\n    push 0\n    push 24\n    jmp fault_common\n    .global fault_stub_25\nfault_stub_25:\n    push 0\n    push 25\n    jmp fault_common\n    .global fault_stub_26\nfault_stub_26:\n    push 0\n    push 26\n    jmp fault_common\n    .global fault_stub_27\nfault_stub_27:\n    push 0\n    push 27\n    jmp fault_common\n    .global fault_stub_28\nfault_stub_28:\n    push 0\n    push 28\n    jmp fault_common\n    .global fault_stub_29\nfault_stub_29:\n    push 29\n    jmp fault_common\n    .global fault_stub_30\nfault_stub_30:\n    push 30\n    jmp fault_common\n    .global fault_stub_31\nfault_stub_31:\n    push 0\n    push 31\n    jmp fault_common\n    .global fault_common\nfault_common:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call fault_handle\n1:  cli\n    hlt\n    jmp 1b"
 );
@@ -443,3 +472,39 @@ pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
 
 const NAMES: [&str; 32] = ["DE","DBG","NMI","BP","OF","BR","UD","NM","DF","CSO","TS","NP","SS","GP","PF","RSV","MF","AC","MC","XM","VE","CP","23","24","25","26","27","28","VC","SX","30","31"];
 const LONG: [&str; 32] = ["DIVIDE ERROR","DEBUG","NON-MASKABLE INTERRUPT","BREAKPOINT","OVERFLOW","BOUND RANGE","INVALID OPCODE","NO MATH UNIT","DOUBLE FAULT","COPROCESSOR SEGMENT","INVALID TSS","SEGMENT NOT PRESENT","STACK FAULT","GENERAL PROTECTION","PAGE FAULT","RESERVED","X87 FAULT","ALIGNMENT CHECK","MACHINE CHECK","SIMD FAULT","VIRTUALIZATION","CONTROL PROTECTION","RESERVED","RESERVED","RESERVED","RESERVED","RESERVED","RESERVED","VMM COMMUNICATION","SECURITY","RESERVED","RESERVED"];
+
+// Hardware interrupts take a different road from exceptions: they save the same
+// register frame, call a handler that acknowledges and returns, put every
+// register back and resume the interrupted code. An exception never comes back,
+// so it keeps its own path with the full dump.
+::core::arch::global_asm!(
+    ".global irq_stub_0\nirq_stub_0:\n    push 0\n    push 32\n    jmp irq_common\n",
+    ".global irq_stub_1\nirq_stub_1:\n    push 0\n    push 33\n    jmp irq_common\n",
+    ".global irq_stub_2\nirq_stub_2:\n    push 0\n    push 34\n    jmp irq_common\n",
+    ".global irq_stub_3\nirq_stub_3:\n    push 0\n    push 35\n    jmp irq_common\n",
+    ".global irq_stub_4\nirq_stub_4:\n    push 0\n    push 36\n    jmp irq_common\n",
+    ".global irq_stub_5\nirq_stub_5:\n    push 0\n    push 37\n    jmp irq_common\n",
+    ".global irq_stub_6\nirq_stub_6:\n    push 0\n    push 38\n    jmp irq_common\n",
+    ".global irq_stub_7\nirq_stub_7:\n    push 0\n    push 39\n    jmp irq_common\n",
+    ".global irq_stub_8\nirq_stub_8:\n    push 0\n    push 40\n    jmp irq_common\n",
+    ".global irq_stub_9\nirq_stub_9:\n    push 0\n    push 41\n    jmp irq_common\n",
+    ".global irq_stub_10\nirq_stub_10:\n    push 0\n    push 42\n    jmp irq_common\n",
+    ".global irq_stub_11\nirq_stub_11:\n    push 0\n    push 43\n    jmp irq_common\n",
+    ".global irq_stub_12\nirq_stub_12:\n    push 0\n    push 44\n    jmp irq_common\n",
+    ".global irq_stub_13\nirq_stub_13:\n    push 0\n    push 45\n    jmp irq_common\n",
+    ".global irq_stub_14\nirq_stub_14:\n    push 0\n    push 46\n    jmp irq_common\n",
+    ".global irq_stub_15\nirq_stub_15:\n    push 0\n    push 47\n    jmp irq_common\n",
+    ".global irq_spurious\nirq_spurious:\n    push 0\n    push 255\n    jmp irq_common\n",
+    ".global irq_common\nirq_common:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call irq_handle\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rbp\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    pop rbx\n    pop rax\n    add rsp, 16\n    iretq"
+);
+
+/// Called from the interrupt stubs. Acknowledges the interrupt and returns to
+/// whatever was running.
+#[no_mangle]
+pub extern "C" fn irq_handle(frame: *mut Frame) {
+    // SAFETY: the stub built this frame on the stack the CPU is using.
+    let vector = unsafe { (*frame).vector } as u8;
+    crate::core::interrupts::dispatch(vector);
+}
+
+

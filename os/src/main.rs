@@ -322,7 +322,30 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
     };
-    let _ = &apic;
+    // The timer, calibrated against the same clock the frame readout uses.
+    match apic.start_timer(
+        1000,
+        kernel::core::interrupts::TIMER_VECTOR,
+        handover.timing.ticks_per_millisecond().unwrap_or(1_000_000),
+    ) {
+        Ok(frequency) => {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("timer: ")
+                .push_u64(frequency as u64)
+                .push_str(" counts a second at divide 16, vector 32, 1000 hz\n");
+            boot::debug_print(line.as_str());
+        }
+        Err(error) => {
+            boot::debug_print(error);
+            boot::debug_print("\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+
+    // The timer is running and the handler is in place: let interrupts in. The
+    // 8259 is masked, so nothing arrives except what the APIC is told to send.
+    unsafe { ::core::arch::asm!("sti", options(nomem, nostack)) };
+    boot::debug_print("interrupts: enabled\n");
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.
@@ -589,10 +612,24 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             }
         }
         desktop.stats.frames = frames;
+        desktop.stats.ticks = kernel::core::interrupts::total();
 
         // The panel must show what the allocator holds at this moment. If a
         // frame is handed out and the screen still shows the old count, say so
         // once instead of showing a number nobody can trust.
+        // Once, early: proof that the timer interrupt is delivered rather than
+        // merely programmed.
+        if frames == 2 {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("interrupts: ")
+                .push_u64(kernel::core::interrupts::total())
+                .push_str(" taken, timer line ")
+                .push_u64(
+                    kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
+                )
+                .push_str("\n");
+            boot::debug_print(line.as_str());
+        }
         if !memory_checked {
             let now = kernel::memory::stats();
             if desktop.stats.memory_used != now.used as u64

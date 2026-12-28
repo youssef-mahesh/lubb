@@ -185,6 +185,8 @@ pub fn init(machine: &Machine) -> Result<Apic, &'static str> {
         None => None,
     };
 
+    // SAFETY: set once, before any interrupt can arrive.
+    unsafe { PAGE = page };
     Ok(Apic {
         base: page,
         ioapic,
@@ -195,9 +197,59 @@ pub fn init(machine: &Machine) -> Result<Apic, &'static str> {
     })
 }
 
+/// Where the local APIC page is, for the interrupt path, which has no context
+/// to be handed one. Set once by `init`; the only other place in the kernel
+/// that keeps a pointer like this is the fault screen, for the same reason.
+static mut PAGE: usize = 0;
+
+/// Acknowledges the interrupt in service.
+pub fn eoi() {
+    let page = unsafe { PAGE };
+    if page != 0 {
+        write(page, LAPIC_EOI, 0);
+    }
+}
+
 impl Apic {
-    pub fn eoi(&self) {
-        write(self.base, LAPIC_EOI, 0);
+    /// Starts the local APIC timer, calibrated against the TSC, and returns the
+    /// frequency it measured.
+    ///
+    /// The timer counts at a fixed fraction of the APIC bus clock, which
+    /// nothing tells us directly. Counting for a known stretch of TSC time and
+    /// dividing is the honest way to find it.
+    pub fn start_timer(&self, hz: u32, vector: u8, ticks_per_millisecond: u64) -> Result<u32, &'static str> {
+        if hz == 0 {
+            return Err("timer: a rate of zero is not a rate");
+        }
+        // Divide by 16: slow enough that the count lasts the calibration
+        // window without wrapping.
+        write(self.base, LAPIC_TIMER_DIVIDE, 0b0011);
+        // One shot, masked, until it is calibrated.
+        write(self.base, LAPIC_LVT_TIMER, (1 << 16) | vector as u32);
+        write(self.base, LAPIC_TIMER_INIT, u32::MAX);
+
+        let start = crate::boot::rdtsc();
+        let window = ticks_per_millisecond * 20;
+        while crate::boot::rdtsc().wrapping_sub(start) < window {
+            ::core::hint::spin_loop();
+        }
+        let elapsed = crate::boot::rdtsc().wrapping_sub(start);
+        let remaining = read(self.base, LAPIC_TIMER_CURRENT);
+        let counted = u32::MAX - remaining;
+        write(self.base, LAPIC_LVT_TIMER, 1 << 16);
+        if counted == 0 || elapsed == 0 {
+            return Err("timer: the APIC timer did not count");
+        }
+        let per_second = (counted as u64 * (ticks_per_millisecond as u64 * 1000)) / elapsed;
+        let period = (per_second / hz as u64) as u32;
+        if period == 0 {
+            return Err("timer: the APIC timer is too slow for that rate");
+        }
+        write(self.base, LAPIC_TIMER_DIVIDE, 0b0011);
+        write(self.base, LAPIC_TIMER_INIT, period);
+        // Periodic and unmasked: from here on it fires on its own.
+        write(self.base, LAPIC_LVT_TIMER, (1 << 17) | vector as u32);
+        Ok(per_second as u32)
     }
 
     pub fn id(&self) -> u32 {
