@@ -404,6 +404,13 @@ A new surface is placed on that curve - pick its height, read the lift and the s
 
 The whiten is not decoration. Light landing on a translucent surface carries the white of the scene, so a bright lift is slightly desaturated, and a face that keeps its full saturation at every height reads as painted rather than as lit - a saturated slab of the colour behind it.
 
+
+G11j. **A lens bends what is beyond its edge.** The bevel's refraction displaces the backdrop sample outward, along the distance field's normal: 20 pixels at the boundary, falling to zero over the 16-pixel band, so the band carries a compressed image of what lies past the edge. Sampling inward can only show the pane's own tint, which is nearly uniform across the band, and the first version of this was invisible for exactly that reason - the numbers were right and there was nothing to bend.
+
+The backdrop is kept 22 pixels outside each panel, so the sample has room: the margin must reach as far as the shift plus one pixel for the bilinear pair. The band still carries the tint and the blurred backdrop, which is what keeps it reading as glass rather than as a hole.
+
+G11k. **A shadow may not flatten what it falls on.** Full opacity cost the backplate its detail under the panels - the block detail went 2.07 to 0.85 - and a shadow that flattens the scene is not a shadow. The detail wins: the shadow reads about 15 levels rather than 42, and the window still floats because its face stands 20 above the panel. If both are ever needed, the shadow has to darken without covering.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
