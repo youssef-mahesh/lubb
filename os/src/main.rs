@@ -86,6 +86,10 @@ struct Buffers {
 struct WindowBuffers {
     canvas: Canvas,
     shadow: Option<&'static mut [u8]>,
+    /// The shadow's mask at full resolution, a byte a pixel: the bilinear
+    /// sample paid once when the window is placed instead of once per damaged
+    /// region per frame.
+    shadow_alpha: Option<&'static mut [u8]>,
     /// The frame under the window, downsampled by four and blurred. A window
     /// samples what is behind it, and what is behind it is the composited
     /// frame, so this is a copy of that frame taken before the window is
@@ -195,8 +199,8 @@ const fn heap_bytes() -> usize {
         + panel_shadow(MAIN_RECT)
         + panel_shadow(RIGHT_RECT)
         + panel_shadow(BAR_RECT)
-        + shadow_pixels(WINDOW_RECTS[0])
-        + shadow_pixels(WINDOW_RECTS[1]);
+        + shadow_pixels(WINDOW_RECTS[0]) * 17
+        + shadow_pixels(WINDOW_RECTS[1]) * 17;
     // Words are handed out eight-byte aligned, so an odd count costs one more
     // word than it says. The claim has to round the same way or the check below
     // fires on a rect whose word count happens to be odd.
@@ -231,12 +235,14 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
         WindowBuffers {
             canvas: make_canvas(heap, 1, 1)?,
             shadow: None,
+            shadow_alpha: None,
             backdrop: &mut [],
             band: &mut [],
         },
         WindowBuffers {
             canvas: make_canvas(heap, 1, 1)?,
             shadow: None,
+            shadow_alpha: None,
             backdrop: &mut [],
             band: &mut [],
         },
@@ -247,6 +253,10 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
             canvas: make_canvas(heap, WINDOW_W[index], WINDOW_H[index])?,
             shadow: Some(
                 heap.bytes(shadow_pixels(WINDOW_RECTS[index]), 1)
+                    .ok_or(short)?,
+            ),
+            shadow_alpha: Some(
+                heap.bytes(shadow_pixels(WINDOW_RECTS[index]) * 16, 1)
                     .ok_or(short)?,
             ),
             backdrop: heap
@@ -320,6 +330,7 @@ fn build_window(
     // moves. Taking it before the canvas is borrowed keeps the two borrows
     // apart.
     let shadow_buffer = if add { buffers.shadow.take() } else { None };
+    let alpha_buffer = if add { buffers.shadow_alpha.take() } else { None };
     let surface = unsafe {
         Surface::from_buffer(
             buffers.canvas.words.as_mut_ptr(),
@@ -477,7 +488,8 @@ fn build_window(
             shadow_width,
             shadow_height,
             rect,
-        );
+        )
+        .with_alpha(alpha_buffer?);
         shadow.build(&gfx::shape::Shape::RoundedRect {
             rect,
             radius: WINDOW_RADIUS,
@@ -1252,7 +1264,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // a frame that cost more than a few, because a slow frame that falls
         // between two samples is a slow frame nobody sees.
         if frame_end.saturating_sub(last_profile) >= ticks_per_millisecond * 1000
-            || frame_micros > 25_000
+            || frame_micros > 4_000
         {
             last_profile = frame_end;
             let mut line = gfx::fmt::Buf::new();
