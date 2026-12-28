@@ -105,7 +105,7 @@ G4. The face is per pixel and never a widget-wide average. A panel half over a d
 
 G4a. The face is chosen by **backdrop luminance with hysteresis, not by theme**. A dark panel over a light page is not the dark face: with a slope of 0.063 the dark row over white gives sRGB 44. The theme alone does not tell you which row applies.
 
-G5. Saturation follows the backdrop per pixel: `sat = base * mix(1.2, 0.8, L)`. Dark backdrop, more vivid; bright backdrop, more muted.
+G5. Saturation follows the backdrop per pixel: `sat = base * mix(1.2, 0.8, L)`. Dark backdrop, more vivid; bright backdrop, more muted. It pivots on the **mapped** luminance, not on the backdrop's, so a neutral backdrop passes G3's line through unchanged. Pivoting on the backdrop's own luma is a curve that goes backwards at the bottom: black out at sRGB 32 while sRGB 20 comes out at 29.
 
 G6. Large surfaces bleed at the edge: strength ramps 0 to 0.8 as short_side goes 64 to 160, and the bleed is mixed over `(1 - smoothstep(0, thickness * 1.4, rimDist))²` at 0.35 weight. Dark bleed target is `faceBlack + 0.375 * min(L, faceMaxLuma)` plus the backdrop's chroma.
 
@@ -263,18 +263,18 @@ Every surface asks for a material and is told what it got and why. Nothing degra
 
 Request: `Glass` (a panel over the scene), `GlassQuiet` (the rail, same stack, its own tint), `Raised` (a fill inside a panel), `RaisedInteractive`, `Hairline`, `Solid`, `None`.
 
-Realisation: `GlassPanel { face, bevel, rim, hairline, shadow }`, `GlassPanelFlat { tint, rim }`, `RaisedFill { colour }`, `HairlineStroke { colour }`, `SolidFill { colour }`, `Nothing`.
+Realisation: `GlassPanel { face, bevel, rim, hairline, shadow }`, `GlassPanelFlat { tint, rim }`, `RaisedFill { colour }`, `SurfaceAbove { colour }`, `HairlineStroke { colour }`, `SolidFill { colour }`, `Nothing`.
 
 | reason | when | becomes |
 |---|---|---|
 | `AsRequested` | nothing else fired | the request |
 | `ReduceTransparency` | the setting is on | `SolidFill`, rim kept at 60% |
 | `NoBackdrop` | nothing behind it to sample, or frame zero | `GlassPanelFlat` with the fixed tint (G7) |
-| `GlassOnGlass` | the rect overlaps another panel | `RaisedFill` |
-| `TooSmall` | short side under 64 px | `RaisedFill` |
-| `OverCount` | a fifth glass surface | `RaisedFill` |
+| `GlassOnGlass` | the rect overlaps another panel | `RaisedFill`, or `SurfaceAbove` for a window (C10) |
+| `TooSmall` | short side under 64 px | `RaisedFill`, or `SurfaceAbove` for a window (C10) |
+| `OverCount` | a fifth glass surface | `RaisedFill`, or `SurfaceAbove` for a window (C10) |
 | `FrameBudget` | the last two frames exceeded 16 ms | `GlassPanelFlat` |
-| `RepetitiveContent` | three or more identical surfaces in a column | `RaisedFill` |
+| `RepetitiveContent` | three or more identical surfaces in a column | `RaisedFill`, or `SurfaceAbove` for a window (C10) |
 | `NotASurface` | the request is text or an icon | `Nothing` |
 
 C1. A surface asks the resolver: `resolve(request, role, rect, state, budget) -> (realisation, reason)`. No painter calls the glass crate directly.
@@ -286,6 +286,8 @@ C3. The resolver is a pure function of its arguments, so it is testable without 
 C4. A degraded realisation keeps the geometry: same rect, radius, padding and rim position. A panel that loses its glass must not move a glyph.
 
 C5. The checks run in table order and the first true one decides. Accessibility before geometry, geometry before count, count before budget.
+
+C10. **A window is above the stack, never inside it.** Every reason above that would make a panel a `RaisedFill` makes a window a `SurfaceAbove`: the reason is the same, the role is the only thing that differs, and the resolver takes the role as an argument for exactly this. A `RaisedFill` is a translucent white over the face it sits on, which is the right answer for a menu opening inside a panel, because that menu is *in* the panel. A window has its own canvas and nothing behind it composites through, so the same fill lands under the panel it is meant to be in front of, and a window over a panel reads as a hole in it. `SurfaceAbove` is instead an opaque face from the panel band (`WINDOW_FACE`, sRGB 29, the value §3.2 puts a panel at over this backdrop) with a small lift above it (`SURFACE_ABOVE`), and the shadow and the hairline do the separation. Elevation is not brightness: a window that separates itself by being brighter than its surroundings is a card, not a window.
 
 ### 5.1 The components worth building
 

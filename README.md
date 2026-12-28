@@ -111,6 +111,14 @@ frame allocator's counters. Ticks and interrupts are separate numbers on
 purpose - equal means no device has interrupted, a ticks count that stops
 moving means the timer has died. This is the same boot as the desktop above.
 
+![A window above the stack](docs/screenshots/lubb-window-above.png)
+
+A window, at 1.5x. It is not a fill inside the panel it sits on: it has its own
+canvas, and that canvas is opaque. Its face is the same band as the panels (sRGB
+29 in this boot) lifted one step above them (34), and the shadow and the hairline
+do the separation. A translucent fill is what made it a hole in the panel it is
+meant to be in front of.
+
 ![The fault screen](docs/screenshots/lubb-fault-tables.png)
 
 The fault screen, after a deliberate read of an address nothing maps. Exception,

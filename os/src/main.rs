@@ -646,7 +646,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &surroundings,
         );
         let raised = match realisation {
-            kit::material::Realisation::RaisedFill { colour } => colour,
+            kit::material::Realisation::SurfaceAbove { colour } => colour,
             _ => tokens::tokens::color::RAISED,
         };
         {
@@ -663,14 +663,14 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                     kit::material::Reason::RepetitiveContent => "RepetitiveContent",
                     kit::material::Reason::NotASurface => "NotASurface",
                 })
-                .push_str(", raised fill over the main panel\n");
+                .push_str(", a surface above the stack\n");
             boot::debug_print(line.as_str());
         }
         desktop::paint_window(
             &surface,
             Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
             26,
-            tokens::tokens::color::INK_BOTTOM,
+            tokens::tokens::color::WINDOW_FACE,
             raised,
         );
         if compositor
