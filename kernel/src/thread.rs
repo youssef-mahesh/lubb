@@ -139,9 +139,20 @@ impl Scheduler {
 
 impl Threads for Scheduler {
     fn spawn(&mut self, entry: Entry, arg: usize) -> Result<usize, ThreadError> {
-        let slot = (1..MAX_THREADS)
-            .find(|slot| !self.used[*slot])
-            .ok_or(ThreadError::NoFreeSlot)?;
+        let slot = match (1..MAX_THREADS).find(|slot| !self.used[*slot]) {
+            Some(slot) => slot,
+            None => {
+                // Without this line a boot that runs out of slots dies at the
+                // caller's `expect`, which says which call failed and nothing
+                // about why. The number is the useful half.
+                crate::memory::print_line(
+                    "thread: every slot is in use, MAX_THREADS ",
+                    MAX_THREADS,
+                    "",
+                );
+                return Err(ThreadError::NoFreeSlot);
+            }
+        };
         let (bottom, top) = stack_range(slot)?;
         self.rsp[slot] = build_initial_frame(bottom, top, entry, arg);
         // The new thread starts with the floating point state of the thread

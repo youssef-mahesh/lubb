@@ -5,7 +5,7 @@
 
 /// The most threads this kernel will run at once, including the one the kernel
 /// boots on.
-pub const MAX_THREADS: usize = 8;
+pub const MAX_THREADS: usize = 16;
 
 /// Round robin over a fixed set of slots.
 #[derive(Clone, Copy)]
