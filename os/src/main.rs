@@ -227,6 +227,17 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
     }
 
+    // The floating point unit the compiler assumes: SSE2 is baseline x86-64,
+    // and without these two CR4 bits the first `addss` any program emits is an
+    // invalid opcode.
+    match kernel::arch::enable_simd() {
+        Ok(()) => boot::debug_print("simd: fxsr, sse and sse2 present, cr4 set\n"),
+        Err(error) => {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+
     // Step 2: our own tables for the image, the direct map and the framebuffer.
     match kernel::memory::take_over(&handover) {
         Ok(()) => {
