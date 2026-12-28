@@ -94,6 +94,9 @@ firmware.
 ./run.sh      # boot it in QEMU
 ```
 
+The bootloader binaries are vendored in `limine/` (3.9 MB, most of this
+repository's bytes) so the build needs no network: clone it, run `./build.sh`.
+
 The gallery renders the kit on the host, with no boot at all:
 
 ```sh
