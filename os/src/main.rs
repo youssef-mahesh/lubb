@@ -880,12 +880,37 @@ const READOUT_MILLISECONDS: u64 = 250;
 /// what happened on the debug port and stop.
 #[panic_handler]
 fn panic(info: &::core::panic::PanicInfo) -> ! {
+    use ::core::fmt::Write;
     boot::debug_print("\nPANIC: ");
-    if let Some(message) = info.message().as_str() {
-        boot::debug_print(message);
+    match info.message().as_str() {
+        Some(text) => boot::debug_print(text),
+        // A panic! with arguments, or an expect() on an error, carries a
+        // formatted payload and no &str behind it. Printing nothing there is
+        // what turns a five-minute fix into an afternoon of reading serial
+        // logs, so the payload is written out through the port instead.
+        None => {
+            let _ = write!(DebugPort, "{}", info.message());
+        }
+    }
+    if let Some(location) = info.location() {
+        boot::debug_print(" at ");
+        boot::debug_print(location.file());
+        boot::debug_print(":");
+        let _ = write!(DebugPort, "{}", location.line());
     }
     boot::debug_print("\n");
     boot::halt()
+}
+
+/// The debug port as a `fmt::Write`, so a formatted panic payload can be
+/// printed without a buffer to format into.
+struct DebugPort;
+
+impl ::core::fmt::Write for DebugPort {
+    fn write_str(&mut self, text: &str) -> ::core::fmt::Result {
+        boot::debug_print(text);
+        Ok(())
+    }
 }
 
 /// Two threads that take turns. Each says which step it is on, gives the CPU up,
