@@ -5,7 +5,11 @@
 //! file is data and nothing else.
 
 /// A colour with straight (not premultiplied) alpha.
-#[derive(Clone, Copy)]
+///
+/// Comparable and printable: a realisation that carries a colour has to be
+/// both, or a panel that comes back the wrong colour cannot be tested and
+/// cannot be printed when it goes wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
