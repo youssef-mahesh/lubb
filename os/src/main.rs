@@ -726,9 +726,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             budget,
             &surroundings,
         );
-        let elevation = match realisation {
-            kit::material::Realisation::SurfaceAbove { lift } => lift as f32 / 100.0,
-            _ => 1.0,
+        let (elevation, whiten) = match realisation {
+            kit::material::Realisation::SurfaceAbove { lift, whiten } => {
+                (lift as f32 / 100.0, whiten as f32 / 100.0)
+            }
+            _ => (1.0, 0.0),
         };
         {
             let mut line = gfx::fmt::Buf::new();
@@ -766,6 +768,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &backdrop,
             (0, 0),
             elevation,
+            whiten,
             window_light,
         );
         // The window's own shadow, built from the window's own silhouette in

@@ -393,6 +393,17 @@ G11g. **Text is a function of the face.** A secondary colour chosen against a da
 
 G11h. **A bevel is a suggestion.** The ramp reached 88 at the edge against a face of 49 and was the loudest thing on the screen; quieting the rim could not quiet it, because the edge was never only the rim. At four tenths it reads 84,73,71 - still above the face, no longer a line.
 
+
+G11i. **Elevation is one curve.** A surface's height, the light it gains and the shadow it casts are one thing, not three numbers that happen to agree. The three points measured on 28 Dec, at 1280x800:
+
+  the panel itself        the reference; its face is what a window derives from
+  the window              1.19x its own face, mixed 18 percent toward its white point: 76,35,27 against the panel's 56,31,26
+  the shadow beneath it   0x00 at full opacity, blur order 10: 5,2,2 against the panel's 47,24,26 below it, about forty levels down
+
+A new surface is placed on that curve - pick its height, read the lift and the shadow off the same line - rather than given a lift and a shadow that were tuned separately. The ratio is what says a surface floats; either number alone can be made to look right on one screen and wrong on the next.
+
+The whiten is not decoration. Light landing on a translucent surface carries the white of the scene, so a bright lift is slightly desaturated, and a face that keeps its full saturation at every height reads as painted rather than as lit - a saturated slab of the colour behind it.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
