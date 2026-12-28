@@ -842,6 +842,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             whiten,
             window_light,
             Some((&band, desktop.panel_tint(1))),
+            (WINDOW_X, WINDOW_Y),
         );
         // The window's own shadow, built from the window's own silhouette in
         // screen coordinates, so it falls where the window is and not where
