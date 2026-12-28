@@ -989,7 +989,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
     let format = screen.format;
     let glass = [
-        make_glass(panels[0], rail, format),
+        {
+            let mut glass = make_glass(panels[0], rail, format);
+            glass.set_face(glass::glass::Face::FRAME);
+            glass
+        },
         make_glass(panels[1], main_panel, format),
         make_glass(panels[2], right_panel, format),
         make_glass(panels[3], bar, format),
