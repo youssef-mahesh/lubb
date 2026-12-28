@@ -518,12 +518,7 @@ fn window_frame(
         if desktop.window_focused(index) && slots[index] != WINDOW_COUNT {
             let old = slots[index];
             let now = compositor.raise(old);
-            for other in 0..WINDOW_COUNT {
-                if other != index && slots[other] > old && slots[other] < WINDOW_COUNT {
-                    slots[other] -= 1;
-                }
-            }
-            slots[index] = now;
+            desktop::follow_raise(slots, index, old, now);
             // What is above what changed, so every window is painted again.
             for other in 0..WINDOW_COUNT {
                 damage.add(
