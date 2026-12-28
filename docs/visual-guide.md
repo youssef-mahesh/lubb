@@ -361,6 +361,15 @@ Twelve checks. A "no" is a fix, not a discussion.
 
 G11a. **Paint order.** Anything that samples the scene is painted after the scene. The window's derived face sampled an empty backplate for a whole run because the window was painted before the background was built, and came out a uniform 41 - which is what the face gives a black sample. The same will be true of the blur under the second window.
 
+
+G11b. **The blur test.** A surface that blurs what is behind it must show the same gradient through it that the surface beside it shows: at least thirty pixels of falloff, one level per pixel, and softer rather than harder than the panel it sits on. Measured on the second window at x=600 on 28 Dec, after the backdrop was taken from the composited frame: red 79,36,28 at y=524 falling to 59,38,41 at y=556, one level a pixel over thirty-six, against the panel's own thirty at x=200. Before it, the same ridge inside the window fell from 68,39,32 to 50,40,45 in **two** pixels. A step is a missing blur, and the number that proves it is the span.
+
+A window's backdrop is its own buffer, taken from the composited frame at the moment the window is painted - so it holds the panels, their shadows and their rims, and the window is not in its own backdrop. The downsample and the blur radius are the panel's own, and the radius is stated in **output** pixels: the same number applied on the quarter-scale grid is four times the radius, and a window four times blurrier than the panel beside it reads as fog.
+
+G11c. **The rim is a distance ramp, not an outline.** For each pixel inside the surface, take the signed distance to the edge; the rim is a ramp over the first three pixels of it, so its strength is a function of depth and nothing else. Colour it from the distance field's own gradient - the outward normal - against the light: the lit side is the surface's own colour brightened, the unlit side is the surface's own colour. The straight runs and the arcs are then one expression, a corner cannot break, and no stub can exist.
+
+Walking the outline produced all three failures at once: a one-pixel stroke of (151,144,143) on a fill of (71,38,35), neutral grey on a warm surface; a dimmer arc with a tick sticking out where it met the straight edge; and the wrong edges lit, because the walk had no normal. Measured after: the left edge 140,75,69 at the edge falling to 71,38,35 over three pixels, the bottom 76,48,50 falling to 59,39,40, the top and right carrying no rim at all - which is what a light below and to the left gives.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.

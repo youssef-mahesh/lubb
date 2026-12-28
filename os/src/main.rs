@@ -689,6 +689,17 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         );
     }
 
+    // The light the window's rim is lit by: the scene's light, as a unit
+    // vector from the window's centre toward it. Below and to the left, so the
+    // bottom and left edges catch it and the top is dim.
+    let window_light = {
+        let scene = desktop.scene();
+        let dx = (scene.light_x - (WINDOW_X + WINDOW_WIDTH as i32 / 2)) as f32;
+        let dy = (scene.light_y - (WINDOW_Y + WINDOW_HEIGHT as i32 / 2)) as f32;
+        let length = gfx::shape::isqrt((dx * dx + dy * dy) as i64).max(1) as f32;
+        (dx / length, dy / length)
+    };
+
     // The second window. Its canvas is its own size, and it is painted once
     // into that canvas; the compositor puts it where its rectangle says.
     {
@@ -755,6 +766,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &backdrop,
             (0, 0),
             raised,
+            window_light,
         );
         // The window's own shadow, built from the window's own silhouette in
         // screen coordinates, so it falls where the window is and not where
