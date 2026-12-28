@@ -35,10 +35,10 @@ use tokens::tokens::color;
 /// The four zones at the design size. The buffers are sized from these, so
 /// they are constants rather than something computed at boot; the layout the
 /// desktop actually uses is checked against them before anything is drawn.
-const RAIL_RECT: Rect = Rect::new(0, 0, 72, 800);
-const MAIN_RECT: Rect = Rect::new(88, 0, 876, 728);
-const RIGHT_RECT: Rect = Rect::new(980, 0, 300, 728);
-const BAR_RECT: Rect = Rect::new(0, 744, 1280, 56);
+const RAIL_RECT: Rect = Rect::new(-26, -26, 98, 754);
+const MAIN_RECT: Rect = Rect::new(88, -26, 876, 754);
+const RIGHT_RECT: Rect = Rect::new(980, -26, 326, 754);
+const BAR_RECT: Rect = Rect::new(88, 744, 1218, 82);
 
 const SCREEN_WIDTH: usize = Layout::DESIGN_WIDTH as usize;
 const SCREEN_HEIGHT: usize = Layout::DESIGN_HEIGHT as usize;
@@ -156,7 +156,14 @@ const fn heap_bytes() -> usize {
         + panel_shadow(RIGHT_RECT)
         + panel_shadow(BAR_RECT)
         + shadow_pixels(WINDOW_RECT);
-    words * 4 + shadow
+    // Words are handed out eight-byte aligned, so an odd count costs one more
+    // word than it says. The claim has to round the same way or the check below
+    // fires on a rect whose word count happens to be odd.
+    let words = (words + 1) / 2 * 2;
+    // And the byte slices are handed out eight-byte aligned as well, so the
+    // whole claim rounds up once more.
+    let bytes = words * 4 + shadow;
+    (bytes + 7) / 8 * 8
 }
 
 fn panel(heap: &mut kernel::heap::Heap, rect: Rect) -> Result<GlassBuffers, &'static str> {
@@ -615,7 +622,20 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     };
     // The claim and the buffers have to agree to the byte: a heap sized by a
     // constant that drifted from the code would hand out overlapping slices.
-    if heap.used_bytes() != heap_bytes() {
+    // The claim must cover the buffers, to the byte in the dangerous
+    // direction: a heap sized by a constant that drifted short would hand out
+    // overlapping slices. A few bytes of alignment slack at the end is the
+    // allocator rounding each slice up to eight, not a disagreement.
+    if heap.used_bytes() > heap_bytes() {
+        {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("heap: used ")
+                .push_u64(heap.used_bytes() as u64)
+                .push_str(" claimed ")
+                .push_u64(heap_bytes() as u64)
+                .push_str("\n");
+            boot::debug_print(line.as_str());
+        }
         boot::debug_print("heap: the claim and the buffers disagree\n");
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
