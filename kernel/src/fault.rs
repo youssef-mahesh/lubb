@@ -170,6 +170,28 @@ pub fn install() {
     let _ = fault_stub_0 as unsafe extern "C" fn();
 }
 
+/// The selector every gate names. `install` runs before this kernel has a GDT
+/// of its own, so it can only copy whatever the bootloader left in CS. Once
+/// this kernel's GDT is loaded that value means something else, and a gate
+/// pointing at the wrong descriptor fails during delivery, not in the handler.
+pub fn set_selector(selector: u16) {
+    // SAFETY: called once, after the GDT is loaded and before ring 3 runs.
+    unsafe {
+        for index in 0..IDT.len() {
+            IDT[index].selector = selector;
+        }
+    }
+}
+
+/// Sends these vectors to an interrupt stack from the TSS.
+pub fn attach_ist(vectors: &[usize], index: u8) {
+    for vector in vectors {
+        // SAFETY: the table is being edited before ring 3 can run, and the CPU
+        // reads one gate at a time.
+        unsafe { IDT[*vector].ist = index };
+    }
+}
+
 extern "C" { fn fault_stub_0(); }
 extern "C" { fn fault_stub_1(); }
 extern "C" { fn fault_stub_2(); }
@@ -500,10 +522,23 @@ const LONG: [&str; 32] = ["DIVIDE ERROR","DEBUG","NON-MASKABLE INTERRUPT","BREAK
 
 /// Called from the interrupt stubs. Acknowledges the interrupt and returns to
 /// whatever was running.
+/// How many interrupts arrived while ring 3 was running, and the stack the
+/// handler found itself on. If that stack is the user's, the machine will die
+/// in a way that looks like anything but a stack bug.
+pub static USER_INTERRUPTS: ::core::sync::atomic::AtomicU32 =
+    ::core::sync::atomic::AtomicU32::new(0);
+pub static USER_FRAME: ::core::sync::atomic::AtomicU64 =
+    ::core::sync::atomic::AtomicU64::new(0);
+
 #[no_mangle]
 pub extern "C" fn irq_handle(frame: *mut Frame) {
-    // SAFETY: the stub built this frame on the stack the CPU is using.
+    // SAFETY: the stub built this frame on the stack the CPU switched to.
     let vector = unsafe { (*frame).vector } as u8;
+    let from_user = unsafe { (*frame).cs & 3 == 3 };
+    if from_user {
+        USER_INTERRUPTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+        USER_FRAME.store(frame as usize as u64, ::core::sync::atomic::Ordering::Relaxed);
+    }
     crate::core::interrupts::dispatch(vector);
 }
 

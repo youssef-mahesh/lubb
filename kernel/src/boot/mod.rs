@@ -321,9 +321,40 @@ pub fn rdtsc() -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
-/// Writes a byte to QEMU's debug port. QEMU prints it on the terminal, which
-/// is the only output channel a kernel has before the screen works.
-fn debug_byte(byte: u8) {
+/// COM1. The debug console is a port the emulator collects; the serial line is
+/// a second, independent one, and it is the only way to see anything when the
+/// thing that broke is the thing that draws.
+const COM1: u16 = 0x3F8;
+
+fn serial_init() {
+    // SAFETY: programming the UART's registers has no side effects beyond it.
+    unsafe {
+        asm!("out dx, al", in("dx") COM1 + 1, in("al") 0u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1 + 3, in("al") 0x80u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1, in("al") 0x03u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1 + 1, in("al") 0u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1 + 3, in("al") 0x03u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1 + 2, in("al") 0xC7u8, options(nomem, nostack, preserves_flags));
+        asm!("out dx, al", in("dx") COM1 + 4, in("al") 0x0Bu8, options(nomem, nostack, preserves_flags));
+    }
+}
+
+fn serial_byte(byte: u8) {
+    // SAFETY: polling the line status and writing the data register.
+    unsafe {
+        for _ in 0..100_000 {
+            let status: u8;
+            asm!("in al, dx", in("dx") COM1 + 5, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 0x20 != 0 {
+                break;
+            }
+        }
+        asm!("out dx, al", in("dx") COM1, in("al") byte, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn debug_byte(byte: u8) {
+    serial_byte(byte);
     unsafe {
         asm!("out dx, al", in("dx") 0xe9u16, in("al") byte, options(nomem, nostack, preserves_flags));
     }
@@ -382,6 +413,7 @@ fn put_hex(line: &mut [u8], mut at: usize, value: u64) -> usize {
 }
 
 pub fn hand_over(entry_ticks: u64) -> Handover {
+    serial_init();
     let base_revision = unsafe { read_volatile(addr_of!(BASE_REVISION)) };
     if base_revision[2] != 0 {
         debug_print("limine: this bootloader does not support base revision 3\n");

@@ -4,8 +4,10 @@
 desktop that runs on it as an ordinary program. It is not an operating system,
 and it is not a Linux distribution.**
 
-"Lubb" means the core of a thing. The name belongs to the kernel; the system
-that will sit on top of it does not have a name yet.
+"Lubb" means the core of a thing, and Ghimd (غِمد) means the sheath that holds
+the blade. Lubb is the kernel of Ghimd: the blade is the kernel, the system is
+what you hold. Nothing in this repository is Ghimd yet, and nothing here is
+named for it except this sentence.
 
 ![The desktop, running on the kernel's own page tables](docs/screenshots/lubb-desktop.png)
 
@@ -194,7 +196,8 @@ the default. The scene behind the glass is in the same file.
 - **Everything must be justified.** If a value cannot be named as a token, the
   component is missing a token, not a constant.
 - **Dead code fails the build.** Unused code is a claim nobody checked.
-- **The kernel does not know the desktop exists.**
+- **The kernel does not know the desktop exists.** Lubb has no idea Ghimd
+  is above it, which is what lets the desktop be replaced without touching it.
 
 ## Roadmap
 

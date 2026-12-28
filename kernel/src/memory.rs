@@ -214,6 +214,7 @@ const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const NX: u64 = 1 << 63;
 const WRITE_THROUGH: u64 = 1 << 3;
 const NO_CACHE: u64 = 1 << 4;
+const USER: u64 = 1 << 2;
 
 pub(crate) fn alloc_frame() -> Result<usize, &'static str> {
     unsafe { allocator() }
@@ -255,7 +256,9 @@ fn live_leaf(offset: usize, root: usize, virt: usize) -> Option<(u64, u32)> {
         }
         table = (entry & PHYS_MASK) as usize;
     }
-    let entry = slot(table, offset, virt & 511);
+    // The last level is indexed by bits 20:12, not by the low nine bits of the
+    // address: a page-aligned address would otherwise always read entry zero.
+    let entry = slot(table, offset, (virt >> 12) & 511);
     if entry & PRESENT == 0 {
         return None;
     }
@@ -508,4 +511,96 @@ fn ensure_table(parent: usize, index: usize, offset: usize) -> Result<usize, &'s
     zero_frame(frame, offset);
     set_slot(parent, offset, index, frame as u64 | PRESENT | WRITABLE);
     Ok(frame)
+}
+
+/// A user page: reachable from ring 3. `USER` has to be set on every level, or
+/// the page is mapped and nobody can touch it.
+pub fn map_user_page(
+    virt: usize,
+    physical: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    if offset == 0 {
+        return Err("memory: the direct map is not set up");
+    }
+    let root = current_root().addr();
+    let pdpt = ensure_table_user(root, (virt >> 39) & 511, offset)?;
+    let pd = ensure_table_user(pdpt, (virt >> 30) & 511, offset)?;
+    let pt = ensure_table_user(pd, (virt >> 21) & 511, offset)?;
+    let mut flags = PRESENT | USER;
+    if writable {
+        flags |= WRITABLE;
+    }
+    if !executable {
+        flags |= NX;
+    }
+    set_slot(pt, offset, (virt >> 12) & 511, physical as u64 | flags);
+    // SAFETY: the mapping is new; flushing everything is simpler than tracking
+    // one translation.
+    unsafe {
+        let mut cr3: u64;
+        ::core::arch::asm!("mov {}, cr3", out(reg) cr3);
+        ::core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+/// A table level user pages can pass through: present, writable, ring 3.
+fn ensure_table_user(parent: usize, index: usize, offset: usize) -> Result<usize, &'static str> {
+    let entry = slot(parent, offset, index);
+    if entry & PRESENT != 0 {
+        if entry & HUGE != 0 {
+            return Err("memory: a huge page is in the way of a user mapping");
+        }
+        if entry & USER == 0 {
+            set_slot(parent, offset, index, entry | USER);
+        }
+        return Ok((entry & PHYS_MASK) as usize);
+    }
+    let frame = alloc_frame()?;
+    zero_frame(frame, offset);
+    set_slot(parent, offset, index, frame as u64 | PRESENT | WRITABLE | USER);
+    Ok(frame)
+}
+
+/// A fresh frame for a user page, zeroed.
+pub fn user_frame() -> Result<usize, &'static str> {
+    let frame = alloc_frame()?;
+    let offset = unsafe { DIRECT_MAP };
+    zero_frame(frame, offset);
+    Ok(frame)
+}
+
+/// Copies bytes into a frame through the direct map: how the kernel fills a
+/// page before it is mapped anywhere.
+pub fn fill_frame(frame: usize, bytes: &[u8]) {
+    let offset = unsafe { DIRECT_MAP };
+    // SAFETY: the frame belongs to the kernel and the direct map reaches it.
+    unsafe {
+        ::core::ptr::copy_nonoverlapping(bytes.as_ptr(), (offset + frame) as *mut u8, bytes.len())
+    };
+}
+
+/// Reads bytes back out of a frame, for a result the kernel wants to inspect.
+pub fn read_frame(frame: usize, at: usize, len: usize) -> &'static [u8] {
+    let offset = unsafe { DIRECT_MAP };
+    // SAFETY: as above; the frame is the kernel's own and outlives the slice.
+    unsafe { ::core::slice::from_raw_parts((offset + frame + at) as *const u8, len) }
+}
+
+/// What the live tables say about one address: present, reachable from ring 3,
+/// and the physical address behind it. For diagnosing a mapping.
+pub fn probe(virt: usize) -> (bool, bool, usize) {
+    let offset = unsafe { DIRECT_MAP };
+    let root = current_root().addr();
+    match live_leaf(offset, root, virt) {
+        Some((entry, bits)) => (
+            entry & PRESENT != 0,
+            entry & USER != 0,
+            (entry & PHYS_MASK & !((1u64 << bits) - 1)) as usize,
+        ),
+        None => (false, false, 0),
+    }
 }

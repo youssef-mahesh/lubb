@@ -128,6 +128,24 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     })
 }
 
+/// Appends bytes to the little program the kernel builds in memory.
+fn emit(prefix: &[u8], bytes: &[u8], code: &mut [u8; 4096], at: &mut usize) {
+    code[*at..*at + prefix.len()].copy_from_slice(prefix);
+    *at += prefix.len();
+    code[*at..*at + bytes.len()].copy_from_slice(bytes);
+    *at += bytes.len();
+}
+
+/// One syscall in the stub: number, pointer and length, the call, then the
+/// result left where the kernel can read it.
+fn syscall_call(number: u32, pointer: u64, len: u64, slot: u64, code: &mut [u8; 4096], at: &mut usize) {
+    emit(&[0x48, 0xC7, 0xC0], &number.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBF], &pointer.to_le_bytes(), code, at);
+    emit(&[0x48, 0xC7, 0xC6], &(len as u32).to_le_bytes(), code, at);
+    emit(&[0x0F, 0x05], &[], code, at);
+    emit(&[0x48, 0xA3], &slot.to_le_bytes(), code, at);
+}
+
 fn make_glass(rect: Rect, buffers: GlassBuffers, format: abi::surface::PixelFormat) -> Glass {
     Glass::new(format, buffers, rect)
 }
@@ -239,18 +257,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             .push_u64(stats.reserved as u64)
             .push_str(" reserved\n");
         boot::debug_print(line.as_str());
-    }
-
-    // Step 3: prove the fault path on the new tables, deliberately. This
-    // address sits in a part of the address space nothing maps.
-    const PROBE_UNMAPPED: bool = false;
-    if PROBE_UNMAPPED {
-        fault::stage(3);
-        boot::debug_print("probe: reading an address nothing maps\n");
-        let address = 0x0000_4000_0000_0000 as *const u8;
-        let value = unsafe { ::core::ptr::read_volatile(address) };
-        let _ = value;
-        boot::debug_print("probe: the read did not fault, which is a defect\n");
     }
 
     // What the firmware says about interrupts. The BIOS area and the ACPI
@@ -380,6 +386,54 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // 8259 is masked, so nothing arrives except what the APIC is told to send.
     unsafe { ::core::arch::asm!("sti", options(nomem, nostack)) };
     boot::debug_print("interrupts: enabled\n");
+
+    // Ring 3. One page of code, one page of stack, and a stub that exercises
+    // the boundary: a real write, two refused pointers, an unknown number, a
+    // spin long enough for the timer to fire in user mode, then exit.
+    let (_stack_bottom, stack_top) = kernel::syscall::kernel_stack_range();
+    // Nothing may arrive between the new GDT going in and the gates being
+    // re-pointed at it, so interrupts stay closed across both.
+    unsafe { ::core::arch::asm!("cli", options(nomem, nostack)) };
+    kernel::arch::gdt::init(stack_top);
+    let user_code = 0x40_0000usize;
+    let user_stack = 0x41_0000usize;
+    if let Err(error) = kernel::syscall::init((user_code, 0x42_0000)) {
+        boot::debug_print(error);
+        boot::debug_print("\n");
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    let mut code = [0u8; 4096];
+    let mut at = 0usize;
+    let message = b"hello from ring 3\n";
+    syscall_call(60, (user_code + 0x800) as u64, message.len() as u64, 0x40_2000, &mut code, &mut at);
+    syscall_call(60, 0x90_0000, 16, 0x40_2008, &mut code, &mut at);
+    syscall_call(60, 0xFFFF_8000_0000_0000, 16, 0x40_2010, &mut code, &mut at);
+    syscall_call(999, 0, 0, 0x40_2018, &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC1], &(3_000_000u32).to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xFF, 0xC9, 0x75, 0xFB], &[], &mut code, &mut at);
+    syscall_call(0, 0, 0, 0x40_2020, &mut code, &mut at);
+    emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
+    code[0x800..0x800 + message.len()].copy_from_slice(message);
+
+    let code_frame = kernel::memory::user_frame().expect("a frame for the code");
+    let data_frame = kernel::memory::user_frame().expect("a frame for the data");
+    let stack_frame = kernel::memory::user_frame().expect("a frame for the stack");
+    kernel::memory::fill_frame(code_frame, &code);
+    if let Err(error) = kernel::memory::map_user_page(user_code, code_frame, false, true) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    if let Err(error) = kernel::memory::map_user_page(0x40_2000, data_frame, true, false) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    if let Err(error) = kernel::memory::map_user_page(user_stack, stack_frame, true, false) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    boot::debug_print("user: about to enter ring 3\n");
+    kernel::syscall::set_result_frame(data_frame);
+    kernel::syscall::enter_user(user_code, user_stack + 4096 - 16);
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.

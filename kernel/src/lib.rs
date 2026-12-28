@@ -17,3 +17,4 @@ pub mod drivers;
 pub mod fault;
 pub mod heap;
 pub mod memory;
+pub mod syscall;
