@@ -386,6 +386,13 @@ G11e. **Elevation carries the separation, not the rim.** A window whose face is 
 
 Known weakness: a white lift costs chroma in proportion to how far it lifts, so the window's warm face goes grey as it rises. A multiplicative lift holds the hue; it is the next thing to try if the grey reads wrong.
 
+
+G11f. **Elevation multiplies.** Lifting a colour means more light on it, not white paint over it. An additive white lift can only move every channel toward white, so the further it lifts the more of the hue it spends: measured, white at 0x13 took a warm face of 71,41,34 to 98,81,79, a warm surface turned mauve. A multiplicative lift of 1.38 puts the red channel the same 27 levels up and leaves the hue where it was - 88,30,20 against the panel's 56,31,26.
+
+G11g. **Text is a function of the face.** A secondary colour chosen against a dark face measures 2.19 to 1 against a lifted one - unreadable - because the face rises and the constant does not. The mix toward white is the smallest that reaches 4.5 to 1 on the face the text actually lands on. On a strongly saturated face that mix is nearly white, so the title and the subtitle converge in value and hierarchy has to come from size rather than colour: that is a decision for him, not a default.
+
+G11h. **A bevel is a suggestion.** The ramp reached 88 at the edge against a face of 49 and was the loudest thing on the screen; quieting the rim could not quiet it, because the edge was never only the rim. At four tenths it reads 84,73,71 - still above the face, no longer a line.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.

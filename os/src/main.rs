@@ -726,9 +726,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             budget,
             &surroundings,
         );
-        let raised = match realisation {
-            kit::material::Realisation::SurfaceAbove { colour } => colour,
-            _ => tokens::tokens::color::RAISED,
+        let elevation = match realisation {
+            kit::material::Realisation::SurfaceAbove { lift } => lift as f32 / 100.0,
+            _ => 1.0,
         };
         {
             let mut line = gfx::fmt::Buf::new();
@@ -765,7 +765,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             WINDOW_RADIUS,
             &backdrop,
             (0, 0),
-            raised,
+            elevation,
             window_light,
         );
         // The window's own shadow, built from the window's own silhouette in
