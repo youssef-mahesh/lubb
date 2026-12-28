@@ -75,6 +75,7 @@ struct Buffers {
     backplate: &'static mut [u32],
     canvas: Canvas,
     window: Canvas,
+    window_shadow: &'static mut [u8],
     panels: [GlassBuffers; 4],
 }
 
@@ -111,6 +112,13 @@ const WINDOW_WIDTH: usize = 420;
 const WINDOW_HEIGHT: usize = 280;
 const WINDOW_X: i32 = 520;
 const WINDOW_Y: i32 = 300;
+const WINDOW_RADIUS: i32 = 26;
+const WINDOW_RECT: Rect = Rect::new(
+    WINDOW_X,
+    WINDOW_Y,
+    WINDOW_WIDTH as i32,
+    WINDOW_HEIGHT as i32,
+);
 
 const fn panel_words(rect: Rect) -> usize {
     // The blurred result at a byte a channel, and the two linear-light working
@@ -134,7 +142,8 @@ const fn heap_bytes() -> usize {
     let shadow = panel_shadow(RAIL_RECT)
         + panel_shadow(MAIN_RECT)
         + panel_shadow(RIGHT_RECT)
-        + panel_shadow(BAR_RECT);
+        + panel_shadow(BAR_RECT)
+        + shadow_pixels(WINDOW_RECT);
     words * 4 + shadow
 }
 
@@ -155,6 +164,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     let backplate = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
     let canvas = make_canvas(heap, SCREEN_WIDTH, SCREEN_HEIGHT)?;
     let window = make_canvas(heap, WINDOW_WIDTH, WINDOW_HEIGHT)?;
+    let window_shadow = heap.bytes(shadow_pixels(WINDOW_RECT), 1).ok_or(short)?;
     let panels = [
         panel(heap, RAIL_RECT)?,
         panel(heap, MAIN_RECT)?,
@@ -165,6 +175,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
         backplate,
         canvas,
         window,
+        window_shadow,
         panels,
     })
 }
@@ -577,6 +588,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         backplate,
         canvas,
         window,
+        window_shadow,
         panels: [rail, main_panel, right_panel, bar],
     } = match buffers(&mut heap) {
         Ok(buffers) => buffers,
@@ -669,12 +681,27 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         desktop::paint_window(
             &surface,
             Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
-            26,
+            WINDOW_RADIUS,
             tokens::tokens::color::WINDOW_FACE,
             raised,
         );
+        // The window's own shadow, built from the window's own silhouette in
+        // screen coordinates, so it falls where the window is and not where
+        // its canvas starts.
+        let (shadow_width, shadow_height) =
+            glass::glass::shadow_size(WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32);
+        let mut shadow = glass::glass::Shadow::new(
+            window_shadow,
+            shadow_width,
+            shadow_height,
+            rect,
+        );
+        shadow.build(&gfx::shape::Shape::RoundedRect {
+            rect,
+            radius: WINDOW_RADIUS,
+        });
         if compositor
-            .add_window(rect, surface, (WINDOW_X, WINDOW_Y), 26)
+            .add_window(rect, surface, (WINDOW_X, WINDOW_Y), WINDOW_RADIUS, shadow)
             .is_none()
         {
             // Nothing to recover into: the stack is full at build time, and a
