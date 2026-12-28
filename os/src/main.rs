@@ -631,6 +631,29 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     };
     let mut compositor = Compositor::new(backplate, canvas);
 
+    fault::stage(4);
+    // 1. The background and the lights in it.
+    let t0 = boot::rdtsc();
+    compositor.build_background(screen, &desktop.scene());
+    let t1 = boot::rdtsc();
+    fault::stage(5);
+    // 2. The glass, from that background.
+    for index in 0..desktop::PANEL_COUNT {
+        let backdrop = compositor.backdrop();
+        desktop.glass[index].rebuild(
+            backdrop,
+            &desktop.panel_shape(index),
+            desktop.panel_tint(index),
+            &Bevel::DEFAULT,
+        );
+    }
+    let t2 = boot::rdtsc();
+    // 3. The shadows, under the panels.
+    {
+        let layers = desktop.layers();
+        compositor.paint_shadows(&layers);
+    }
+
     // The second window. Its canvas is its own size, and it is painted once
     // into that canvas; the compositor puts it where its rectangle says.
     {
@@ -682,7 +705,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &surface,
             Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
             WINDOW_RADIUS,
-            tokens::tokens::color::WINDOW_FACE,
+            compositor.backdrop(),
+            (WINDOW_X, WINDOW_Y),
             raised,
         );
         // The window's own shadow, built from the window's own silhouette in
@@ -709,29 +733,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             boot::debug_print("compositor: no room for the window\n");
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
-    }
-
-    fault::stage(4);
-    // 1. The background and the lights in it.
-    let t0 = boot::rdtsc();
-    compositor.build_background(screen, &desktop.scene());
-    let t1 = boot::rdtsc();
-    fault::stage(5);
-    // 2. The glass, from that background.
-    for index in 0..desktop::PANEL_COUNT {
-        let backdrop = compositor.backdrop();
-        desktop.glass[index].rebuild(
-            backdrop,
-            &desktop.panel_shape(index),
-            desktop.panel_tint(index),
-            &Bevel::DEFAULT,
-        );
-    }
-    let t2 = boot::rdtsc();
-    // 3. The shadows, under the panels.
-    {
-        let layers = desktop.layers();
-        compositor.paint_shadows(&layers);
     }
 
     let t3 = boot::rdtsc();
@@ -769,7 +770,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             .push_u64(services.clock.micros_since(t2 - t1) / 1000)
             .push_str(" ms, shadows ")
             .push_u64(services.clock.micros_since(t3 - t2) / 1000)
-            .push_str(" ms, first frame ")
+            .push_str(" ms, backdrop detail ")
+            .push_fixed2(compositor.backdrop_detail())
+            .push_str(", first frame ")
             .push_u64(services.clock.micros_since(t4 - t3) / 1000)
             .push_str(" ms\n");
         boot::debug_print(line.as_str());
