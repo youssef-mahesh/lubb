@@ -82,18 +82,32 @@ targetL = faceBlack + (faceWhite - faceBlack) * L * mix(1, faceMaxLuma, L)
 face    = clamp(lifted * targetL / max(mappedL, 0.001), 0, 1)
 ```
 
+Every number in that block is **encoded sRGB**, the space the backdrop is stored in. None of it is linear.
+
 | | faceBlack | faceWhite | faceChroma | fill | faceMaxLuma |
 |---|---|---|---|---|---|
-| dark (our default) | 0.125 | 1.125 | 1.30 | 0.0 | 0.60 at short_side <= 64, 0.35 at >= 104, linear between |
-| light | 0.40 | 1.03 | 1.20 | +0.20 toward white | 0.94 |
+| dark (our default) | 0.107 | 0.170 | 1.30 | 0.0 | 0.60 at short_side <= 64, 0.35 at >= 104, un-fitted (G3a) |
+| light | 0.59 | 0.92 | 1.20 | +0.20 toward white | 1.0, the measured row is a straight line |
 
-G3. These are **fits**, not a derivation: they were calibrated to pixel error against live iOS 27.0 screenshots. They reproduce Apple; they are not Apple's published algorithm. Treat them as version-pinned, and re-measure before assuming they still hold.
+The dark row is a measured straight line in encoded sRGB: `out = 0.107 + 0.063 * L`. Citation: Apple's own over-dark reference, `materials-ios-liquid-glass-over-dark.png` from the HIG materials page. Disc interior p5/p50/p95 = 27.3 / 28.7 / 30.3, rgb median (26, 28, 43); the backdrop ring around it 1.0 to 48.5; 6 percent of the backdrop range transmitted. Slope = 3.0 / 47.5 = 0.063, floor = 27.2 / 255 = 0.107. The light row is measured the same way from `materials-ios-liquid-glass-over-light.png`: disc interior p5/p50/p95 = 191.0 / 212.1 / 228.5, backdrop ring 75.1 / 192.7 / 219.3, which as composited is `out = 0.673 + 0.260 L`; inverting the 0.20 white fill gives `out = 0.591 + 0.325 L`, so black 0.59 and white 0.92. The library's fitted row reads sRGB 170 and 237 at the same two backdrops where Apple reads 191 and 228.
+
+G3. Both rows are now **measured**, from Apple's own reference images rather than from a fit. Neither is Apple's published algorithm. Treat both as version-pinned and re-measure before assuming they still hold.
+
+G3a. `faceMaxLuma` 0.60 and 0.35 are **un-fitted for our case**. They were fitted against a bright backdrop, which is the one measurement we do not have, and at a slope of 0.063 they do almost nothing. Leave them at the table values until a dark-glass-over-light-backdrop measurement exists, and do not tune them by eye. The case that would settle it is a light theme over light content, and the system does not have one, so this is a recorded deferral and not a loose end: the day a light theme exists there will be something to screenshot and the measurement takes five minutes.
+
+G3b. The face is a tone curve and lives in encoded sRGB end to end. Only the blur converts to linear. There is exactly one conversion boundary in the pipeline and it is at the blur (G12).
+
+G3c. `faceWhite` above 1.0 is an offset into extended range that the clamp then cuts, not a range to normalise into. Reading the pair as "map 0.125 to 1.125 onto 0 to 1" is the specific misreading that turns a backdrop of sRGB 20 into sRGB 100. Run it that way and every panel lifts from 25 to 100 and the text vanishes.
+
+G3d. The chroma gain of 1.30 survives the correction because it is measured, not fitted: the disc's blue channel reads 1.5 times its luma, and the gain reproduces that. The luminance half was wrong. The chroma half was right.
 
 G4. The face is per pixel and never a widget-wide average. A panel half over a dark cover and half over white must show both. Averaging collapses it to grey, which is exactly the failure we are fixing.
 
+G4a. The face is chosen by **backdrop luminance with hysteresis, not by theme**. A dark panel over a light page is not the dark face: with a slope of 0.063 the dark row over white gives sRGB 44. The theme alone does not tell you which row applies.
+
 G5. Saturation follows the backdrop per pixel: `sat = base * mix(1.2, 0.8, L)`. Dark backdrop, more vivid; bright backdrop, more muted.
 
-G6. Large surfaces bleed at the edge: strength ramps 0 to 0.8 as short_side goes 64 to 160, and the bleed is mixed over `(1 - smoothstep(0, thickness * 1.4, rimDist))²` at 0.35 weight. Dark bleed target is `0.125 + 0.375 * min(L, faceMaxLuma)` plus the backdrop's chroma.
+G6. Large surfaces bleed at the edge: strength ramps 0 to 0.8 as short_side goes 64 to 160, and the bleed is mixed over `(1 - smoothstep(0, thickness * 1.4, rimDist))²` at 0.35 weight. Dark bleed target is `faceBlack + 0.375 * min(L, faceMaxLuma)` plus the backdrop's chroma.
 
 G7. A surface with nothing behind it to sample uses the fixed tints and skips the face: `PANEL_TINT #14141452`, `RAIL_TINT #1010105e`, `BAR_TINT #14141458`. That is the only place those three survive.
 
@@ -344,7 +358,7 @@ Where the tree does not yet follow this guide. Each is a decision for him, not a
 1. `motion::Spring` integrates with semi-implicit Euler (`motion/src/lib.rs:69-80`), so a dropped 50 ms frame bends the trajectory. The solver becomes the closed form in §4; the API stays.
 2. `motion::Animated`, `tokens::curve` and the `duration_*` tokens are duration curves, forbidden by §4. They drive hover, press, focus and arrival (`desktop/src/lib.rs:889-918`).
 3. The bevel is a parabola, fixed at 16 px deep with a 20 px outward shift (`glass/src/refraction.rs:128-135`). Superseded by §3.1: arc profile, `B` and `A` size-adaptive, displacement inward. One change, and `MARGIN` can then fall from 24 to 8.
-4. The face does not exist. Every panel is a fixed `PANEL_TINT` at 32 percent, which is why the panels stay grey over any backdrop (`tokens/src/tokens.rs:30`). Superseded by §3.2; the tint survives only for `NoBackdrop`.
+4. The face does not exist. Every panel is a fixed `PANEL_TINT` at 32 percent, which is why the panels stay grey over any backdrop (`tokens/src/tokens.rs:30`). Superseded by §3.2; the tint survives only for `NoBackdrop`. Corrected 28 Dec: the first version of §3.2 carried the library's dark constants (0.125 / 1.125, slope 1.0). Measured against Apple's over-dark reference they transmit 100 percent of the backdrop range where Apple transmits 6, and they put a dark panel at sRGB 51 where Apple reads 29. Replaced by the measured line `0.107 + 0.063 L` in encoded sRGB. The 0.125 / 1.125 pair survives nowhere.
 5. There is no rim base and no dark hairline: the rim is Fresnel times a sheen with a 0.25 floor, 1 px wide, measured at +52 on the lit edge and +7 on the unlit one. Superseded by §3.3.
 6. The blur runs on sRGB bytes (`glass/src/glass.rs:362-425`), so it is a gamma-space Gaussian. §3 G12 requires linear light. This is the same error other implementations compensate for with a per-mode weight; we fix it instead.
 7. Saturation is not modulated by the backdrop, and there is no edge bleed on large surfaces. §3 G5 and G6.
