@@ -91,7 +91,26 @@ pub struct FrameAllocator {
     free: usize,
     used: usize,
     reserved: usize,
+    /// The addresses of the frames handed back most recently, newest last.
+    /// The release build's double-free guard reads this: a frame still in the
+    /// ring was freed and not allocated since.
+    recent: [usize; RECENT_FREES],
+    recent_next: usize,
 }
+
+/// How many of the last frees the shipped guard remembers.
+///
+/// A free list has no room to mark a frame as freed, and writing a mark into
+/// the frame itself is not available either: the frame is the caller's memory
+/// from the moment it is handed out, and a caller that writes to its first
+/// bytes would wipe any mark the allocator left there. So the check remembers
+/// the last frees in the allocator instead, at a fixed sixteen entries. It
+/// catches a frame freed twice with fewer than sixteen frees in between and no
+/// allocation of that frame, which is the shape a double free takes in
+/// practice: the same pointer released by two paths, or a loop that frees
+/// something it already freed. A double free further apart than that is not
+/// caught by this, and the debug build's walk of the whole list still is.
+const RECENT_FREES: usize = 16;
 
 /// The page-aligned half-open range `[start, end)` of a region, shrinking to
 /// whole pages that lie entirely inside it.
@@ -117,6 +136,8 @@ impl FrameAllocator {
             free: 0,
             used: 0,
             reserved: 0,
+            recent: [0; RECENT_FREES],
+            recent_next: 0,
         }
     }
 
@@ -181,6 +202,15 @@ impl FrameAllocator {
 
     pub fn alloc(&mut self) -> Option<Frame> {
         let frame = self.free_head?;
+        // The frame is leaving the free list, so it must leave the guard's
+        // memory too: otherwise a later, legitimate free of it would look like
+        // the second half of a double free.
+        let leaving = frame.addr();
+        for held in self.recent.iter_mut() {
+            if *held == leaving {
+                *held = 0;
+            }
+        }
         // SAFETY: a frame is on the list only while it is free and reachable
         // through the direct map.
         let next = unsafe { self.read_link(frame) };
@@ -196,13 +226,22 @@ impl FrameAllocator {
     /// `frame` must have come from this allocator, be page-aligned, and not
     /// already be free.
     pub unsafe fn free(&mut self, frame: Frame) {
-        debug_assert_eq!(frame.addr() % PAGE_SIZE, 0, "unaligned frame freed");
+        let addr = frame.addr();
+        // Both of these are real checks, in the release build too: a page put
+        // on the free list twice is handed to two owners, and every write
+        // after that is corruption with no obvious cause.
+        assert_eq!(addr % PAGE_SIZE, 0, "unaligned frame freed");
+        if addr != 0 && self.recent.iter().any(|&held| held == addr) {
+            panic!("double free of {:?}", frame);
+        }
         #[cfg(debug_assertions)]
         debug_assert!(
             unsafe { !self.is_on_free_list(frame) },
             "double free of {:?}",
             frame
         );
+        self.recent[self.recent_next] = addr;
+        self.recent_next = (self.recent_next + 1) % RECENT_FREES;
         // SAFETY: caller guarantees the frame is allocator-owned and mapped.
         unsafe { self.push(frame) };
         self.free += 1;
