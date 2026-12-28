@@ -452,6 +452,17 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // still.
     unsafe { ::core::arch::asm!("sti", options(nomem, nostack)) };
 
+    // Stage B, first half: two threads on their own stacks, alternating, with
+    // nothing else running. IPC is not here on purpose - the switch is proven
+    // alone first, because every later bug would be blamed on it otherwise.
+    use abi::thread::Threads;
+    let mut sched = kernel::thread::Scheduler::new();
+    let sched_address = &mut sched as *mut kernel::thread::Scheduler as usize;
+    sched.spawn(worker_a, sched_address).expect("a slot for thread A");
+    sched.spawn(worker_b, sched_address).expect("a slot for thread B");
+    sched.run_until_alone();
+    boot::debug_print("threads: both finished, back on the boot thread\n");
+
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.
     let mut heap = match kernel::heap::Heap::claim(&handover, heap_bytes()) {
@@ -803,4 +814,26 @@ fn panic(info: &::core::panic::PanicInfo) -> ! {
     }
     boot::debug_print("\n");
     boot::halt()
+}
+
+/// Two threads that take turns. Each says which step it is on, gives the CPU up,
+/// and stops when it has nothing left to say.
+extern "C" fn worker_a(arg: usize) -> ! {
+    worker(arg, "thread A step ")
+}
+
+extern "C" fn worker_b(arg: usize) -> ! {
+    worker(arg, "thread B step ")
+}
+
+fn worker(arg: usize, label: &str) -> ! {
+    use abi::thread::Threads;
+    // SAFETY: the scheduler outlives both threads and only one thread runs at a
+    // time, so this is the only live reference to it at this moment.
+    let sched = unsafe { &mut *(arg as *mut kernel::thread::Scheduler) };
+    for step in 0..3 {
+        kernel::memory::print_line(label, step, "");
+        sched.switch_next();
+    }
+    sched.finish()
 }

@@ -10,6 +10,7 @@
 pub mod color;
 pub mod service;
 pub mod surface;
+pub mod thread;
 
 pub use color::Color;
 pub use surface::{PixelFormat, Rect, Surface};
