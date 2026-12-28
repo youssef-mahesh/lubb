@@ -35,10 +35,10 @@ use tokens::tokens::color;
 /// The four zones at the design size. The buffers are sized from these, so
 /// they are constants rather than something computed at boot; the layout the
 /// desktop actually uses is checked against them before anything is drawn.
-const RAIL_RECT: Rect = Rect::new(-26, -26, 98, 754);
-const MAIN_RECT: Rect = Rect::new(88, -26, 876, 754);
-const RIGHT_RECT: Rect = Rect::new(980, -26, 326, 754);
-const BAR_RECT: Rect = Rect::new(88, 744, 1218, 82);
+const RAIL_RECT: Rect = desktop::DESIGN_RAIL;
+const MAIN_RECT: Rect = desktop::DESIGN_MAIN;
+const RIGHT_RECT: Rect = desktop::DESIGN_RIGHT;
+const BAR_RECT: Rect = desktop::DESIGN_BAR;
 
 const SCREEN_WIDTH: usize = Layout::DESIGN_WIDTH as usize;
 const SCREEN_HEIGHT: usize = Layout::DESIGN_HEIGHT as usize;
@@ -81,6 +81,10 @@ struct Buffers {
     /// frame, so this is a copy of that frame taken before the window is
     /// painted - the window is not in its own backdrop.
     window_backdrop: &'static mut [u32],
+    /// The window's bevel band samples the sharp frame outside its own edge, so
+    /// it needs the frame at full resolution with the same margin a panel's
+    /// backdrop has.
+    window_band: &'static mut [u32],
     panels: [GlassBuffers; 4],
 }
 
@@ -143,10 +147,17 @@ const WINDOW_DOWN: usize = 4;
 const WINDOW_SMALL_W: usize = WINDOW_WIDTH / WINDOW_DOWN;
 const WINDOW_SMALL_H: usize = WINDOW_HEIGHT / WINDOW_DOWN;
 
+/// The window's bevel band: the window plus the backdrop margin on every side,
+/// at full resolution.
+const WINDOW_MARGIN: usize = 22;
+const WINDOW_BAND_W: usize = WINDOW_WIDTH + 2 * WINDOW_MARGIN;
+const WINDOW_BAND_H: usize = WINDOW_HEIGHT + 2 * WINDOW_MARGIN;
+
 const fn heap_bytes() -> usize {
     let words = SCREEN_WIDTH * SCREEN_HEIGHT * 2
         + WINDOW_WIDTH * WINDOW_HEIGHT
         + WINDOW_SMALL_W * WINDOW_SMALL_H
+        + WINDOW_BAND_W * WINDOW_BAND_H
         + panel_words(RAIL_RECT)
         + panel_words(MAIN_RECT)
         + panel_words(RIGHT_RECT)
@@ -185,6 +196,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     let window = make_canvas(heap, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     let window_shadow = heap.bytes(shadow_pixels(WINDOW_RECT), 1).ok_or(short)?;
     let window_backdrop = heap.words(WINDOW_SMALL_W * WINDOW_SMALL_H).ok_or(short)?;
+    let window_band = heap.words(WINDOW_BAND_W * WINDOW_BAND_H).ok_or(short)?;
     let panels = [
         panel(heap, RAIL_RECT)?,
         panel(heap, MAIN_RECT)?,
@@ -197,6 +209,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
         window,
         window_shadow,
         window_backdrop,
+        window_band,
         panels,
     })
 }
@@ -611,6 +624,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         window,
         window_shadow,
         window_backdrop,
+        window_band,
         panels: [rail, main_panel, right_panel, bar],
     } = match buffers(&mut heap) {
         Ok(buffers) => buffers,
@@ -782,6 +796,38 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             )
         };
         compositor.window_backdrop(screen, rect, &backdrop);
+        // The band's backdrop: the sharp frame under the window, with the
+        // margin the refraction reaches into. Its origin is the window's, so a
+        // sample at the window's own coordinates lands where it should.
+        let raw = unsafe {
+            Surface::from_buffer(
+                window_band.as_mut_ptr(),
+                WINDOW_BAND_W,
+                WINDOW_BAND_H,
+                format,
+            )
+        };
+        // Copy first, while the surface's origin is its own top-left; the
+        // origin is moved afterwards so a sample at the window's own
+        // coordinates lands on the frame. Setting it first copies nothing -
+        // the destination rectangle falls outside the surface - and the band
+        // then refracts black.
+        raw.copy_rect(
+            Rect::new(0, 0, WINDOW_BAND_W as i32, WINDOW_BAND_H as i32),
+            screen,
+            Rect::new(
+                WINDOW_X - WINDOW_MARGIN as i32,
+                WINDOW_Y - WINDOW_MARGIN as i32,
+                WINDOW_BAND_W as i32,
+                WINDOW_BAND_H as i32,
+            ),
+        );
+        // The band sits a margin outside the window's own top-left, and the
+        // window paints in canvas coordinates, so its origin is minus the
+        // margin - not the window's position on the screen, which is where the
+        // first version put it and the band then sampled past the end of the
+        // buffer and came out black.
+        let band = raw.with_origin(-(WINDOW_MARGIN as i32), -(WINDOW_MARGIN as i32));
         desktop::paint_window(
             &surface,
             Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
@@ -791,6 +837,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             elevation,
             whiten,
             window_light,
+            Some((&band, desktop.panel_tint(1))),
         );
         // The window's own shadow, built from the window's own silhouette in
         // screen coordinates, so it falls where the window is and not where

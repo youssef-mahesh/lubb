@@ -416,6 +416,11 @@ G11l. **A raised element is the material, not white over it.** `RAISED` was whit
 
 **Known trap, not fixed:** the bleed rects that make a surface flush with the screen edge live in two places - `Layout::for_screen` and the `*_RECT` constants in `os/src/main.rs` that size the panel buffers. They disagreed once and the buffers overran, which is a panic at boot rather than a visual defect. They are in step now; making the constants derive from the layout is the next thing that will bite.
 
+
+G11m. **The bevel band belongs to every surface.** A window refracts through the same band a panel does: the same `refraction::paint`, the same width, the same tint, the same outward displacement and the same falloff, from a full-resolution copy of the frame taken with the backdrop margin around the window. Measured on the window's left edge at y=450: the band's edge pixel reads 108,85,71, the band falls to 76,58,48 two pixels in and climbs smoothly to the face's 92,73,63 by fourteen pixels in, against the panel's own band which runs the same shape. That was the last structural difference between a window and a panel; what is left is elevation.
+
+Two traps, both hit once: the band's buffer must be copied while its origin is its own top-left, because the destination rectangle is checked against the surface's bounds and with the origin already moved the copy writes nothing and the band refracts black; and the origin afterwards is minus the margin, not minus the window's screen position, because the window paints in canvas coordinates.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
