@@ -101,6 +101,25 @@ Phase 3 of 9. This is a preview, not a system to use.
 - **The desktop is an example consumer in this repository.** It is not part of
   the kernel and will move to its own repository.
 
+## Where it stands tonight
+
+The desktop boots to a still frame at 1280x800 in about 6.9 seconds under TCG,
+and holds 62.5 fps with the frame at 8.68 ms across four damaged regions. Four
+glass panels carry a generated dusk scene through a blurred tint. A window sits
+above one of them: it samples the composited frame rather than the wallpaper, so
+the panel shows through it, its ridge softened over thirty-six pixels the way the
+panel's own is over thirty; it stands 1.19 times its own face above that panel
+and mixes eighteen percent toward white, so the warm scene behind it comes
+through as a lit warm surface; it casts a shadow forty levels deep; and its edge
+is a ramp in the distance field multiplied by the shape's own coverage, which is
+the same expression the panels' edges use, so a corner cannot break and an arc
+cannot staircase.
+
+What it is not: usable. Nothing can be dragged, focused or typed into; the panels
+are a blurred tint with a rim and no refraction; the video in `docs/video` is from
+before tonight; and none of it has been measured with anything moving, because
+nothing moves. It is a still image of a desktop that runs.
+
 ## What it looks like
 
 ![The performance panel](docs/screenshots/lubb-panel.png)
