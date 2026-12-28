@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/abi", "crates/memory", "crates/tokens", "crates/gfx", "crates/motion", "crates/glass", "crates/type", "crates/widgets", "kit", "desktop", "kernel", "os", "gallery"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# A kernel cannot unwind: there is nothing to unwind into.
+[profile.dev]
+panic = "abort"
+
+# Tests unwind: a kernel cannot, but a host test that cannot unwind cannot
+# report a failure either.
+[profile.test]
+panic = "unwind"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true

@@ -1,0 +1,445 @@
+//! The fault screen.
+//!
+//! When the kernel faults it draws a readable screen instead of going black:
+//! which exception, the faulting address, the instruction pointer, the
+//! registers, and the last stage the kernel said it was in. Then it stops.
+//!
+//! The font is built in and is part of this file. A fault path must not depend
+//! on the thing that may have crashed, and the type stack is a lot of code that
+//! a fault could be the result of. It is a 5x7 bitmap in an 8x8 cell, drawn at
+//! 2x on the same 8 px grid and the same 48 px margin the desktop uses, so a
+//! fault looks like this system having a bad day rather than a different
+//! program.
+
+use abi::surface::{Channel, PixelFormat, Rect, Surface};
+use ::core::arch::asm;
+
+/// What the kernel was doing, in order. The fault screen prints the last one
+/// that was set, which is usually enough to tell a bad pointer in the driver
+/// probe from one in the frame loop.
+pub const STAGES: [&str; 8] = [
+    "START",
+    "HANDOVER",
+    "FRAMEBUFFER",
+    "SERVICES",
+    "BACKGROUND",
+    "GLASS",
+    "FIRST FRAME",
+    "FRAME LOOP",
+];
+
+static mut STAGE: u8 = 0;
+
+/// The screen, as a pointer and a size. The fault handler has no arguments and
+/// no context, so it needs somewhere to find the framebuffer; this is the one
+/// piece of global state in the kernel, and it is set once, at boot, before
+/// anything can fault.
+static mut SCREEN_BASE: *mut u32 = ::core::ptr::null_mut();
+static mut SCREEN_WIDTH: i32 = 0;
+static mut SCREEN_HEIGHT: i32 = 0;
+
+/// Tells the fault screen where to draw. Called once, from the boot path.
+pub fn set_screen(surface: &Surface) {
+    unsafe {
+        SCREEN_BASE = surface.base_ptr().cast::<u32>();
+        SCREEN_WIDTH = surface.width as i32;
+        SCREEN_HEIGHT = surface.height as i32;
+    }
+}
+
+/// Records how far the kernel got. Called from the boot path and the loop.
+pub fn stage(stage: u8) {
+    unsafe {
+        STAGE = stage;
+    }
+}
+
+/// The registers and the frame the CPU pushed, in the order the stub leaves
+/// them on the stack.
+#[repr(C)]
+pub struct Frame {
+    pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
+    pub r11: u64, pub r10: u64, pub r9: u64, pub r8: u64,
+    pub rbp: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64,
+    pub rcx: u64, pub rbx: u64, pub rax: u64,
+    pub vector: u64, pub error: u64,
+    pub rip: u64, pub cs: u64, pub rflags: u64, pub rsp: u64, pub ss: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct Gate {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    flags: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+#[repr(C, packed)]
+struct Descriptor {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: [Gate; 32] = [Gate {
+    offset_low: 0, selector: 0, ist: 0, flags: 0, offset_mid: 0, offset_high: 0, zero: 0,
+}; 32];
+
+/// Installs the handlers. Every vector goes to its own stub so the handler can
+/// say which one fired.
+pub fn install() {
+    let stubs: [unsafe extern "C" fn(); 32] = [
+        fault_stub_0,
+        fault_stub_1,
+        fault_stub_2,
+        fault_stub_3,
+        fault_stub_4,
+        fault_stub_5,
+        fault_stub_6,
+        fault_stub_7,
+        fault_stub_8,
+        fault_stub_9,
+        fault_stub_10,
+        fault_stub_11,
+        fault_stub_12,
+        fault_stub_13,
+        fault_stub_14,
+        fault_stub_15,
+        fault_stub_16,
+        fault_stub_17,
+        fault_stub_18,
+        fault_stub_19,
+        fault_stub_20,
+        fault_stub_21,
+        fault_stub_22,
+        fault_stub_23,
+        fault_stub_24,
+        fault_stub_25,
+        fault_stub_26,
+        fault_stub_27,
+        fault_stub_28,
+        fault_stub_29,
+        fault_stub_30,
+        fault_stub_31,
+    ];
+    let selector: u16;
+    unsafe {
+        asm!("mov {0:x}, cs", out(reg) selector);
+        for (index, stub) in stubs.iter().enumerate() {
+            let address = *stub as usize as u64;
+            IDT[index] = Gate {
+                offset_low: address as u16,
+                selector,
+                ist: 0,
+                flags: 0x8E,
+                offset_mid: (address >> 16) as u16,
+                offset_high: (address >> 32) as u32,
+                zero: 0,
+            };
+        }
+        let descriptor = Descriptor {
+            limit: (::core::mem::size_of::<[Gate; 32]>() - 1) as u16,
+            base: ::core::ptr::addr_of!(IDT) as u64,
+        };
+        asm!("lidt [{}]", in(reg) &descriptor, options(readonly, nostack, preserves_flags));
+    }
+    let _ = fault_stub_0 as unsafe extern "C" fn();
+}
+
+extern "C" { fn fault_stub_0(); }
+extern "C" { fn fault_stub_1(); }
+extern "C" { fn fault_stub_2(); }
+extern "C" { fn fault_stub_3(); }
+extern "C" { fn fault_stub_4(); }
+extern "C" { fn fault_stub_5(); }
+extern "C" { fn fault_stub_6(); }
+extern "C" { fn fault_stub_7(); }
+extern "C" { fn fault_stub_8(); }
+extern "C" { fn fault_stub_9(); }
+extern "C" { fn fault_stub_10(); }
+extern "C" { fn fault_stub_11(); }
+extern "C" { fn fault_stub_12(); }
+extern "C" { fn fault_stub_13(); }
+extern "C" { fn fault_stub_14(); }
+extern "C" { fn fault_stub_15(); }
+extern "C" { fn fault_stub_16(); }
+extern "C" { fn fault_stub_17(); }
+extern "C" { fn fault_stub_18(); }
+extern "C" { fn fault_stub_19(); }
+extern "C" { fn fault_stub_20(); }
+extern "C" { fn fault_stub_21(); }
+extern "C" { fn fault_stub_22(); }
+extern "C" { fn fault_stub_23(); }
+extern "C" { fn fault_stub_24(); }
+extern "C" { fn fault_stub_25(); }
+extern "C" { fn fault_stub_26(); }
+extern "C" { fn fault_stub_27(); }
+extern "C" { fn fault_stub_28(); }
+extern "C" { fn fault_stub_29(); }
+extern "C" { fn fault_stub_30(); }
+extern "C" { fn fault_stub_31(); }
+
+// A vector that pushes an error code already has one on the stack, so its stub
+// pushes only the vector number; every other vector gets a zero in the error
+// slot so one frame layout describes all of them.
+::core::arch::global_asm!(
+    ".global fault_stub_0\nfault_stub_0:\n    push 0\n    push 0\n    jmp fault_common\n    .global fault_stub_1\nfault_stub_1:\n    push 0\n    push 1\n    jmp fault_common\n    .global fault_stub_2\nfault_stub_2:\n    push 0\n    push 2\n    jmp fault_common\n    .global fault_stub_3\nfault_stub_3:\n    push 0\n    push 3\n    jmp fault_common\n    .global fault_stub_4\nfault_stub_4:\n    push 0\n    push 4\n    jmp fault_common\n    .global fault_stub_5\nfault_stub_5:\n    push 0\n    push 5\n    jmp fault_common\n    .global fault_stub_6\nfault_stub_6:\n    push 0\n    push 6\n    jmp fault_common\n    .global fault_stub_7\nfault_stub_7:\n    push 0\n    push 7\n    jmp fault_common\n    .global fault_stub_8\nfault_stub_8:\n    push 8\n    jmp fault_common\n    .global fault_stub_9\nfault_stub_9:\n    push 0\n    push 9\n    jmp fault_common\n    .global fault_stub_10\nfault_stub_10:\n    push 10\n    jmp fault_common\n    .global fault_stub_11\nfault_stub_11:\n    push 11\n    jmp fault_common\n    .global fault_stub_12\nfault_stub_12:\n    push 12\n    jmp fault_common\n    .global fault_stub_13\nfault_stub_13:\n    push 13\n    jmp fault_common\n    .global fault_stub_14\nfault_stub_14:\n    push 14\n    jmp fault_common\n    .global fault_stub_15\nfault_stub_15:\n    push 0\n    push 15\n    jmp fault_common\n    .global fault_stub_16\nfault_stub_16:\n    push 0\n    push 16\n    jmp fault_common\n    .global fault_stub_17\nfault_stub_17:\n    push 17\n    jmp fault_common\n    .global fault_stub_18\nfault_stub_18:\n    push 0\n    push 18\n    jmp fault_common\n    .global fault_stub_19\nfault_stub_19:\n    push 0\n    push 19\n    jmp fault_common\n    .global fault_stub_20\nfault_stub_20:\n    push 0\n    push 20\n    jmp fault_common\n    .global fault_stub_21\nfault_stub_21:\n    push 21\n    jmp fault_common\n    .global fault_stub_22\nfault_stub_22:\n    push 0\n    push 22\n    jmp fault_common\n    .global fault_stub_23\nfault_stub_23:\n    push 0\n    push 23\n    jmp fault_common\n    .global fault_stub_24\nfault_stub_24:\n    push 0\n    push 24\n    jmp fault_common\n    .global fault_stub_25\nfault_stub_25:\n    push 0\n    push 25\n    jmp fault_common\n    .global fault_stub_26\nfault_stub_26:\n    push 0\n    push 26\n    jmp fault_common\n    .global fault_stub_27\nfault_stub_27:\n    push 0\n    push 27\n    jmp fault_common\n    .global fault_stub_28\nfault_stub_28:\n    push 0\n    push 28\n    jmp fault_common\n    .global fault_stub_29\nfault_stub_29:\n    push 29\n    jmp fault_common\n    .global fault_stub_30\nfault_stub_30:\n    push 30\n    jmp fault_common\n    .global fault_stub_31\nfault_stub_31:\n    push 0\n    push 31\n    jmp fault_common\n    .global fault_common\nfault_common:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call fault_handle\n1:  cli\n    hlt\n    jmp 1b"
+);
+
+/// The font: five columns a glyph, low bit is the top row, in an eight pixel
+/// cell.
+const FONT: [(char, [u8; 5]); 51] = [
+    (' ', [0x00, 0x00, 0x00, 0x00, 0x00]),
+    ('A', [0x7E, 0x11, 0x11, 0x11, 0x7E]),
+    ('B', [0x7F, 0x49, 0x49, 0x49, 0x36]),
+    ('C', [0x3E, 0x41, 0x41, 0x41, 0x22]),
+    ('D', [0x7F, 0x41, 0x41, 0x22, 0x1C]),
+    ('E', [0x7F, 0x49, 0x49, 0x49, 0x41]),
+    ('F', [0x7F, 0x09, 0x09, 0x09, 0x01]),
+    ('G', [0x3E, 0x41, 0x49, 0x49, 0x7A]),
+    ('H', [0x7F, 0x08, 0x08, 0x08, 0x7F]),
+    ('I', [0x00, 0x41, 0x7F, 0x41, 0x00]),
+    ('J', [0x20, 0x40, 0x41, 0x3F, 0x01]),
+    ('K', [0x7F, 0x08, 0x14, 0x22, 0x41]),
+    ('L', [0x7F, 0x40, 0x40, 0x40, 0x40]),
+    ('M', [0x7F, 0x02, 0x0C, 0x02, 0x7F]),
+    ('N', [0x7F, 0x04, 0x08, 0x10, 0x7F]),
+    ('O', [0x3E, 0x41, 0x41, 0x41, 0x3E]),
+    ('P', [0x7F, 0x09, 0x09, 0x09, 0x06]),
+    ('Q', [0x3E, 0x41, 0x51, 0x21, 0x5E]),
+    ('R', [0x7F, 0x09, 0x19, 0x29, 0x46]),
+    ('S', [0x46, 0x49, 0x49, 0x49, 0x31]),
+    ('T', [0x01, 0x01, 0x7F, 0x01, 0x01]),
+    ('U', [0x3F, 0x40, 0x40, 0x40, 0x3F]),
+    ('V', [0x1F, 0x20, 0x40, 0x20, 0x1F]),
+    ('W', [0x3F, 0x40, 0x38, 0x40, 0x3F]),
+    ('X', [0x63, 0x14, 0x08, 0x14, 0x63]),
+    ('Y', [0x07, 0x08, 0x70, 0x08, 0x07]),
+    ('Z', [0x61, 0x51, 0x49, 0x45, 0x43]),
+    ('0', [0x3E, 0x51, 0x49, 0x45, 0x3E]),
+    ('1', [0x00, 0x42, 0x7F, 0x40, 0x00]),
+    ('2', [0x42, 0x61, 0x51, 0x49, 0x46]),
+    ('3', [0x21, 0x41, 0x45, 0x4B, 0x31]),
+    ('4', [0x18, 0x14, 0x12, 0x7F, 0x10]),
+    ('5', [0x27, 0x45, 0x45, 0x45, 0x39]),
+    ('6', [0x3C, 0x4A, 0x49, 0x49, 0x30]),
+    ('7', [0x01, 0x71, 0x09, 0x05, 0x03]),
+    ('8', [0x36, 0x49, 0x49, 0x49, 0x36]),
+    ('9', [0x06, 0x49, 0x49, 0x29, 0x1E]),
+    (':', [0x00, 0x36, 0x36, 0x00, 0x00]),
+    ('.', [0x00, 0x40, 0x60, 0x00, 0x00]),
+    ('-', [0x08, 0x08, 0x08, 0x08, 0x08]),
+    ('/', [0x20, 0x10, 0x08, 0x04, 0x02]),
+    ('#', [0x14, 0x7F, 0x14, 0x7F, 0x14]),
+    ('(', [0x00, 0x1C, 0x22, 0x41, 0x00]),
+    (')', [0x00, 0x41, 0x22, 0x1C, 0x00]),
+    ('?', [0x02, 0x01, 0x51, 0x09, 0x06]),
+    (',', [0x00, 0x50, 0x30, 0x00, 0x00]),
+    ('=', [0x14, 0x14, 0x14, 0x14, 0x14]),
+    ('+', [0x08, 0x08, 0x3E, 0x08, 0x08]),
+    ('*', [0x14, 0x08, 0x3E, 0x08, 0x14]),
+    ('\'', [0x00, 0x05, 0x03, 0x00, 0x00]),
+    ('_', [0x40, 0x40, 0x40, 0x40, 0x40]),
+];
+
+fn glyph(c: char) -> [u8; 5] {
+    for (ch, columns) in FONT.iter() {
+        if *ch == c {
+            return *columns;
+        }
+    }
+    [0x7F, 0x41, 0x41, 0x41, 0x7F]
+}
+
+/// Where the screen is and how big the type is.
+struct Painter {
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    scale: i32,
+    ink: u32,
+    paper: u32,
+    dim: u32,
+}
+
+impl Painter {
+    fn clear(&self, surface: &Surface) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                surface.write(x, y, decode(self.paper));
+            }
+        }
+    }
+
+    fn text(&mut self, surface: &Surface, text: &str, color: u32) {
+        for c in text.chars() {
+            let columns = glyph(c);
+            for (column, bits) in columns.iter().enumerate() {
+                for row in 0..7 {
+                    if bits & (1 << row) == 0 {
+                        continue;
+                    }
+                    let px = self.x + column as i32 * self.scale;
+                    let py = self.y + row as i32 * self.scale;
+                    for dy in 0..self.scale {
+                        for dx in 0..self.scale {
+                            let (x, y) = (px + dx, py + dy);
+                            if x >= 0 && y >= 0 && x < self.width && y < self.height {
+                                surface.write(x, y, decode(color));
+                            }
+                        }
+                    }
+                }
+            }
+            self.x += 6 * self.scale;
+        }
+    }
+
+    fn line(&mut self, surface: &Surface, label: &str, value: u64, color: u32) {
+        self.x = MARGIN;
+        self.text(surface, label, self.dim);
+        self.text(surface, " ", color);
+        self.hex(surface, value, color);
+        self.y += LINE;
+    }
+
+    fn hex(&mut self, surface: &Surface, value: u64, color: u32) {
+        let digits = b"0123456789ABCDEF";
+        let mut buffer = [0u8; 18];
+        buffer[0] = b'0';
+        buffer[1] = b'X';
+        for index in 0..16 {
+            let nibble = ((value >> ((15 - index) * 4)) & 0xF) as usize;
+            buffer[2 + index] = digits[nibble];
+        }
+        let mut start = 0;
+        // Trim leading zeros, but keep one.
+        while start < 14 && buffer[2 + start] == b'0' {
+            start += 1;
+        }
+        let text = ::core::str::from_utf8(&buffer[start..]).unwrap_or("0X0");
+        self.text(surface, text, color);
+    }
+}
+
+const MARGIN: i32 = 48;
+const LINE: i32 = 28;
+
+fn decode(pixel: u32) -> abi::Color {
+    abi::Color {
+        r: (pixel & 0xFF) as u8,
+        g: ((pixel >> 8) & 0xFF) as u8,
+        b: ((pixel >> 16) & 0xFF) as u8,
+        a: 255,
+    }
+}
+
+/// The one entry the stub calls. Never returns.
+#[no_mangle]
+pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
+    let frame = unsafe { &*frame };
+    let vector = frame.vector as usize;
+    let name = if vector < 32 { NAMES[vector] } else { "?" };
+    let long = if vector < 32 { LONG[vector] } else { "UNKNOWN" };
+    let stage = unsafe { STAGE as usize };
+    let stage_name = STAGES.get(stage).copied().unwrap_or("UNKNOWN");
+
+    // The address that faulted: CR2 for a page fault, otherwise the
+    // instruction that faulted.
+    let address: u64 = if vector == 14 {
+        let value: u64;
+        unsafe { asm!("mov {}, cr2", out(reg) value) };
+        value
+    } else {
+        frame.rip
+    };
+
+    // Say it on the debug console too: a machine that stops with only a
+    // picture is harder to diagnose than one that also says what happened.
+    crate::boot::debug_print("fault: ");
+    crate::boot::debug_print(name);
+    crate::boot::debug_print("\n");
+    crate::memory::print_line("fault: address ", address as usize, "");
+    crate::memory::print_line("fault: rip ", frame.rip as usize, "");
+    crate::memory::print_line("fault: stage ", stage, "");
+
+    unsafe {
+        let format = PixelFormat {
+            red: Channel::new(0, 8),
+            green: Channel::new(8, 8),
+            blue: Channel::new(16, 8),
+            bytes_per_pixel: 4,
+        };
+        let buffer = SCREEN_BASE;
+        let (width, height) = (SCREEN_WIDTH, SCREEN_HEIGHT);
+        if buffer.is_null() || width <= 0 || height <= 0 {
+            loop {
+                asm!("cli", "hlt", options(nomem, nostack));
+            }
+        }
+        let surface = Surface::from_buffer(buffer, width as usize, height as usize, format);
+        let mut painter = Painter {
+            width,
+            height,
+            x: MARGIN,
+            y: MARGIN,
+            scale: 2,
+            ink: 0x00F0F0F2,
+            paper: 0x000B0B0B,
+            dim: 0x009A9AA0,
+        };
+        painter.clear(&surface);
+
+        painter.x = MARGIN;
+        painter.text(&surface, "LUBB FAULT", painter.ink);
+        painter.y += LINE + 12;
+
+        painter.x = MARGIN;
+        painter.text(&surface, "EXCEPTION ", painter.dim);
+        painter.text(&surface, name, painter.ink);
+        painter.text(&surface, "  ", painter.dim);
+        painter.text(&surface, long, painter.ink);
+        painter.y += LINE;
+
+        painter.line(&surface, "VECTOR", frame.vector, painter.ink);
+        painter.line(&surface, "ERROR", frame.error, painter.ink);
+        painter.line(&surface, "ADDRESS", address, painter.ink);
+        painter.line(&surface, "RIP", frame.rip, painter.ink);
+        painter.line(&surface, "RSP", frame.rsp, painter.ink);
+        painter.y += 8;
+        painter.x = MARGIN;
+        painter.text(&surface, "LAST STAGE ", painter.dim);
+        painter.text(&surface, stage_name, painter.ink);
+        painter.y += LINE + 8;
+
+        painter.line(&surface, "RAX", frame.rax, painter.ink);
+        painter.line(&surface, "RBX", frame.rbx, painter.ink);
+        painter.line(&surface, "RCX", frame.rcx, painter.ink);
+        painter.line(&surface, "RDX", frame.rdx, painter.ink);
+        painter.line(&surface, "RSI", frame.rsi, painter.ink);
+        painter.line(&surface, "RDI", frame.rdi, painter.ink);
+        painter.line(&surface, "RBP", frame.rbp, painter.ink);
+        painter.line(&surface, "R8 ", frame.r8, painter.ink);
+        painter.line(&surface, "R9 ", frame.r9, painter.ink);
+        painter.line(&surface, "R10", frame.r10, painter.ink);
+        painter.line(&surface, "R11", frame.r11, painter.ink);
+        painter.line(&surface, "R12", frame.r12, painter.ink);
+        painter.line(&surface, "R13", frame.r13, painter.ink);
+        painter.line(&surface, "R14", frame.r14, painter.ink);
+        painter.line(&surface, "R15", frame.r15, painter.ink);
+    }
+
+    loop {
+        unsafe {
+            asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+
+const NAMES: [&str; 32] = ["DE","DBG","NMI","BP","OF","BR","UD","NM","DF","CSO","TS","NP","SS","GP","PF","RSV","MF","AC","MC","XM","VE","CP","23","24","25","26","27","28","VC","SX","30","31"];
+const LONG: [&str; 32] = ["DIVIDE ERROR","DEBUG","NON-MASKABLE INTERRUPT","BREAKPOINT","OVERFLOW","BOUND RANGE","INVALID OPCODE","NO MATH UNIT","DOUBLE FAULT","COPROCESSOR SEGMENT","INVALID TSS","SEGMENT NOT PRESENT","STACK FAULT","GENERAL PROTECTION","PAGE FAULT","RESERVED","X87 FAULT","ALIGNMENT CHECK","MACHINE CHECK","SIMD FAULT","VIRTUALIZATION","CONTROL PROTECTION","RESERVED","RESERVED","RESERVED","RESERVED","RESERVED","RESERVED","VMM COMMUNICATION","SECURITY","RESERVED","RESERVED"];

@@ -1,0 +1,193 @@
+# Lubb (لُبّ)
+
+**Lubb is a kernel written from scratch in Rust, from the bootloader up, with a
+desktop that runs on it as an ordinary program. It is not an operating system,
+and it is not a Linux distribution.**
+
+"Lubb" means the core of a thing. The name belongs to the kernel; the system
+that will sit on top of it does not have a name yet.
+
+## Why
+
+> **Pending the author's word.** The paragraph below is a draft: he approves,
+> replaces or cuts it. Until then this section is not final.
+
+Everything here is built around one rule: nothing exists without a need. A
+module, a token, a border, a frame of animation is in the tree because something
+calls it today, and it leaves the day nothing does. That is a harder rule than
+it sounds, and it is why this kernel is small enough to read in an evening and
+why the desktop has no decoration it cannot justify.
+
+## What works today
+
+Measured on QEMU 6.2 with TCG, no KVM, 512 MB of RAM, a 1280x800 framebuffer and
+OVMF firmware. The emulator dominates the boot number: firmware alone is about
+4.0 of the 5.4 seconds.
+
+| | |
+| --- | --- |
+| Power-on to first frame | 5376 ms (firmware 3998, bootloader 294, kernel 1072) |
+| Kernel entry to first frame | 1072 ms |
+| Frame time, steady state | 9.7 to 12.8 ms |
+| Frame rate | 62.5 fps, from a 16 ms frame target |
+| Damaged area, typical frame | about 135,000 px in 4 regions |
+| Host tests | 14 in the tree, plus 63 in the memory crate (not yet wired) |
+
+- **Boot.** Limine hands over the framebuffer and the memory map. x86_64, UEFI
+  only, no BIOS path.
+- **A desktop.** Four zones on one grid: a narrow rail, a main panel, a right
+  panel reporting what the machine is doing, and a command bar. Dark grey and
+  black throughout; every colour is within two steps across R, G and B.
+- **Glass.** Each panel is a sheet over the scene behind it: blurred, tinted and
+  refracted at the bevel, with a shadow under it. The scene is ridges in mist
+  with one soft light.
+- **Input.** PS/2 keyboard and mouse, polled by the kernel: modifiers, arrows,
+  enter, escape, and enough layout to type a command. A compositor-drawn
+  pointer that moves without a frame of lag.
+- **Interaction.** Rail items highlight on hover and switch the main panel.
+  ctrl-k focuses the command bar. Typing appears. `grid` draws the layout grid;
+  `overview`, `system`, `input` and `power` switch the panel. Everything that
+  moves goes through one spring.
+- **Type.** IBM Plex Sans and IBM Plex Mono, rasterised at build time into an
+  antialiased coverage atlas: 6 styles, 105 glyphs, real advances and real
+  kerning taken from the font's own tables.
+- **A fault screen.** When the kernel faults it draws what happened instead of
+  going black: the exception and its vector, the faulting address, the
+  instruction pointer, the stack pointer, all fifteen registers, and the last
+  stage the kernel said it was in. It carries its own 5x7 bitmap font, because
+  a fault path must not depend on the render stack that may have caused it.
+- **The frame loop.** Damage rectangles, not full repaints. Each frame reports
+  its own cost and its damaged-region count on screen, where it can be checked
+  against the table above.
+
+## What does not work yet
+
+Phase 1 of 9. This is a preview, not a system to use.
+
+- **No user mode, no syscalls, no program loader.** Nothing runs on Lubb except
+  the desktop compiled into the image.
+- **No filesystem and no storage driver.** The storage service reports nothing
+  because there is nothing to report.
+- **No network.**
+- **One core, no scheduler, no locks.** The kernel assumes a single CPU.
+- **Memory management is written and tested but not wired in.** A physical
+  frame allocator and 4-level paging sit in the tree with 63 tests; the kernel
+  does not use them yet.
+- **Not hardened, not audited, not secure.** There is no address-space
+  isolation to break yet, and no security review of any kind.
+- **Latin script only.** Arabic is not shaped or rendered. IBM Plex Sans Arabic
+  exists in the same family and is the route when the interface needs it.
+- **The desktop is an example consumer in this repository.** It is not part of
+  the kernel and will move to its own repository.
+
+<!-- TODO(video): add the line pointing at docs/video/lubb-desktop.mp4 once the
+recording is final. It is left out here on purpose: the frame loop changes next,
+so the recording would be replaced. -->
+
+## Build and run
+
+Needs a nightly Rust toolchain, `xorriso`, `qemu-system-x86_64` and the OVMF
+firmware.
+
+```sh
+./build.sh    # the bootable ISO
+./run.sh      # boot it in QEMU
+```
+
+The gallery renders the kit on the host, with no boot at all:
+
+```sh
+cargo run --release --target x86_64-unknown-linux-gnu --bin gallery
+```
+
+## Architecture
+
+One dependency direction, bottom to top. A crate may use the ones below it and
+never the ones above it, and `tools/check-deps.sh` fails the build when one
+does.
+
+| crate | holds | depends on |
+| --- | --- | --- |
+| `crates/abi` | surface, event queue, millisecond clock, present | nothing |
+| `crates/tokens` | colours, spacing, radii, blur, durations, curves, theme, scene | abi |
+| `crates/gfx` | the rasteriser: pixels, blending, the shape field, strokes | abi, tokens |
+| `crates/motion` | springs, curves, animated values | tokens |
+| `crates/glass` | refraction, blur, bevel, shadow | tokens, gfx |
+| `crates/type` | the atlas baked at build time, and text layout | tokens, gfx |
+| `crates/widgets` | the nine components and the ten icons | tokens, gfx, motion, glass, type |
+| `desktop` | the four zones: one example consumer | the above |
+| `kernel` | boot, arch, drivers, the fault screen | abi |
+| `os` | the frame loop, the buffers, the composition | kernel, desktop |
+
+**The kernel does not depend on the desktop, and that is checked rather than
+claimed.** Remove the desktop and the composition root from the workspace and
+the kernel library still builds:
+
+```
+$ cargo build --release -p lubb-kernel --target x86_64-unknown-none
+   Compiling lubb-kernel v0.1.0
+    Finished `release` profile [optimized + full debuginfo] target(s) in 1.04s
+```
+
+Every layer has a host test that runs with no kernel, no emulator and no
+framebuffer: the theme parses a file, the rasteriser fills the pixels it should,
+a panel changes what is behind it, a spring settles, an advance grows with the
+text, a component draws in all five states.
+
+**What a program needs to run on Lubb**, once there is a loader: a surface, a
+queue of events, a clock in milliseconds, and a way to present. That is the
+whole ABI, and it is `crates/abi`.
+
+**What a desktop must implement to replace this one:** draw into a surface it
+is given, read the event queue, and present damaged rectangles. The four zones
+here are one implementation of that, not a requirement.
+
+Every visual value is data: colours, spacing, radii, blur, shadows, durations
+and curves come from `theme/dark.theme` at runtime, with the compiled table as
+the default. The scene behind the glass is in the same file.
+
+## Philosophy
+
+- **Nothing exists without a need.** Every module, trait and file is here
+  because something calls it today.
+- **Rule zero.** One edge per surface. A panel does not get a second border, a
+  component does not get a decoration, and a token nothing reads is deleted.
+- **Everything must be justified.** If a value cannot be named as a token, the
+  component is missing a token, not a constant.
+- **Dead code fails the build.** Unused code is a claim nobody checked.
+- **The kernel does not know the desktop exists.**
+
+## Roadmap
+
+1. **The kernel and the desktop** - boot, framebuffer, the kit, four zones. This
+   repository today. *Done.*
+2. **Failure and memory** - the fault screen, the physical frame allocator,
+   4-level paging, the heap, guard pages. *In progress: the fault screen is
+   done, the memory crate is written and tested but not yet wired.*
+3. **CPU and time** - GDT and IDT, APICs, syscall entry, TSC and HPET, the timer
+   queue, preemption.
+4. **Processes** - threads, a scheduler, context switch, ring 3, a program
+   loader.
+5. **Communication** - message passing, shared memory, pipes, capability
+   handles, a per-process namespace.
+6. **Drivers and files** - PCI, disks, a virtual filesystem, one real on-disk
+   filesystem.
+7. **Networking** - a NIC driver, ARP, IP, ICMP, UDP, TCP, DNS, sockets.
+8. **Security and power** - W^X, SMEP and SMAP, stack canaries, ACPI, real
+   shutdown and reboot.
+9. **The system above** - the shell, applications, and this desktop moved to its
+   own repository.
+
+The phases are ordered by what unblocks what. None of them is a date.
+
+## Licence
+
+MIT. Copyright (c) 2026 Youssef Mahesh. See `LICENSE`.
+
+## Fonts
+
+IBM Plex Sans and IBM Plex Mono are copyright IBM Corp., licensed under the SIL
+Open Font License 1.1. The full text is in `assets/fonts/OFL.txt`; the files in
+`assets/fonts/` are the OFL release.
+
+Limine, the bootloader, is BSD-2-Clause (`limine/LICENSE`).

@@ -1,0 +1,448 @@
+//! The memory the kernel owns.
+//!
+//! The frame allocator is built once, from the memory map the bootloader hands
+//! over, and lives for the rest of the boot. It is the one allocator in the
+//! system: everything that needs a page asks here.
+//!
+//! The kernel image, the framebuffer and the bootloader's own tables are in the
+//! map as reserved regions, so nothing here has to know where they are.
+
+use memory::frame::{Frame, FrameAllocator, FrameStats, MemoryRegion, RegionKind};
+use memory::paging::PageTable;
+
+use crate::boot::Handover;
+
+/// The allocator. Single core, one boot: there is nothing to synchronise it
+/// with yet, and a lock around something only one thread can reach would be a
+/// claim nobody checked.
+static mut FRAMES: FrameAllocator = FrameAllocator::empty();
+
+/// Builds the allocator from the memory map. Returns what it found.
+pub fn init(handover: &Handover) -> Result<FrameStats, &'static str> {
+    let mut regions = [MemoryRegion::reserved(0, 0); 64];
+    let mut count = 0;
+    for entry in handover.memory_map.iter() {
+        // SAFETY: the bootloader wrote `entry_count` entries and they live for
+        // as long as the kernel does.
+        let entry = unsafe { &**entry };
+        if count == regions.len() {
+            return Err("memory: the map has more regions than the kernel has room for");
+        }
+        regions[count] = MemoryRegion {
+            base: entry.base as usize,
+            len: entry.length as usize,
+            kind: if entry.kind == 0 {
+                RegionKind::Usable
+            } else {
+                RegionKind::Reserved
+            },
+        };
+        count += 1;
+    }
+
+    // The memory crate's layout assumes the direct map starts where Limine
+    // puts it. Assert it rather than assume it: a mismatch would mean every
+    // physical address the allocator writes a link into lands somewhere else.
+    if handover.direct_map_base as usize != memory::layout::DIRECT_MAP_BASE {
+        return Err("memory: the bootloader's direct map is not where the kernel expects it");
+    }
+
+    // SAFETY: every usable region is real RAM, and the direct map reaches all
+    // of it at `direct_map_base`, which the boot path asserted.
+    unsafe {
+        FRAMES
+            .init(&regions[..count], handover.direct_map_base as usize)
+            .map_err(|_| "memory: the map claims the same page twice")?;
+        Ok(FRAMES.stats())
+    }
+}
+
+/// The allocator, for anything that needs a page.
+///
+/// # Safety
+/// The caller must not hold a reference to a frame it has not allocated.
+pub unsafe fn allocator() -> &'static mut FrameAllocator {
+    // SAFETY: single core, and every caller goes through this function.
+    unsafe { &mut *::core::ptr::addr_of_mut!(FRAMES) }
+}
+
+/// What the allocator holds right now.
+pub fn stats() -> FrameStats {
+    // SAFETY: reading counters cannot race on a single core.
+    unsafe { (*::core::ptr::addr_of!(FRAMES)).stats() }
+}
+
+/// The real TLB hook: the kernel's own tables, on the real CPU.
+pub struct X86Tlb;
+
+impl memory::arch::Tlb for X86Tlb {
+    fn flush_page(&mut self, virt: usize) {
+        // SAFETY: `invlpg` only forgets a cached translation.
+        unsafe {
+            ::core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags))
+        }
+    }
+
+    fn flush_all(&mut self) {
+        // SAFETY: reloading CR3 flushes every non-global translation.
+        unsafe {
+            let mut cr3: u64;
+            ::core::arch::asm!("mov {}, cr3", out(reg) cr3);
+            ::core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// The root table the CPU is using right now.
+fn current_root() -> Frame {
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    Frame::from_addr((cr3 & !0xFFF) as usize)
+}
+
+/// Walks the live tables and reports what three known addresses translate to.
+///
+/// This is the memory crate's walker against the tables Limine built, before
+/// the kernel takes them over: if these agree with what the addresses are, the
+/// walker and the hardware agree, and the takeover is worth attempting.
+pub fn walk_check(handover: &Handover) -> bool {
+    let offset = handover.direct_map_base as usize;
+    let root = current_root().addr();
+    // SAFETY: the root is the table the CPU is running on, and the direct map
+    // reaches every table in it.
+    let table = unsafe { PageTable::with_tlb(current_root(), offset, X86Tlb) };
+
+    let mut ok = true;
+    for (name, virt) in targets(handover) {
+        let entry = table.describe(virt).map(|(phys, size, _)| (phys, size));
+        if entry.is_none() {
+            ok = false;
+        }
+        print_entry(name, entry, leaf_flags(offset, root, virt));
+    }
+    if ok {
+        crate::boot::debug_print("tables: every address the kernel uses is mapped\n");
+    } else {
+        crate::boot::debug_print("tables: an address the kernel uses is NOT mapped\n");
+    }
+    ok
+}
+
+/// The root the machine was running on before the kernel switched. Kept so a
+/// switch can be undone. Single core, one boot: nothing races this.
+static mut OLD_ROOT: usize = 0;
+
+/// Prints one label, one 64-bit address and one tail to the debug console.
+pub fn print_line(label: &str, value: usize, tail: &str) {
+    let mut line = [b' '; 96];
+    let mut at = 0;
+    for byte in label.as_bytes() {
+        line[at] = *byte;
+        at += 1;
+    }
+    let digits = b"0123456789ABCDEF";
+    line[at] = b'0';
+    line[at + 1] = b'X';
+    at += 2;
+    for index in 0..16 {
+        line[at] = digits[((value as u64 >> ((15 - index) * 4)) & 0xF) as usize];
+        at += 1;
+    }
+    for byte in tail.as_bytes() {
+        line[at] = *byte;
+        at += 1;
+    }
+    line[at] = b'\n';
+    at += 1;
+    crate::boot::debug_print(::core::str::from_utf8(&line[..at]).unwrap_or("?\n"));
+}
+
+/// Step 1 of the takeover: build an identical copy of the live root and run on
+/// it. Nothing about translation changes, so if the machine survives, the
+/// mechanism works: allocate a frame, fill it through the direct map, load CR3.
+pub fn switch_to_copy(handover: &Handover) -> Result<usize, &'static str> {
+    let offset = handover.direct_map_base as usize;
+    let old = current_root().addr();
+    let fresh = unsafe { allocator() }
+        .alloc()
+        .ok_or("switch: no free frame for a root table")?;
+    let new = fresh.addr();
+    // SAFETY: both tables are one 4 KiB frame and the direct map reaches both.
+    unsafe {
+        let source = (offset + old) as *const u64;
+        let target = (offset + new) as *mut u64;
+        for index in 0..512 {
+            target.add(index).write(source.add(index).read());
+        }
+    }
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    let flags = cr3 & 0xFFF;
+    unsafe { OLD_ROOT = old };
+    let value = new as u64 | flags;
+    // SAFETY: the new root holds the same 512 entries as the old one, so every
+    // translation the CPU is using survives the load.
+    unsafe { ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
+    print_line("switch: root ", old, " was live");
+    print_line("switch: root ", new, " is live (identical copy)");
+    Ok(old)
+}
+
+/// Puts the machine back on the root it started on, for a step that fails.
+pub fn restore_root() {
+    let old = unsafe { OLD_ROOT };
+    if old == 0 {
+        return;
+    }
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    let value = old as u64 | (cr3 & 0xFFF);
+    // SAFETY: the old root is the table the machine booted on.
+    unsafe { ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
+    print_line("switch: back on root ", old, "");
+}
+
+const PRESENT: u64 = 1;
+const WRITABLE: u64 = 1 << 1;
+const HUGE: u64 = 1 << 7;
+const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const NX: u64 = 1 << 63;
+
+fn alloc_frame() -> Result<usize, &'static str> {
+    unsafe { allocator() }
+        .alloc()
+        .map(|frame| frame.addr())
+        .ok_or("memory: out of frames for the takeover")
+}
+
+fn zero_frame(frame: usize, offset: usize) {
+    // SAFETY: the frame is 4 KiB, reachable through the direct map and not in
+    // use by anything else.
+    unsafe { ::core::ptr::write_bytes((offset + frame) as *mut u8, 0, 4096) };
+}
+
+fn slot(root: usize, offset: usize, index: usize) -> u64 {
+    // SAFETY: every table is 4 KiB and the direct map reaches it.
+    unsafe { ((offset + root) as *const u64).add(index).read() }
+}
+
+fn set_slot(root: usize, offset: usize, index: usize, value: u64) {
+    // SAFETY: as above; the entry is ours to write.
+    unsafe { ((offset + root) as *mut u64).add(index).write(value) };
+}
+
+/// The leaf entry that backs `virt`, as (flags, address bits).
+///
+/// This reads raw entries, so it works on the bootloader's tables and on ours,
+/// and it reports the flags the bootloader set, which the takeover preserves.
+fn live_leaf(offset: usize, root: usize, virt: usize) -> Option<(u64, u32)> {
+    let mut table = root;
+    for level in 0..3 {
+        let index = (virt >> (12 + 9 * (3 - level))) & 511;
+        let entry = slot(table, offset, index);
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        if entry & HUGE != 0 {
+            return Some((entry, 12 + 9 * (3 - level) as u32));
+        }
+        table = (entry & PHYS_MASK) as usize;
+    }
+    let entry = slot(table, offset, virt & 511);
+    if entry & PRESENT == 0 {
+        return None;
+    }
+    Some((entry, 12))
+}
+
+fn leaf_flags(offset: usize, root: usize, virt: usize) -> u64 {
+    match live_leaf(offset, root, virt) {
+        Some((entry, bits)) => (entry & ((1u64 << bits) - 1)) | (entry & NX),
+        None => 0,
+    }
+}
+
+fn print_entry(name: &str, entry: Option<(usize, memory::paging::PageSize)>, flags: u64) {
+    let digits = b"0123456789ABCDEF";
+    let mut line = [b' '; 128];
+    let mut at = 0;
+    for byte in name.as_bytes() {
+        line[at] = *byte;
+        at += 1;
+    }
+    for byte in b" -> " {
+        line[at] = *byte;
+        at += 1;
+    }
+    match entry {
+        Some((phys, size)) => {
+            line[at] = b'0';
+            line[at + 1] = b'X';
+            at += 2;
+            for index in 0..16 {
+                line[at] = digits[((phys as u64 >> ((15 - index) * 4)) & 0xF) as usize];
+                at += 1;
+            }
+            line[at] = b' ';
+            at += 1;
+            let text = match size {
+                memory::paging::PageSize::P4K => "4K",
+                memory::paging::PageSize::P2M => "2M",
+                memory::paging::PageSize::P1G => "1G",
+            };
+            for byte in text.as_bytes() {
+                line[at] = *byte;
+                at += 1;
+            }
+            for byte in b" flags 0X" {
+                line[at] = *byte;
+                at += 1;
+            }
+            for index in 0..16 {
+                line[at] = digits[((flags >> ((15 - index) * 4)) & 0xF) as usize];
+                at += 1;
+            }
+        }
+        None => {
+            for byte in b"UNMAPPED" {
+                line[at] = *byte;
+                at += 1;
+            }
+        }
+    }
+    line[at] = b'\n';
+    at += 1;
+    crate::boot::debug_print(::core::str::from_utf8(&line[..at]).unwrap_or("?\n"));
+}
+
+/// The three addresses the takeover has to get right.
+fn targets(handover: &Handover) -> [(&'static str, usize); 6] {
+    let stack: usize;
+    // SAFETY: reading the stack pointer has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, rsp", out(reg) stack) };
+    [
+        ("framebuffer", handover.framebuffer.base_ptr() as usize),
+        ("kernel", walk_check as *const () as usize),
+        ("stack", stack),
+        ("memory map", handover.memory_map[0] as usize),
+        (
+            "page tables",
+            handover.direct_map_base as usize + current_root().addr(),
+        ),
+        ("direct map", handover.direct_map_base as usize),
+    ]
+}
+
+/// Step 2 of the takeover: our own tables, with the kernel image, the direct
+/// map and the framebuffer present.
+///
+/// The direct map is rebuilt as 2 MiB pages over every byte of RAM, the
+/// framebuffer as one huge page, and both keep the cache attributes the
+/// bootloader set on them. Everything else is carried over from the live root,
+/// so the image, the stack and the boot data keep the 4 KiB mappings they run
+/// on. The result is walked with our own code and printed before the machine
+/// is allowed to run on it.
+pub fn take_over(handover: &Handover) -> Result<(), &'static str> {
+    let offset = handover.direct_map_base as usize;
+    let framebuffer = handover.framebuffer.base_ptr() as usize;
+    let old_root = current_root().addr();
+
+    // The top of RAM, rounded up to a 2 MiB boundary: everything the allocator
+    // hands out has to be reachable through the direct map.
+    let mut top = 0usize;
+    for entry in handover.memory_map.iter() {
+        // SAFETY: the bootloader wrote the entries and they outlive the kernel.
+        let entry = unsafe { &**entry };
+        if entry.kind != 0 {
+            continue;
+        }
+        let end = entry.base as usize + entry.length as usize;
+        if end > top {
+            top = end;
+        }
+    }
+    top = (top + (1 << 21) - 1) & !((1 << 21) - 1);
+
+    // 1. A fresh root, copied entry for entry: nothing the kernel is running on
+    // disappears, and every 4 KiB mapping the image needs comes with it.
+    let root = alloc_frame()?;
+    zero_frame(root, offset);
+    for index in 0..512 {
+        set_slot(root, offset, index, slot(old_root, offset, index));
+    }
+
+    // 2. What the direct map has to cover: every byte of RAM, and the
+    // framebuffer, which the bootloader also reaches through the direct map
+    // (its pointer is a direct-map address, not the physical one).
+    let (fb_entry, fb_bits) = live_leaf(offset, old_root, framebuffer)
+        .ok_or("memory: the framebuffer is not mapped where the bootloader said")?;
+    let frame_flags = (fb_entry & ((1u64 << fb_bits) - 1)) | (fb_entry & NX);
+    let framebuffer_phys = (fb_entry & PHYS_MASK & !((1u64 << fb_bits) - 1)) as usize;
+    let framebuffer_end =
+        framebuffer_phys + handover.framebuffer.width * handover.framebuffer.height * 4;
+    let direct_flags = leaf_flags(offset, old_root, offset + 0x10_0000);
+    let direct_slot = (handover.direct_map_base as usize >> 39) & 511;
+
+    // 3. The direct map, rebuilt as 2 MiB pages. RAM keeps the caching the
+    // bootloader chose for it; the framebuffer keeps its own, which is
+    // write-combining, so pixels do not fill the cache.
+    let mut pdpt = alloc_frame()?;
+    zero_frame(pdpt, offset);
+    let mut chunk = 0usize;
+    while chunk < 512 {
+        let base = chunk << 30;
+        let chunk_end = base + (1 << 30);
+        let ram_here = base < top;
+        let frame_here = base < framebuffer_end && chunk_end > framebuffer_phys;
+        if !ram_here && !frame_here {
+            chunk += 1;
+            continue;
+        }
+        let pd = alloc_frame()?;
+        zero_frame(pd, offset);
+        set_slot(pdpt, offset, chunk, pd as u64 | PRESENT | WRITABLE);
+        for index in 0..512 {
+            let phys = base + (index << 21);
+            if phys < top {
+                set_slot(pd, offset, index, phys as u64 | direct_flags | HUGE);
+            } else if phys >= framebuffer_phys && phys < framebuffer_end {
+                set_slot(pd, offset, index, phys as u64 | frame_flags | HUGE);
+            }
+        }
+        chunk += 1;
+    }
+    set_slot(root, offset, direct_slot, pdpt as u64 | PRESENT | WRITABLE);
+    print_line("takeover: direct map frames ", (top >> 21) as usize, " of 2 MiB");
+    print_line("takeover: framebuffer at ", framebuffer_phys, " through the direct map");
+    print_line("takeover: framebuffer flags ", frame_flags as usize, "");
+
+    // 4. Walk the tables we built, with our own code, before running on them.
+    // SAFETY: the root is ours and the direct map reaches every table in it.
+    let table = unsafe { PageTable::with_tlb(Frame::from_addr(root), offset, X86Tlb) };
+    for (name, virt) in targets(handover) {
+        print_entry(name, table.describe(virt).map(|(phys, size, _)| (phys, size)), leaf_flags(offset, root, virt));
+    }
+    match table.describe(framebuffer) {
+        Some((phys, _, _)) if phys == framebuffer_phys => {}
+        _ => return Err("memory: our tables do not put the framebuffer where it belongs"),
+    }
+    if table.describe(offset).is_none() {
+        return Err("memory: our tables do not describe the direct map");
+    }
+    print_line("switch: our root ", root, " is built");
+
+    // 5. Only now load it. The old root stays reachable in OLD_ROOT.
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    unsafe { OLD_ROOT = old_root };
+    let value = root as u64 | (cr3 & 0xFFF);
+    // SAFETY: the tables were built and walked; every address the kernel is
+    // using is present in them.
+    unsafe { ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
+    print_line("switch: root ", root, " is live");
+    Ok(())
+}

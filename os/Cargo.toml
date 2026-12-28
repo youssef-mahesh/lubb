@@ -1,0 +1,20 @@
+[package]
+name = "lubb-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lubb's composition root: the frame loop, the buffers, and the desktop on top of the kernel."
+
+[[bin]]
+name = "lubb"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { package = "lubb-abi", path = "../crates/abi" }
+tokens = { package = "lubb-tokens", path = "../crates/tokens" }
+gfx = { package = "lubb-gfx", path = "../crates/gfx" }
+glass = { package = "lubb-glass", path = "../crates/glass" }
+kernel = { package = "lubb-kernel", path = "../kernel" }
+desktop = { package = "lubb-desktop", path = "../desktop" }

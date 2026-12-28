@@ -1,0 +1,12 @@
+[package]
+name = "lubb-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lubb's memory: frame allocator, 4-level paging, regions, guard pages, bump heap."
+
+[lib]
+name = "lubb_memory"
+path = "src/lib.rs"
+
+[dependencies]

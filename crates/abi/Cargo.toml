@@ -1,0 +1,10 @@
+[package]
+name = "lubb-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lubb's ABI: surface, events, clock, present."
+
+[lib]
+name = "abi"
+path = "src/lib.rs"

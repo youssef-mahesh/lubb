@@ -1,0 +1,284 @@
+//! Physical frame allocator: one free list, links stored inside the free
+//! frames themselves, no side allocation.
+//!
+//! Every physical frame the bootloader reports as usable is either on the
+//! free list, handed out, or counted as reserved. `total == free + used +
+//! reserved` holds at all times, so a leak or a lost frame shows up as a
+//! broken invariant instead of as memory that quietly disappears.
+//!
+//! Frames are reached through a direct physical map: `virt = phys + offset`.
+//! On the host that offset points at a real arena, which is what lets the
+//! tests run without a kernel.
+
+use crate::PAGE_SHIFT;
+use crate::PAGE_SIZE;
+
+/// A 4 KiB physical page, identified by its physical start address.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Frame(usize);
+
+impl Frame {
+    pub const fn from_addr(addr: usize) -> Frame {
+        Frame(addr)
+    }
+
+    pub const fn addr(self) -> usize {
+        self.0
+    }
+
+    pub const fn number(self) -> usize {
+        self.0 >> PAGE_SHIFT
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RegionKind {
+    /// RAM the allocator may hand out.
+    Usable,
+    /// RAM that must never be handed out (kernel image, bootloader tables),
+    /// or address space that holds no RAM at all (MMIO holes).
+    Reserved,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryRegion {
+    pub base: usize,
+    pub len: usize,
+    pub kind: RegionKind,
+}
+
+impl MemoryRegion {
+    pub const fn usable(base: usize, len: usize) -> MemoryRegion {
+        MemoryRegion {
+            base,
+            len,
+            kind: RegionKind::Usable,
+        }
+    }
+
+    pub const fn reserved(base: usize, len: usize) -> MemoryRegion {
+        MemoryRegion {
+            base,
+            len,
+            kind: RegionKind::Reserved,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameError {
+    /// Two usable regions claim the same page. A bootloader map that does
+    /// this is malformed, and honouring it would hand out a frame twice.
+    OverlappingUsable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FrameStats {
+    /// Pages fully inside usable regions.
+    pub total: usize,
+    /// Pages on the free list.
+    pub free: usize,
+    /// Pages handed out and not yet returned.
+    pub used: usize,
+    /// Usable pages withheld because a reserved region covers them.
+    pub reserved: usize,
+}
+
+pub struct FrameAllocator {
+    free_head: Option<Frame>,
+    offset: usize,
+    total: usize,
+    free: usize,
+    used: usize,
+    reserved: usize,
+}
+
+/// The page-aligned half-open range `[start, end)` of a region, shrinking to
+/// whole pages that lie entirely inside it.
+fn page_range(base: usize, len: usize) -> (usize, usize) {
+    let start = match base.checked_add(PAGE_SIZE - 1) {
+        Some(v) => v & !(PAGE_SIZE - 1),
+        None => return (usize::MAX, usize::MAX),
+    };
+    let end = base.saturating_add(len) & !(PAGE_SIZE - 1);
+    if end <= start {
+        (start, start)
+    } else {
+        (start, end)
+    }
+}
+
+impl FrameAllocator {
+    pub const fn empty() -> FrameAllocator {
+        FrameAllocator {
+            free_head: None,
+            offset: 0,
+            total: 0,
+            free: 0,
+            used: 0,
+            reserved: 0,
+        }
+    }
+
+    /// Build the free list from a bootloader memory map.
+    ///
+    /// `offset` is the direct-map offset: `virt = phys + offset`.
+    ///
+    /// # Safety
+    /// Every usable region must name real, writable RAM, and `offset` must map
+    /// all of it into the address space. The allocator writes links into the
+    /// free frames as it builds the list.
+    pub unsafe fn init(
+        &mut self,
+        regions: &[MemoryRegion],
+        offset: usize,
+    ) -> Result<(), FrameError> {
+        *self = FrameAllocator::empty();
+        self.offset = offset;
+
+        // Pass 1: count usable pages, and reject maps that would duplicate one.
+        for (i, region) in regions.iter().enumerate() {
+            if region.kind != RegionKind::Usable {
+                continue;
+            }
+            let (start, end) = page_range(region.base, region.len);
+            self.total += (end - start) >> PAGE_SHIFT;
+            for other in &regions[i + 1..] {
+                if other.kind != RegionKind::Usable {
+                    continue;
+                }
+                let (other_start, other_end) = page_range(other.base, other.len);
+                if start < other_end && other_start < end {
+                    // Leave nothing half-built behind: a rejected map must not
+                    // look initialised to the caller.
+                    *self = FrameAllocator::empty();
+                    return Err(FrameError::OverlappingUsable);
+                }
+            }
+        }
+
+        // Pass 2: link every usable page that no reserved region covers.
+        for region in regions {
+            if region.kind != RegionKind::Usable {
+                continue;
+            }
+            let (start, end) = page_range(region.base, region.len);
+            let mut addr = start;
+            while addr < end {
+                if is_reserved(regions, addr) {
+                    self.reserved += 1;
+                } else {
+                    // SAFETY: caller guarantees the region is real RAM and
+                    // reachable through the direct map.
+                    unsafe { self.push(Frame::from_addr(addr)) };
+                    self.free += 1;
+                }
+                addr += PAGE_SIZE;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn alloc(&mut self) -> Option<Frame> {
+        let frame = self.free_head?;
+        // SAFETY: a frame is on the list only while it is free and reachable
+        // through the direct map.
+        let next = unsafe { self.read_link(frame) };
+        self.free_head = next;
+        self.free -= 1;
+        self.used += 1;
+        Some(frame)
+    }
+
+    /// Return a frame to the free list.
+    ///
+    /// # Safety
+    /// `frame` must have come from this allocator, be page-aligned, and not
+    /// already be free.
+    pub unsafe fn free(&mut self, frame: Frame) {
+        debug_assert_eq!(frame.addr() % PAGE_SIZE, 0, "unaligned frame freed");
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            unsafe { !self.is_on_free_list(frame) },
+            "double free of {:?}",
+            frame
+        );
+        // SAFETY: caller guarantees the frame is allocator-owned and mapped.
+        unsafe { self.push(frame) };
+        self.free += 1;
+        self.used -= 1;
+    }
+
+    pub fn stats(&self) -> FrameStats {
+        FrameStats {
+            total: self.total,
+            free: self.free,
+            used: self.used,
+            reserved: self.reserved,
+        }
+    }
+
+    /// Walk the free list and return how many frames it holds. Exists so tests
+    /// can prove the links really live in the frames; the count must equal
+    /// `stats().free`.
+    ///
+    /// # Safety
+    /// The direct map must still cover the free frames.
+    pub unsafe fn free_list_len(&self) -> usize {
+        let mut count = 0;
+        let mut cursor = self.free_head;
+        while let Some(frame) = cursor {
+            count += 1;
+            // SAFETY: frames on the list are free and mapped.
+            cursor = unsafe { self.read_link(frame) };
+        }
+        count
+    }
+
+    /// Is `frame` currently on the free list?
+    ///
+    /// # Safety
+    /// The direct map must still cover the free frames.
+    pub unsafe fn is_on_free_list(&self, frame: Frame) -> bool {
+        let mut cursor = self.free_head;
+        while let Some(current) = cursor {
+            if current == frame {
+                return true;
+            }
+            // SAFETY: frames on the list are free and mapped.
+            cursor = unsafe { self.read_link(current) };
+        }
+        false
+    }
+
+    /// # Safety
+    /// `frame` must be free and mapped.
+    unsafe fn read_link(&self, frame: Frame) -> Option<Frame> {
+        let ptr = frame.addr().wrapping_add(self.offset) as *const usize;
+        // SAFETY: caller guarantees the frame is mapped; links are written by
+        // this allocator only.
+        let next = unsafe { core::ptr::read_volatile(ptr) };
+        if next == 0 {
+            None
+        } else {
+            Some(Frame::from_addr(next))
+        }
+    }
+
+    /// # Safety
+    /// `frame` must be mapped and must not be on the free list.
+    unsafe fn push(&mut self, frame: Frame) {
+        let ptr = frame.addr().wrapping_add(self.offset) as *mut usize;
+        let next = self.free_head.map_or(0, |f| f.addr());
+        // SAFETY: caller guarantees the frame is mapped and free.
+        unsafe { core::ptr::write_volatile(ptr, next) };
+        self.free_head = Some(frame);
+    }
+}
+
+fn is_reserved(regions: &[MemoryRegion], addr: usize) -> bool {
+    regions
+        .iter()
+        .filter(|r| r.kind == RegionKind::Reserved)
+        .any(|r| addr >= r.base && addr.wrapping_sub(r.base) < r.len)
+}
