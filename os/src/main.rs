@@ -113,7 +113,9 @@ const WINDOW_X: i32 = 520;
 const WINDOW_Y: i32 = 300;
 
 const fn panel_words(rect: Rect) -> usize {
-    blur_pixels(rect) * 2 + backdrop_pixels(rect) + layer_pixels(rect)
+    // The blurred result at a byte a channel, and the two linear-light working
+    // surfaces at two bytes a channel, which is four words a pixel each.
+    blur_pixels(rect) * 5 + backdrop_pixels(rect) + layer_pixels(rect)
 }
 
 const fn panel_shadow(rect: Rect) -> usize {
@@ -140,7 +142,8 @@ fn panel(heap: &mut kernel::heap::Heap, rect: Rect) -> Result<GlassBuffers, &'st
     let short = "buffers: the heap ran out";
     Ok(GlassBuffers {
         blur: heap.words(blur_pixels(rect)).ok_or(short)?,
-        scratch: heap.words(blur_pixels(rect)).ok_or(short)?,
+        wide_a: heap.words(blur_pixels(rect) * 2).ok_or(short)?,
+        wide_b: heap.words(blur_pixels(rect) * 2).ok_or(short)?,
         backdrop: heap.words(backdrop_pixels(rect)).ok_or(short)?,
         layer: heap.words(layer_pixels(rect)).ok_or(short)?,
         shadow: heap.bytes(panel_shadow(rect), 1).ok_or(short)?,
