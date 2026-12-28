@@ -152,6 +152,18 @@ fn make_glass(rect: Rect, buffers: GlassBuffers, format: abi::surface::PixelForm
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    // The floating point unit the compiler assumes: SSE2 is baseline x86-64, so
+    // any function here may contain a `movaps` or an `addss`, and without these
+    // two CR4 bits the first one is an invalid opcode. This runs before
+    // anything else, including the fault handler, because the fault handler is
+    // Rust too and can contain one as well.
+    match kernel::arch::enable_simd() {
+        Ok(()) => boot::debug_print("simd: fxsr, sse and sse2 present, cr4 set\n"),
+        Err(error) => {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
     // The first instruction that matters: read the time stamp counter. Every
     // number printed below is measured against this one value.
     fault::install();
@@ -223,17 +235,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         Err(error) => {
             boot::debug_print(error);
             boot::debug_print("\n");
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-    }
-
-    // The floating point unit the compiler assumes: SSE2 is baseline x86-64,
-    // and without these two CR4 bits the first `addss` any program emits is an
-    // invalid opcode.
-    match kernel::arch::enable_simd() {
-        Ok(()) => boot::debug_print("simd: fxsr, sse and sse2 present, cr4 set\n"),
-        Err(error) => {
-            boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
     }
@@ -473,6 +474,15 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     system.sched.spawn(worker_b, address).expect("a slot for thread B");
     system.sched.run_until_alone();
     boot::debug_print("threads: both finished, back on the boot thread\n");
+
+    // The floating point state is per thread. Two threads set different
+    // rounding modes in MXCSR, yield to each other, and read their own back:
+    // without the save and restore on the switch they would both read whatever
+    // the last thread to run left behind.
+    system.sched.spawn(float_a, address).expect("a slot for float A");
+    system.sched.spawn(float_b, address).expect("a slot for float B");
+    system.sched.run_until_alone();
+    boot::debug_print("float: both finished, rounding modes kept apart\n");
 
     // The primitive on top of the switch: a call that blocks until it is
     // answered, a token only the server of that endpoint may use, and a handle
@@ -874,6 +884,39 @@ fn worker(arg: usize, label: &str) -> ! {
         kernel::memory::print_line(label, step, "");
         sched.switch_next();
     }
+    sched.finish()
+}
+
+extern "C" fn float_a(arg: usize) -> ! {
+    float_worker(arg, "float A rounding ", 1)
+}
+
+extern "C" fn float_b(arg: usize) -> ! {
+    float_worker(arg, "float B rounding ", 2)
+}
+
+/// Sets this thread's rounding mode, gives the CPU up three times, and reads
+/// the mode back. The value has to come from this thread's own saved state:
+/// nothing else in the kernel writes MXCSR, so a mode that survives belongs to
+/// the thread and a mode that changes was never saved.
+fn float_worker(arg: usize, label: &str, mode: u32) -> ! {
+    use abi::thread::Threads;
+    // SAFETY: as in `worker`; only one thread runs at a time.
+    let sched = unsafe { &mut (*(arg as *mut kernel::ipc::System)).sched };
+    let mut control: u32 = 0;
+    // SAFETY: MXCSR is this thread's own register and the pointer is a local.
+    unsafe {
+        ::core::arch::asm!("stmxcsr [{}]", in(reg) &mut control, options(nostack));
+        control = (control & !0x6000) | (mode << 13);
+        ::core::arch::asm!("ldmxcsr [{}]", in(reg) &control, options(nostack));
+    }
+    for _ in 0..3 {
+        sched.switch_next();
+    }
+    let mut after: u32 = 0;
+    // SAFETY: as above.
+    unsafe { ::core::arch::asm!("stmxcsr [{}]", in(reg) &mut after, options(nostack)); }
+    kernel::memory::print_line(label, ((after >> 13) & 3) as usize, "");
     sched.finish()
 }
 

@@ -7,6 +7,10 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "link-arg=-Tlinker.lds",
     "-C", "link-arg=-zmax-page-size=0x1000",
+    # SSE2 is baseline x86-64 and the machine now enables it at boot, so the
+    # compiler is entitled to use the registers instead of calling
+    # compiler_builtins for every float operation.
+    "-C", "target-feature=-soft-float,+sse,+sse2",
 ]
 
 # The gallery renders the kit on the build machine, so it needs the host target

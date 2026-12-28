@@ -23,9 +23,30 @@ static mut STACKS: [[u8; STACK_BYTES]; MAX_THREADS] = [[0; STACK_BYTES]; MAX_THR
 
 const STACK_BYTES: usize = 16 * 1024;
 
+/// One thread's floating point state, in the form FXSAVE writes it: 512 bytes,
+/// 16-byte aligned. Storage, not state: nothing reads it except the switch, and
+/// nothing above this file knows it exists.
+#[repr(align(16))]
+pub struct FpuArea {
+    bytes: [u8; 512],
+}
+
+/// Writes this thread's floating point state into `area`.
+///
+/// # Safety
+/// `area` must be 512 writable bytes aligned to 16.
+#[unsafe(naked)]
+unsafe extern "C" fn save_fpu(area: *mut u8) {
+    ::core::arch::naked_asm!("fxsave64 [rdi]", "ret")
+}
+
 pub struct Scheduler {
     /// Where each thread's stack pointer was when it last gave up the CPU.
     rsp: [u64; MAX_THREADS],
+    /// Each thread's floating point state. Saved on the way out and restored on
+    /// the way in, so two threads that both use the registers cannot see each
+    /// other's numbers.
+    fpu: [FpuArea; MAX_THREADS],
     queue: RunQueue,
     /// Which slots have been handed out, so a finished thread's stack is not
     /// handed out twice.
@@ -42,6 +63,7 @@ impl Scheduler {
     pub const fn new() -> Scheduler {
         Scheduler {
             rsp: [0; MAX_THREADS],
+            fpu: [const { FpuArea { bytes: [0; 512] } }; MAX_THREADS],
             queue: RunQueue::with_boot_thread(),
             used: [false; MAX_THREADS],
         }
@@ -59,12 +81,24 @@ impl Scheduler {
         // SAFETY: both stack pointers belong to threads that are either running
         // or were switched out by this same function, and only one runs at a
         // time.
-        unsafe {
-            switch(
-                ::core::ptr::addr_of_mut!(self.rsp[current]),
-                self.rsp[next],
-            )
-        }
+        unsafe { self.switch_between(current, next) }
+    }
+
+    /// Saves this thread's stack and floating point state and resumes the next
+    /// one. One place, so a fourth caller cannot forget half of it.
+    ///
+    /// # Safety
+    /// `current` and `next` must be slots that are not both running, and the
+    /// next one's stack pointer must have been built by `build_initial_frame`
+    /// or saved by an earlier switch.
+    unsafe fn switch_between(&mut self, current: usize, next: usize) {
+        let save_rsp = ::core::ptr::addr_of_mut!(self.rsp[current]);
+        let next_rsp = self.rsp[next];
+        let save_fpu = self.fpu[current].bytes.as_mut_ptr();
+        let next_fpu = self.fpu[next].bytes.as_ptr();
+        // SAFETY: the caller guarantees the slots; both pointers are into this
+        // scheduler's own storage, which outlives the switch.
+        unsafe { switch(save_rsp, next_rsp, save_fpu, next_fpu) }
     }
 
     /// The slot that is running now.
@@ -81,7 +115,7 @@ impl Scheduler {
             self.queue.set_current(next);
             // SAFETY: as in `switch_next`; the slot is not runnable until it is
             // woken, so nothing else can load this stack pointer meanwhile.
-            unsafe { switch(::core::ptr::addr_of_mut!(self.rsp[current]), self.rsp[next]) }
+            unsafe { self.switch_between(current, next) }
         }
     }
 
@@ -110,6 +144,12 @@ impl Threads for Scheduler {
             .ok_or(ThreadError::NoFreeSlot)?;
         let (bottom, top) = stack_range(slot)?;
         self.rsp[slot] = build_initial_frame(bottom, top, entry, arg);
+        // The new thread starts with the floating point state of the thread
+        // that made it. A zeroed area would restore a control word and a mask
+        // register that mean nothing, and the first arithmetic it did would
+        // raise exceptions that are masked nowhere.
+        // SAFETY: the area is this slot's, 512 bytes, aligned to 16 by the type.
+        unsafe { save_fpu(self.fpu[slot].bytes.as_mut_ptr()) };
         self.used[slot] = true;
         self.queue.add(slot);
         Ok(slot)
@@ -126,7 +166,7 @@ impl Threads for Scheduler {
             Some(next) => {
                 self.queue.set_current(next);
                 // SAFETY: as in `yield_now`; this thread never comes back.
-                unsafe { switch(::core::ptr::addr_of_mut!(self.rsp[current]), self.rsp[next]) }
+                unsafe { self.switch_between(current, next) }
                 unreachable!("a finished thread was switched back to")
             }
             None => loop {
@@ -180,14 +220,20 @@ unsafe extern "C" fn trampoline() -> ! {
     )
 }
 
-/// Saves this thread and resumes the next one.
+/// Saves this thread and resumes the next one, stack and floating point state
+/// together.
+///
+/// Eager rather than lazy: FXSAVE writes 512 bytes on every switch, which is
+/// cheap next to the switch itself, and it means no thread's registers can be
+/// stale when it comes back. No interrupt handler may use floating point, so
+/// there is nothing else to save.
 ///
 /// # Safety
-/// `save` must point at writable memory that outlives the switch, and `next`
-/// must be a stack pointer built by `build_initial_frame` or saved by an
-/// earlier call to this function.
+/// `save` must point at writable memory that outlives the switch, `next` must
+/// be a stack pointer built by `build_initial_frame` or saved by an earlier
+/// call, and the two floating point areas must be 512 bytes and 16-byte aligned.
 #[unsafe(naked)]
-unsafe extern "C" fn switch(save: *mut u64, next: u64) {
+unsafe extern "C" fn switch(save: *mut u64, next: u64, save_fpu: *mut u8, next_fpu: *const u8) {
     ::core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -195,8 +241,12 @@ unsafe extern "C" fn switch(save: *mut u64, next: u64) {
         "push r13",
         "push r14",
         "push r15",
+        // The third argument is where this thread's registers go, the fourth is
+        // where the next thread's come from: rdx and rcx in the SysV order.
+        "fxsave64 [rdx]",
         "mov qword ptr [rdi], rsp",
         "mov rsp, rsi",
+        "fxrstor64 [rcx]",
         "pop r15",
         "pop r14",
         "pop r13",
