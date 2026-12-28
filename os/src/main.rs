@@ -645,6 +645,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &desktop.panel_shape(index),
             desktop.panel_tint(index),
             &Bevel::DEFAULT,
+            desktop.light_direction(index),
         );
     }
     let t2 = boot::rdtsc();
