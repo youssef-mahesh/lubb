@@ -706,6 +706,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
     let t3 = boot::rdtsc();
     let mut services = services::Services::new(screen, &handover, entry_ticks);
+    // The glass rebuild's cost, measured around the loop that does it. It is on
+    // the panel as well as in the boot line, because the boot line is a
+    // snapshot and this is the number that will move.
+    desktop.stats.glass_ms = services.clock.micros_since(t2 - t1) as f32 / 1000.0;
     let mut damage = Damage::new();
     // The desktop comes up out of black. The fade starts before the first
     // frame reaches the screen, so the first thing anyone sees is black and
