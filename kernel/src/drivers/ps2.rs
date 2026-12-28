@@ -1,8 +1,10 @@
-//! The PS/2 controller: a keyboard and a mouse, polled.
+//! The PS/2 controller: a keyboard and a mouse, on interrupts.
 //!
-//! Phase 1 polls. Interrupts arrive in phase 2, when there is an IDT and an
-//! APIC to route them; until then the frame loop asks the controller whether
-//! anything happened, which is slower but has no way to deadlock.
+//! IRQ1 (GSI 1) says a keyboard byte is waiting and IRQ12 (GSI 12) says a mouse
+//! byte is. Both arrive per byte, not per key, so the handler reads the status
+//! port and drains everything there before returning: a handler that takes one
+//! byte per interrupt loses mouse packets under load, and a stuttering pointer
+//! looks like a rendering problem rather than a lost packet.
 //!
 //! The controller is the 8042 pair at ports 0x64 (status and commands) and
 //! 0x60 (data). The keyboard is the primary device, the mouse hangs off the
@@ -113,12 +115,12 @@ impl Ps2 {
     pub fn init(width: i32, height: i32) -> Self {
         flush();
 
-        // Read the configuration byte, then clear the two interrupt bits: this
-        // kernel polls, so no interrupt should be enabled.
+        // Read the configuration byte, then set the two interrupt bits: the
+        // controller now raises IRQ1 and IRQ12 instead of being asked.
         if write_command(0x20) {
             if wait_to_read() {
                 let mut config = read_data();
-                config &= !0b0000_0011; // IRQ1 and IRQ12 off
+                config |= 0b0000_0011; // IRQ1 and IRQ12 on
                 config |= 0b0100_0000; // translation on: scancode set 1
                 if write_command(0x60) {
                     write_data(config);
@@ -151,11 +153,11 @@ impl Ps2 {
         }
     }
 
-    /// Drains everything the controller has, calling `key` for keyboard bytes
-    /// and moving the pointer for mouse packets.
-    pub fn poll(&mut self, mut key: impl FnMut(u8), width: i32, height: i32) {
-        // A bounded number of bytes per frame: a stuck controller cannot then
-        // starve the frame loop.
+    /// Drains everything the controller has. Called from the interrupt
+    /// handler, which is why it takes no arguments and returns nothing.
+    pub fn drain(&mut self, width: i32, height: i32) {
+        // Bounded: a controller that never stops producing must not trap the
+        // machine inside an interrupt.
         for _ in 0..64 {
             let status = inb(STATUS);
             if status & OUTPUT_FULL == 0 {
@@ -165,7 +167,7 @@ impl Ps2 {
             if status & FROM_MOUSE != 0 {
                 self.mouse_byte(data, width, height);
             } else {
-                key(data);
+                crate::drivers::keyboard::feed(data);
             }
         }
     }
@@ -198,4 +200,35 @@ impl Ps2 {
         self.y = (self.y - dy).clamp(0, height - 1);
         self.buttons = flags & 0b111;
     }
+}
+
+/// The one controller. Interrupts arrive with no context, so the device lives
+/// here and the handler reaches it directly.
+static mut DEVICE: Ps2 = Ps2 {
+    packet: MousePacket { bytes: [0; 3], filled: 0 },
+    x: 0,
+    y: 0,
+    buttons: 0,
+    resynchronised: 0,
+};
+
+/// The controller, for anything that needs the pointer position.
+pub fn device() -> &'static mut Ps2 {
+    // SAFETY: single core; the handler and the frame loop never run at the same
+    // time, because the handler returns before the loop continues.
+    unsafe { &mut *::core::ptr::addr_of_mut!(DEVICE) }
+}
+
+/// Brings the controller up and leaves it in interrupt mode.
+pub fn init(width: i32, height: i32) {
+    let device = device();
+    *device = Ps2::init(width, height);
+    device.x = width / 2;
+    device.y = height / 2;
+}
+
+/// What the keyboard and mouse interrupts call: drain the controller, which
+/// queues key events and moves the pointer.
+pub fn handle_interrupt(width: i32, height: i32) {
+    device().drain(width, height);
 }

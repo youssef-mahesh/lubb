@@ -322,6 +322,40 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
     };
+    // Route the two device lines: IRQ1 (keyboard) and IRQ12 (mouse), edge
+    // triggered, active high, fixed delivery, to this CPU's local APIC.
+    kernel::core::interrupts::set_screen(screen.width as i32, screen.height as i32);
+    if let Some(ioapic) = &apic.ioapic {
+        ioapic.route(
+            machine.gsi[1],
+            kernel::core::interrupts::KEYBOARD_VECTOR,
+            apic.id,
+            false,
+        );
+        ioapic.route(
+            machine.gsi[12],
+            kernel::core::interrupts::MOUSE_VECTOR,
+            apic.id,
+            false,
+        );
+        let mut line = gfx::fmt::Buf::new();
+        line.push_str("ioapic: gsi ")
+            .push_u64(machine.gsi[1] as u64)
+            .push_str(" -> vector ")
+            .push_u64(kernel::core::interrupts::KEYBOARD_VECTOR as u64)
+            .push_str(", gsi ")
+            .push_u64(machine.gsi[12] as u64)
+            .push_str(" -> vector ")
+            .push_u64(kernel::core::interrupts::MOUSE_VECTOR as u64)
+            .push_str(", edge, active high, fixed, cpu ")
+            .push_u64(apic.id as u64)
+            .push_str("\n");
+        boot::debug_print(line.as_str());
+    } else {
+        boot::debug_print("ioapic: nothing to route with\n");
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+
     // The timer, calibrated against the same clock the frame readout uses.
     match apic.start_timer(
         1000,
@@ -612,7 +646,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             }
         }
         desktop.stats.frames = frames;
-        desktop.stats.ticks = kernel::core::interrupts::total();
+        // Two numbers, not one: the timer line alone, and everything. If they
+        // match, no device has interrupted; if the timer one stops moving, the
+        // timer has stalled.
+        desktop.stats.ticks =
+            kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64;
+        desktop.stats.interrupts = kernel::core::interrupts::total();
 
         // The panel must show what the allocator holds at this moment. If a
         // frame is handed out and the screen still shows the old count, say so
@@ -621,13 +660,20 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // merely programmed.
         if frames == 2 {
             let mut line = gfx::fmt::Buf::new();
+            let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
+            let micros = kernel::core::interrupts::poll_ticks() * 1000 / per_ms;
+            let worst = kernel::core::interrupts::poll_worst() * 1000 / per_ms;
             line.push_str("interrupts: ")
                 .push_u64(kernel::core::interrupts::total())
                 .push_str(" taken, timer line ")
                 .push_u64(
                     kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
                 )
-                .push_str("\n");
+                .push_str(", input poll ")
+                .push_u64(micros)
+                .push_str(" us (worst ")
+                .push_u64(worst)
+                .push_str(" us)\n");
             boot::debug_print(line.as_str());
         }
         if !memory_checked {

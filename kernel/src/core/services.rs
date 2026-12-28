@@ -1,58 +1,51 @@
 //! The real implementations of the five services, wired to this machine.
 
 use crate::arch::clock::Clock;
-use crate::drivers::keyboard::Keyboard;
 use crate::arch::power::Power;
-use crate::drivers::ps2::Ps2;
+use crate::drivers::ps2;
 use abi::service::{
     DisplayInfo, DisplayService, Entry, EntryKind, Events, InputService, Modifiers, Pointer,
     StorageService,
 };
 
-/// The input devices: the PS/2 controller, and the keyboard's own state.
+/// The input devices. The controller itself lives in the driver, because the
+/// interrupt handler reaches it with no context to pass; what is here is the
+/// queue between them and the frame loop.
 pub struct Input {
-    pub ps2: Ps2,
-    pub keyboard: Keyboard,
     pub width: i32,
     pub height: i32,
 }
 
 impl InputService for Input {
+    /// Takes what the interrupt handler queued. It never touches the hardware:
+    /// if this returns nothing, nothing arrived.
     fn poll(&mut self, events: &mut Events) {
-        let width = self.width;
-        let height = self.height;
-        let keyboard = &mut self.keyboard;
-        let mut collected = [None; 64];
-        let mut count = 0;
-        self.ps2.poll(
-            |byte| {
-                if count < collected.len() {
-                    collected[count] = keyboard.byte(byte);
-                    count += 1;
-                }
-            },
-            width,
-            height,
-        );
-        for event in collected[..count].iter().flatten() {
-            events.push(*event);
+        // What the frame loop spends taking input, measured: with interrupts
+        // this is a queue drain, and the number is small enough that a change
+        // in it is worth knowing about.
+        let start = crate::boot::rdtsc();
+        while let Some(event) = crate::core::interrupts::pop() {
+            events.push(event);
         }
+        let elapsed = crate::boot::rdtsc().wrapping_sub(start);
+        crate::core::interrupts::record_poll(elapsed);
     }
 
     fn pointer(&self) -> Pointer {
+        let device = ps2::device();
         Pointer {
-            x: self.ps2.x,
-            y: self.ps2.y,
-            buttons: self.ps2.buttons,
+            x: device.x,
+            y: device.y,
+            buttons: device.buttons,
         }
     }
 
     fn modifiers(&self) -> Modifiers {
-        self.keyboard.modifiers()
+        crate::drivers::keyboard::keyboard().modifiers()
     }
 
     fn describe(&self) -> &'static str {
-        "PS/2 keyboard + mouse"
+        "PS/2 keyboard + mouse, on IRQ1 and IRQ12"
     }
 }
 
@@ -123,13 +116,11 @@ impl Services {
     ) -> Self {
         let width = screen.width as i32;
         let height = screen.height as i32;
+        // The controller comes up here, in interrupt mode: from now on it
+        // raises IRQ1 and IRQ12 and nothing polls it.
+        ps2::init(width, height);
         Self {
-            input: Input {
-                ps2: Ps2::init(width, height),
-                keyboard: Keyboard::new(),
-                width,
-                height,
-            },
+            input: Input { width, height },
             clock: Clock::new(&handover.timing, entry_ticks),
             storage: Storage,
             display: Display {

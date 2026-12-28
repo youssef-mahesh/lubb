@@ -10,6 +10,24 @@
 
 use abi::service::{Key, KeyEvent, Modifiers};
 
+/// The one keyboard. Interrupts arrive with no context to hand it one, so it
+/// lives here and the interrupt path reaches it directly.
+static mut KEYBOARD: Keyboard = Keyboard::new();
+
+/// The keyboard state, for anything that needs to read it.
+pub fn keyboard() -> &'static mut Keyboard {
+    // SAFETY: single core, and only the interrupt handler and the frame loop
+    // touch it, never at the same time.
+    unsafe { &mut *::core::ptr::addr_of_mut!(KEYBOARD) }
+}
+
+/// Turns one scancode into an event and queues it.
+pub fn feed(byte: u8) {
+    if let Some(event) = keyboard().byte(byte) {
+        crate::core::interrupts::push(event);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Keyboard {
     shift: bool,
