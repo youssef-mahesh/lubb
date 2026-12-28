@@ -622,9 +622,58 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let surface = unsafe {
             Surface::from_buffer(window.words.as_mut_ptr(), window.width, window.height, format)
         };
-        desktop::paint_window(&surface);
         let rect = Rect::new(WINDOW_X, WINDOW_Y, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32);
-        if compositor.add_window(rect, surface).is_none() {
+        // The resolver's first caller. A window over the main panel is glass on
+        // glass, which G6 forbids, so it comes back as a raised fill and says
+        // so: the reason is printed here and belongs on the right panel next.
+        let surroundings = kit::material::Surroundings {
+            reduce_transparency: false,
+            panels: &[MAIN_RECT],
+            glass_count: 4,
+            repetitive_in_column: 0,
+            has_backdrop: true,
+        };
+        let budget = kit::material::Budget { last_two_ms: [0, 0] };
+        let (realisation, reason) = kit::material::resolve(
+            kit::material::Request::Glass,
+            kit::material::Role::Window,
+            rect,
+            kit::material::State::Resting,
+            budget,
+            &surroundings,
+        );
+        let raised = match realisation {
+            kit::material::Realisation::RaisedFill { colour } => colour,
+            _ => tokens::tokens::color::RAISED,
+        };
+        {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("window: ")
+                .push_str(match reason {
+                    kit::material::Reason::GlassOnGlass => "GlassOnGlass",
+                    kit::material::Reason::AsRequested => "AsRequested",
+                    kit::material::Reason::NoBackdrop => "NoBackdrop",
+                    kit::material::Reason::ReduceTransparency => "ReduceTransparency",
+                    kit::material::Reason::TooSmall => "TooSmall",
+                    kit::material::Reason::OverCount => "OverCount",
+                    kit::material::Reason::FrameBudget => "FrameBudget",
+                    kit::material::Reason::RepetitiveContent => "RepetitiveContent",
+                    kit::material::Reason::NotASurface => "NotASurface",
+                })
+                .push_str(", raised fill over the main panel\n");
+            boot::debug_print(line.as_str());
+        }
+        desktop::paint_window(
+            &surface,
+            Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
+            26,
+            tokens::tokens::color::INK_BOTTOM,
+            raised,
+        );
+        if compositor
+            .add_window(rect, surface, (WINDOW_X, WINDOW_Y), 26)
+            .is_none()
+        {
             // Nothing to recover into: the stack is full at build time, and a
             // boot without the window is not the boot this build describes.
             boot::debug_print("compositor: no room for the window\n");
