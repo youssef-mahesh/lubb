@@ -374,6 +374,11 @@ Walking the outline produced all three failures at once: a one-pixel stroke of (
 
 **The gain is a function of the size.** A small surface has less rim to carry its edge, so it gains more per pixel; a large one gains less. The constant is anchored per 280 pixels of short side and clamped, the way the face's falloff is a function of the rectangle, so a future window does not arrive looking wrong because nobody retuned a number.
 
+
+G11d. **The corner composite.** A rounded surface is not a rectangle, and its layer buffer is. Outside the corner the destination must keep what it had - the scene - and the edge pixels must be the layer mixed with the destination by the shape's own coverage: source times coverage plus destination times one-minus-coverage. A straight copy of the rectangle paints the layer's untouched buffer, which is zero, which is a black wedge through every corner on the screen. It was there on all four panels and invisible at 1:1 for a whole night.
+
+The test is the one this guide keeps returning to: at a corner, the pixel just outside the rounded edge must equal the scene's own value there, to the level. Measured after the fix on the overview panel's top-left: 12,10,20 at (112,24) and 9,7,17 at (113,25), against the scene's 15,13,24 just outside. Before: 0,0,0.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
