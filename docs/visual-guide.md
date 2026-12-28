@@ -421,6 +421,15 @@ G11m. **The bevel band belongs to every surface.** A window refracts through the
 
 Two traps, both hit once: the band's buffer must be copied while its origin is its own top-left, because the destination rectangle is checked against the surface's bounds and with the origin already moved the copy writes nothing and the band refracts black; and the origin afterwards is minus the margin, not minus the window's screen position, because the window paints in canvas coordinates.
 
+
+G12. **A surface may not contain another surface with its own rim.** This is the thing that keeps coming back one level down: a panel inside the desktop, a card inside the panel, a selected row inside the card. Every level looked reasonable on its own and the whole screen read as boxes inside a box.
+
+What groups things is space and alignment, not a second rectangle. A card at rest draws nothing; a selected row is a lightness step across the row with no rounded box, no rim and no accent. The only drawing inside a surface is type, and the state that type is in.
+
+G12a. **Shadows are softness, not darkness.** A shadow reads as elevation through how slowly it falls off. Measured on the window's bottom edge after the change: the largest single-pixel step anywhere in the profile is 4 levels, and its darkest point sits about 8 levels below the surface it falls on. Before: a 26-level step in one pixel, darker than the surface, which reads as a stain. One function and one set of constants for every surface.
+
+G12b. **Air is a ratio, not a number.** The window's title sits 25 px from its own edge on a 420 px window - 0.060 of the short side. The Overview panel's title sits 24 px from a 876 px panel - 0.027. The same material at the same inset is twice as cramped at twice the size; a panel's padding has to be a fraction of the surface, not a constant.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.

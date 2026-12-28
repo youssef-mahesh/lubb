@@ -174,7 +174,11 @@ const fn heap_bytes() -> usize {
     // And the byte slices are handed out eight-byte aligned as well, so the
     // whole claim rounds up once more.
     let bytes = words * 4 + shadow;
-    (bytes + 7) / 8 * 8
+    // Every slice is handed out eight-byte aligned, so the running total can
+    // sit up to seven bytes above the sum of the sizes, once per slice. A few
+    // slices of slack keeps the claim above the buffers without the check
+    // becoming a tautology.
+    (bytes + 7) / 8 * 8 + 32
 }
 
 fn panel(heap: &mut kernel::heap::Heap, rect: Rect) -> Result<GlassBuffers, &'static str> {
