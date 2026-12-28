@@ -192,6 +192,61 @@ Every visual value is data: colours, spacing, radii, blur, shadows, durations
 and curves come from `theme/dark.theme` at runtime, with the compiled table as
 the default. The scene behind the glass is in the same file.
 
+## The frame
+
+The frame loop paints damage, not the screen. Two kinds of rectangle go in, and
+the difference is not a flag:
+
+- **Content damage** means the pixels underneath changed, so the region is
+  repainted from the backplate and the cached glass and the desktop's content
+  is asked to draw again.
+- **Overlay damage** means only the layer above moved. The compositor copies
+  the region out of the canvas, which holds the frame without that layer, and
+  then draws the layer on top. The content is never asked to draw.
+
+The canvas is the frame without the cursor and without the sheen. That is what
+makes an overlay repaint possible at all: a region restored from the canvas
+comes back without the old highlight, so drawing the new one over it is the
+whole operation.
+
+Content does not cancel overlay, even though a content repaint draws the
+overlay too. The overlay rectangle is also how the previous overlay gets
+erased, and dropping it leaves the old highlight standing everywhere the
+content rectangle did not reach.
+
+**An animation damages on a value, not on a flag.** The first version damaged
+while `is_animating()` was true, which stops being true at the instant the fade
+reaches its target, so the last frame of every fade was never painted. A row
+the pointer had left kept a half-lit highlight until something else repainted
+the panel, and nothing in the main panel repaints on its own. Every animated
+thing now compares its current value with what was last painted and damages
+whenever those differ. Four things animate: the rail items, the service rows,
+the command field's focus, and the content arriving after a view change.
+
+Measured on QEMU with TCG, no KVM, at 1280x800:
+
+| frame | what it repaints | emulated |
+| --- | --- | --- |
+| steady | four regions, 134,887 px | 4.5 to 4.6 ms, 34 ns per pixel |
+| caret blink | the caret alone, 80 px overlay | 10 us |
+| sheen, settling | crescents, about 1,300 px overlay | about 100 us |
+| sheen, fast pointer | the whole 102,400 px disc overlay | 9.8 to 78 ms |
+| hover | a row plus the sheen disc | 15 to 80 ms |
+
+The last two rows are the same code with the same pixel counts and they differ
+by a factor of eight between runs, with the host at load 0.75 on two cores. A
+hover frame repaints a row's squircle and the sheen's disc, and on this
+emulator that ranges from 15 ms to 80 ms depending on what else the host is
+doing. **The variance is the emulator's, not the desktop's.** It is written
+down as variance rather than as a range so the next person who sees it knows
+where to look.
+
+The shape rasteriser is integer: 16.16 fixed point, `isqrt`, no floating point
+in the distance field or the coverage. A shape's interior arrives at the
+surface as one run per row rather than as pixels, and only the edge is walked
+pixel by pixel. Hover repaints a row because a row is a squircle and that is
+the shape path; on the real machine that is around a millisecond.
+
 ## Philosophy
 
 - **Nothing exists without a need.** Every module, trait and file is here
