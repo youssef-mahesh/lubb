@@ -211,7 +211,7 @@ const HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const NX: u64 = 1 << 63;
 
-fn alloc_frame() -> Result<usize, &'static str> {
+pub(crate) fn alloc_frame() -> Result<usize, &'static str> {
     unsafe { allocator() }
         .alloc()
         .map(|frame| frame.addr())

@@ -67,45 +67,65 @@ const fn shadow_pixels(rect: Rect) -> usize {
     width * height
 }
 
-static mut BACKPLATE: [u32; SCREEN_WIDTH * SCREEN_HEIGHT] =
-    [0; SCREEN_WIDTH * SCREEN_HEIGHT];
-
-/// Frames are composed here and copied to the screen in one pass.
-static mut CANVAS: [u32; SCREEN_WIDTH * SCREEN_HEIGHT] =
-    [0; SCREEN_WIDTH * SCREEN_HEIGHT];
-
-static mut RAIL_BLUR: [u32; blur_pixels(RAIL_RECT)] = [0; blur_pixels(RAIL_RECT)];
-static mut RAIL_SCRATCH: [u32; blur_pixels(RAIL_RECT)] = [0; blur_pixels(RAIL_RECT)];
-static mut RAIL_BACKDROP: [u32; backdrop_pixels(RAIL_RECT)] = [0; backdrop_pixels(RAIL_RECT)];
-static mut RAIL_LAYER: [u32; layer_pixels(RAIL_RECT)] = [0; layer_pixels(RAIL_RECT)];
-static mut RAIL_SHADOW: [u8; shadow_pixels(RAIL_RECT)] = [0; shadow_pixels(RAIL_RECT)];
-
-static mut MAIN_BLUR: [u32; blur_pixels(MAIN_RECT)] = [0; blur_pixels(MAIN_RECT)];
-static mut MAIN_SCRATCH: [u32; blur_pixels(MAIN_RECT)] = [0; blur_pixels(MAIN_RECT)];
-static mut MAIN_BACKDROP: [u32; backdrop_pixels(MAIN_RECT)] = [0; backdrop_pixels(MAIN_RECT)];
-static mut MAIN_LAYER: [u32; layer_pixels(MAIN_RECT)] = [0; layer_pixels(MAIN_RECT)];
-static mut MAIN_SHADOW: [u8; shadow_pixels(MAIN_RECT)] = [0; shadow_pixels(MAIN_RECT)];
-
-static mut RIGHT_BLUR: [u32; blur_pixels(RIGHT_RECT)] = [0; blur_pixels(RIGHT_RECT)];
-static mut RIGHT_SCRATCH: [u32; blur_pixels(RIGHT_RECT)] = [0; blur_pixels(RIGHT_RECT)];
-static mut RIGHT_BACKDROP: [u32; backdrop_pixels(RIGHT_RECT)] = [0; backdrop_pixels(RIGHT_RECT)];
-static mut RIGHT_LAYER: [u32; layer_pixels(RIGHT_RECT)] = [0; layer_pixels(RIGHT_RECT)];
-static mut RIGHT_SHADOW: [u8; shadow_pixels(RIGHT_RECT)] = [0; shadow_pixels(RIGHT_RECT)];
-
-static mut BAR_BLUR: [u32; blur_pixels(BAR_RECT)] = [0; blur_pixels(BAR_RECT)];
-static mut BAR_SCRATCH: [u32; blur_pixels(BAR_RECT)] = [0; blur_pixels(BAR_RECT)];
-static mut BAR_BACKDROP: [u32; backdrop_pixels(BAR_RECT)] = [0; backdrop_pixels(BAR_RECT)];
-static mut BAR_LAYER: [u32; layer_pixels(BAR_RECT)] = [0; layer_pixels(BAR_RECT)];
-static mut BAR_SHADOW: [u8; shadow_pixels(BAR_RECT)] = [0; shadow_pixels(BAR_RECT)];
-
-/// Hands a static buffer to the renderer. The renderer only ever holds one of
-/// these at a time, for the lifetime of the machine.
-unsafe fn take<const N: usize>(buffer: *mut [u32; N]) -> &'static mut [u32] {
-    &mut *buffer
+/// Everything the renderer draws into, claimed from the kernel's heap once at
+/// startup and owned from then on. The only global mutable pointer left in the
+/// system is the fault screen's framebuffer, which the handler needs before it
+/// has any context; the README says why that one stays.
+struct Buffers {
+    backplate: &'static mut [u32],
+    canvas: &'static mut [u32],
+    panels: [GlassBuffers; 4],
 }
 
-unsafe fn take_bytes<const N: usize>(buffer: *mut [u8; N]) -> &'static mut [u8] {
-    &mut *buffer
+const fn panel_words(rect: Rect) -> usize {
+    blur_pixels(rect) * 2 + backdrop_pixels(rect) + layer_pixels(rect)
+}
+
+const fn panel_shadow(rect: Rect) -> usize {
+    shadow_pixels(rect)
+}
+
+/// Exactly what `buffers` asks for, so a short heap is caught at claim time
+/// rather than half-way through the first frame.
+const fn heap_bytes() -> usize {
+    let words = SCREEN_WIDTH * SCREEN_HEIGHT * 2
+        + panel_words(RAIL_RECT)
+        + panel_words(MAIN_RECT)
+        + panel_words(RIGHT_RECT)
+        + panel_words(BAR_RECT);
+    let shadow = panel_shadow(RAIL_RECT)
+        + panel_shadow(MAIN_RECT)
+        + panel_shadow(RIGHT_RECT)
+        + panel_shadow(BAR_RECT);
+    words * 4 + shadow
+}
+
+fn panel(heap: &mut kernel::heap::Heap, rect: Rect) -> Result<GlassBuffers, &'static str> {
+    let short = "buffers: the heap ran out";
+    Ok(GlassBuffers {
+        blur: heap.words(blur_pixels(rect)).ok_or(short)?,
+        scratch: heap.words(blur_pixels(rect)).ok_or(short)?,
+        backdrop: heap.words(backdrop_pixels(rect)).ok_or(short)?,
+        layer: heap.words(layer_pixels(rect)).ok_or(short)?,
+        shadow: heap.bytes(panel_shadow(rect), 1).ok_or(short)?,
+    })
+}
+
+fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
+    let short = "buffers: the heap ran out";
+    let backplate = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
+    let canvas = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
+    let panels = [
+        panel(heap, RAIL_RECT)?,
+        panel(heap, MAIN_RECT)?,
+        panel(heap, RIGHT_RECT)?,
+        panel(heap, BAR_RECT)?,
+    ];
+    Ok(Buffers {
+        backplate,
+        canvas,
+        panels,
+    })
 }
 
 fn make_glass(rect: Rect, buffers: GlassBuffers, format: abi::surface::PixelFormat) -> Glass {
@@ -230,73 +250,59 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         boot::debug_print("probe: the read did not fault, which is a defect\n");
     }
 
-    let format = screen.format;
-    let glass = unsafe {
-        [
-            make_glass(
-                panels[0],
-                GlassBuffers {
-                    blur: take(::core::ptr::addr_of_mut!(RAIL_BLUR)),
-                    scratch: take(::core::ptr::addr_of_mut!(RAIL_SCRATCH)),
-                    backdrop: take(::core::ptr::addr_of_mut!(RAIL_BACKDROP)),
-                    layer: take(::core::ptr::addr_of_mut!(RAIL_LAYER)),
-                    shadow: take_bytes(::core::ptr::addr_of_mut!(RAIL_SHADOW)),
-                },
-                format,
-            ),
-            make_glass(
-                panels[1],
-                GlassBuffers {
-                    blur: take(::core::ptr::addr_of_mut!(MAIN_BLUR)),
-                    scratch: take(::core::ptr::addr_of_mut!(MAIN_SCRATCH)),
-                    backdrop: take(::core::ptr::addr_of_mut!(MAIN_BACKDROP)),
-                    layer: take(::core::ptr::addr_of_mut!(MAIN_LAYER)),
-                    shadow: take_bytes(::core::ptr::addr_of_mut!(MAIN_SHADOW)),
-                },
-                format,
-            ),
-            make_glass(
-                panels[2],
-                GlassBuffers {
-                    blur: take(::core::ptr::addr_of_mut!(RIGHT_BLUR)),
-                    scratch: take(::core::ptr::addr_of_mut!(RIGHT_SCRATCH)),
-                    backdrop: take(::core::ptr::addr_of_mut!(RIGHT_BACKDROP)),
-                    layer: take(::core::ptr::addr_of_mut!(RIGHT_LAYER)),
-                    shadow: take_bytes(::core::ptr::addr_of_mut!(RIGHT_SHADOW)),
-                },
-                format,
-            ),
-            make_glass(
-                panels[3],
-                GlassBuffers {
-                    blur: take(::core::ptr::addr_of_mut!(BAR_BLUR)),
-                    scratch: take(::core::ptr::addr_of_mut!(BAR_SCRATCH)),
-                    backdrop: take(::core::ptr::addr_of_mut!(BAR_BACKDROP)),
-                    layer: take(::core::ptr::addr_of_mut!(BAR_LAYER)),
-                    shadow: take_bytes(::core::ptr::addr_of_mut!(BAR_SHADOW)),
-                },
-                format,
-            ),
-        ]
+    // The buffers are claimed once, here, and owned by this function from now
+    // on. Nothing below reaches for a static to draw into.
+    let mut heap = match kernel::heap::Heap::claim(&handover, heap_bytes()) {
+        Ok(heap) => heap,
+        Err(error) => {
+            boot::debug_print(error);
+            boot::debug_print("\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
     };
+    let claimed = heap.len_bytes();
+    let Buffers {
+        backplate,
+        canvas,
+        panels: [rail, main_panel, right_panel, bar],
+    } = match buffers(&mut heap) {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            boot::debug_print(error);
+            boot::debug_print("\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    };
+    // The claim and the buffers have to agree to the byte: a heap sized by a
+    // constant that drifted from the code would hand out overlapping slices.
+    if heap.used_bytes() != heap_bytes() {
+        boot::debug_print("heap: the claim and the buffers disagree\n");
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    {
+        let mut line = gfx::fmt::Buf::new();
+        line.push_str("heap: ")
+            .push_u64(claimed as u64)
+            .push_str(" bytes claimed, ")
+            .push_u64(heap.used_bytes() as u64)
+            .push_str(" used for buffers\n");
+        boot::debug_print(line.as_str());
+    }
+
+    let format = screen.format;
+    let glass = [
+        make_glass(panels[0], rail, format),
+        make_glass(panels[1], main_panel, format),
+        make_glass(panels[2], right_panel, format),
+        make_glass(panels[3], bar, format),
+    ];
 
     let mut desktop = Desktop::new(layout, glass, 0);
     let backplate = unsafe {
-        Surface::from_buffer(
-            take(::core::ptr::addr_of_mut!(BACKPLATE)).as_mut_ptr(),
-            SCREEN_WIDTH,
-            SCREEN_HEIGHT,
-            format,
-        )
+        Surface::from_buffer(backplate.as_mut_ptr(), SCREEN_WIDTH, SCREEN_HEIGHT, format)
     };
-    let canvas = unsafe {
-        Surface::from_buffer(
-            take(::core::ptr::addr_of_mut!(CANVAS)).as_mut_ptr(),
-            SCREEN_WIDTH,
-            SCREEN_HEIGHT,
-            format,
-        )
-    };
+    let canvas =
+        unsafe { Surface::from_buffer(canvas.as_mut_ptr(), SCREEN_WIDTH, SCREEN_HEIGHT, format) };
     let mut compositor = Compositor::new(backplate, canvas);
 
     fault::stage(4);

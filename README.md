@@ -70,9 +70,11 @@ Phase 1 of 9. This is a preview, not a system to use.
   because there is nothing to report.
 - **No network.**
 - **One core, no scheduler, no locks.** The kernel assumes a single CPU.
-- **Memory management is written and tested but not wired in.** A physical
-  frame allocator and 4-level paging sit in the tree with 63 tests; the kernel
-  does not use them yet.
+- **Memory management is wired in for what the kernel needs.** A physical frame
+  allocator and 4-level paging are in the tree with 65 tests. The kernel builds
+  its own tables at boot, walks them with its own code before loading CR3, and
+  allocates the desktop's buffers from a bump heap over the frame allocator.
+  There is no free, no guard page and no address-space isolation yet.
 - **Not hardened, not audited, not secure.** There is no address-space
   isolation to break yet, and no security review of any kind.
 - **Latin script only.** Arabic is not shaped or rendered. IBM Plex Sans Arabic
