@@ -15,6 +15,7 @@ pub mod boot;
 pub mod core;
 pub mod drivers;
 pub mod fault;
+pub mod fpu;
 pub mod heap;
 pub mod ipc;
 pub mod memory;

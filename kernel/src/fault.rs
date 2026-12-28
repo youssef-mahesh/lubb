@@ -517,7 +517,7 @@ const LONG: [&str; 32] = ["DIVIDE ERROR","DEBUG","NON-MASKABLE INTERRUPT","BREAK
     ".global irq_stub_14\nirq_stub_14:\n    push 0\n    push 46\n    jmp irq_common\n",
     ".global irq_stub_15\nirq_stub_15:\n    push 0\n    push 47\n    jmp irq_common\n",
     ".global irq_spurious\nirq_spurious:\n    push 0\n    push 255\n    jmp irq_common\n",
-    ".global irq_common\nirq_common:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call irq_handle\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rbp\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    pop rbx\n    pop rax\n    add rsp, 16\n    iretq"
+    ".global irq_common\nirq_common:\n    fxsave64 [rip + IRQ_AREA]\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call irq_handle\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rbp\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    pop rbx\n    pop rax\n    fxrstor64 [rip + IRQ_AREA]\n    add rsp, 16\n    iretq"
 );
 
 /// Called from the interrupt stubs. Acknowledges the interrupt and returns to
@@ -534,6 +534,11 @@ pub static USER_FRAME: ::core::sync::atomic::AtomicU64 =
 pub extern "C" fn irq_handle(frame: *mut Frame) {
     // SAFETY: the stub built this frame on the stack the CPU switched to.
     let vector = unsafe { (*frame).vector } as u8;
+    // A handler is allowed to use the vector registers: the kernel is built
+    // with SSE on. The stub saved the interrupted thread's state before this
+    // call and restores it after the return, so whatever runs in here is
+    // invisible to the code that was interrupted.
+    crate::fpu::copy_in_interrupt();
     let from_user = unsafe { (*frame).cs & 3 == 3 };
     if from_user {
         USER_INTERRUPTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);

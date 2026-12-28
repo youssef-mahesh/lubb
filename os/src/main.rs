@@ -484,6 +484,29 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     system.sched.run_until_alone();
     boot::debug_print("float: both finished, rounding modes kept apart\n");
 
+    // An interrupt is not a thread switch, so the switch's save and restore
+    // does not cover it. While this runs the timer handler copies 128 bytes
+    // through xmm - what the kernel's first real memcpy will do - and the
+    // thread below adds an exact half two hundred thousand times, so its total
+    // is either 100000 or it is whatever the handler left in the register.
+    kernel::fpu::arm_copy(true);
+    let before = kernel::fpu::copy_ticks();
+    let mut total = 0.0f64;
+    for _ in 0..1_000_000 {
+        total = ::core::hint::black_box(total + 0.5);
+    }
+    kernel::fpu::arm_copy(false);
+    kernel::memory::print_line(
+        "float: interrupts that used the vectors ",
+        (kernel::fpu::copy_ticks() - before) as usize,
+        "",
+    );
+    if total == 500_000.0 {
+        boot::debug_print("float: the total is exact, the handler left it alone\n");
+    } else {
+        kernel::memory::print_line("float: THE TOTAL IS WRONG ", total as usize, "");
+    }
+
     // The primitive on top of the switch: a call that blocks until it is
     // answered, a token only the server of that endpoint may use, and a handle
     // that stops working once it is closed.

@@ -126,6 +126,7 @@ extern "C" {
     swapgs\n
     mov qword ptr gs:[8], rsp\n
     mov rsp, qword ptr gs:[0]\n
+    fxsave64 [rip + SYSCALL_AREA]\n
     push rcx\n
     push r11\n
     mov ecx, 0x10\n
@@ -139,6 +140,7 @@ extern "C" {
     call syscall_dispatch\n
     pop r11\n
     pop rcx\n
+    fxrstor64 [rip + SYSCALL_AREA]\n
     cmp qword ptr [rip + LEAVING], 0\n
     jne 2f\n
     mov rsp, qword ptr gs:[8]\n
