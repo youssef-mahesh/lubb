@@ -4,5 +4,7 @@
 //! the port IO the drivers use lives here. Anything above this directory talks
 //! to a service trait instead.
 
+pub mod acpi;
+pub mod apic;
 pub mod clock;
 pub mod power;

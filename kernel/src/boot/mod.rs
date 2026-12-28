@@ -86,6 +86,12 @@ struct HhdmResponse {
 }
 
 #[repr(C)]
+struct RsdpResponse {
+    revision: u64,
+    address: *const u8,
+}
+
+#[repr(C)]
 struct FirmwareTypeResponse {
     revision: u64,
     firmware_type: u64,
@@ -160,6 +166,11 @@ static HHDM_REQUEST: Request<HhdmResponse> =
 
 #[used]
 #[link_section = ".limine_requests"]
+static RSDP_REQUEST: Request<RsdpResponse> =
+    Request::new(0xc5e77b6b397e7b43, 0x27637845accdcf3c);
+
+#[used]
+#[link_section = ".limine_requests"]
 static FIRMWARE_TYPE_REQUEST: Request<FirmwareTypeResponse> =
     Request::new(0x8c2f75d90bef28a8, 0x7045a4688eac00c3);
 
@@ -205,6 +216,9 @@ pub struct Handover {
     /// Where the direct map starts: every physical address plus this is a
     /// virtual address that reaches it.
     pub direct_map_base: u64,
+    /// The RSDP the firmware published, as a physical address. Under UEFI it
+    /// is not in the BIOS area, so the bootloader is the reliable way to it.
+    pub rsdp: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +499,10 @@ pub fn hand_over(entry_ticks: u64) -> Handover {
     Handover {
         memory_map,
         direct_map_base,
+        rsdp: RSDP_REQUEST
+            .get()
+            .map(|response| response.address as u64)
+            .unwrap_or(0),
         framebuffer,
         firmware,
         timing: Timing {

@@ -19,6 +19,8 @@ static mut FRAMES: FrameAllocator = FrameAllocator::empty();
 
 /// Builds the allocator from the memory map. Returns what it found.
 pub fn init(handover: &Handover) -> Result<FrameStats, &'static str> {
+    // SAFETY: set once, before anything else in the kernel asks for a mapping.
+    unsafe { DIRECT_MAP = handover.direct_map_base as usize };
     let mut regions = [MemoryRegion::reserved(0, 0); 64];
     let mut count = 0;
     for entry in handover.memory_map.iter() {
@@ -210,6 +212,8 @@ const WRITABLE: u64 = 1 << 1;
 const HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const NX: u64 = 1 << 63;
+const WRITE_THROUGH: u64 = 1 << 3;
+const NO_CACHE: u64 = 1 << 4;
 
 pub(crate) fn alloc_frame() -> Result<usize, &'static str> {
     unsafe { allocator() }
@@ -445,4 +449,63 @@ pub fn take_over(handover: &Handover) -> Result<(), &'static str> {
     unsafe { ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
     print_line("switch: root ", root, " is live");
     Ok(())
+}
+
+/// Where device registers get mapped: a part of the address space nothing else
+/// uses, one 2 MiB window per device so no huge page has to be split.
+const MMIO_BASE: usize = 0xFFFF_9000_0000_0000;
+
+/// The direct map's base, kept from `init` so a mapping can be made later.
+static mut DIRECT_MAP: usize = 0;
+
+/// The next window `map_mmio` will hand out.
+static mut MMIO_WINDOWS: usize = 0;
+
+/// Maps `pages` of device registers and returns the address they appear at.
+///
+/// Device memory is not RAM: it is not in the direct map, it must not be
+/// cached, and it must not be executed. The pages are mapped present, writable,
+/// cache-disabled and no-execute.
+pub fn map_mmio(physical: usize, pages: usize) -> Result<usize, &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    if offset == 0 {
+        return Err("memory: the direct map is not set up");
+    }
+    if pages == 0 || pages > 512 {
+        return Err("memory: a device window is between one and 512 pages");
+    }
+    let window = unsafe { MMIO_WINDOWS };
+    unsafe { MMIO_WINDOWS = window + 1 };
+    let virt = MMIO_BASE + window * (1 << 21);
+    let root = current_root().addr();
+    let pdpt = ensure_table(root, (virt >> 39) & 511, offset)?;
+    let pd = ensure_table(pdpt, (virt >> 30) & 511, offset)?;
+    let pt = ensure_table(pd, (virt >> 21) & 511, offset)?;
+    for page in 0..pages {
+        let entry = (physical + page * 4096) as u64 | PRESENT | WRITABLE | NO_CACHE | WRITE_THROUGH | NX;
+        set_slot(pt, offset, ((virt >> 12) + page) & 511, entry);
+    }
+    // SAFETY: the new window was not in use, so flushing everything is safe and
+    // simpler than tracking which translation to drop.
+    unsafe {
+        let mut cr3: u64;
+        ::core::arch::asm!("mov {}, cr3", out(reg) cr3);
+        ::core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+    Ok(virt)
+}
+
+/// The next level's table, allocated and zeroed if it is not there yet.
+fn ensure_table(parent: usize, index: usize, offset: usize) -> Result<usize, &'static str> {
+    let entry = slot(parent, offset, index);
+    if entry & PRESENT != 0 {
+        if entry & HUGE != 0 {
+            return Err("memory: a huge page is in the way of a device mapping");
+        }
+        return Ok((entry & PHYS_MASK) as usize);
+    }
+    let frame = alloc_frame()?;
+    zero_frame(frame, offset);
+    set_slot(parent, offset, index, frame as u64 | PRESENT | WRITABLE);
+    Ok(frame)
 }

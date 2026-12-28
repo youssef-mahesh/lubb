@@ -188,6 +188,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
 
+    // What the firmware says about interrupts, read now because the ACPI
+    // tables may sit above the top of RAM and only the bootloader's direct map
+    // reaches them.
     // Step 1 of the takeover: run on an identical copy of the live root. No
     // translation changes, so this proves the switch mechanism itself.
     match kernel::memory::switch_to_copy(&handover) {
@@ -249,6 +252,77 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let _ = value;
         boot::debug_print("probe: the read did not fault, which is a defect\n");
     }
+
+    // What the firmware says about interrupts. The BIOS area and the ACPI
+    // tables are not RAM and are not in the direct map, so each range is
+    // reached through a device window of our own address space.
+    let reach = |physical: usize, len: usize| {
+        let pages = (len + 0xFFF) / 4096 + 1;
+        kernel::memory::map_mmio(physical & !0xFFF, pages)
+            .ok()
+            .map(|base| base + (physical & 0xFFF))
+    };
+    let machine = match kernel::arch::acpi::discover(reach, handover.rsdp as usize) {
+        Some(machine) => {
+            kernel::memory::print_line("acpi: MADT at ", machine.madt as usize, "");
+            match machine.ioapic {
+                Some((address, base)) => {
+                    kernel::memory::print_line("acpi: IOAPIC at ", address as usize, "");
+                    let mut line = gfx::fmt::Buf::new();
+                    line.push_str("acpi: gsi base ")
+                        .push_u64(base as u64)
+                        .push_str("\n");
+                    boot::debug_print(line.as_str());
+                }
+                None => boot::debug_print("acpi: no IOAPIC in the table\n"),
+            }
+            machine
+        }
+        None => {
+            boot::debug_print("acpi: no MADT, so no interrupt routing\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    };
+
+    // The legacy interrupt controllers are masked and the APIC pair is up. No
+    // line is routed yet: this step only proves the hardware answers.
+    let apic = match kernel::arch::apic::init(&machine) {
+        Ok(apic) => {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("apic: id ")
+                .push_u64(apic.id as u64)
+                .push_str(", version ")
+                .push_u64(apic.version as u64);
+            match &apic.ioapic {
+                Some(ioapic) => {
+                    line.push_str(", ioapic version ")
+                        .push_u64(ioapic.version() as u64)
+                        .push_str(", ")
+                        .push_u64(ioapic.entries() as u64)
+                        .push_str(" lines");
+                }
+                None => {
+                    line.push_str(", no ioapic");
+                }
+            }
+            line.push_str("; 8259 masked, every line masked\n");
+            boot::debug_print(line.as_str());
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("irq1 -> gsi ")
+                .push_u64(machine.gsi[1] as u64)
+                .push_str(", irq12 -> gsi ")
+                .push_u64(machine.gsi[12] as u64)
+                .push_str("\n");
+            boot::debug_print(line.as_str());
+            apic
+        }
+        Err(error) => {
+            boot::debug_print(error);
+            boot::debug_print("\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    };
+    let _ = &apic;
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.
