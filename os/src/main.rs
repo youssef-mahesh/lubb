@@ -73,9 +73,44 @@ const fn shadow_pixels(rect: Rect) -> usize {
 /// has any context; the README says why that one stays.
 struct Buffers {
     backplate: &'static mut [u32],
-    canvas: &'static mut [u32],
+    canvas: Canvas,
+    window: Canvas,
     panels: [GlassBuffers; 4],
 }
+
+/// A window's canvas: the pixels it draws itself into, and the size it was made
+/// at.
+///
+/// Handed out as a value rather than a bare pointer on purpose. One function
+/// knows how a canvas is made, so the day a window's canvas has to be memory
+/// another process can map, this is the only place that changes - and not three
+/// places that each spelled out an allocation.
+struct Canvas {
+    words: &'static mut [u32],
+    width: usize,
+    height: usize,
+}
+
+fn make_canvas(
+    heap: &mut kernel::heap::Heap,
+    width: usize,
+    height: usize,
+) -> Result<Canvas, &'static str> {
+    let words = heap
+        .words(width * height)
+        .ok_or("buffers: the heap ran out")?;
+    Ok(Canvas {
+        words,
+        width,
+        height,
+    })
+}
+
+/// The window that sits over the main panel.
+const WINDOW_WIDTH: usize = 420;
+const WINDOW_HEIGHT: usize = 280;
+const WINDOW_X: i32 = 520;
+const WINDOW_Y: i32 = 300;
 
 const fn panel_words(rect: Rect) -> usize {
     blur_pixels(rect) * 2 + backdrop_pixels(rect) + layer_pixels(rect)
@@ -89,6 +124,7 @@ const fn panel_shadow(rect: Rect) -> usize {
 /// rather than half-way through the first frame.
 const fn heap_bytes() -> usize {
     let words = SCREEN_WIDTH * SCREEN_HEIGHT * 2
+        + WINDOW_WIDTH * WINDOW_HEIGHT
         + panel_words(RAIL_RECT)
         + panel_words(MAIN_RECT)
         + panel_words(RIGHT_RECT)
@@ -114,7 +150,8 @@ fn panel(heap: &mut kernel::heap::Heap, rect: Rect) -> Result<GlassBuffers, &'st
 fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     let short = "buffers: the heap ran out";
     let backplate = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
-    let canvas = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
+    let canvas = make_canvas(heap, SCREEN_WIDTH, SCREEN_HEIGHT)?;
+    let window = make_canvas(heap, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     let panels = [
         panel(heap, RAIL_RECT)?,
         panel(heap, MAIN_RECT)?,
@@ -124,6 +161,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     Ok(Buffers {
         backplate,
         canvas,
+        window,
         panels,
     })
 }
@@ -535,6 +573,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let Buffers {
         backplate,
         canvas,
+        window,
         panels: [rail, main_panel, right_panel, bar],
     } = match buffers(&mut heap) {
         Ok(buffers) => buffers,
@@ -572,9 +611,26 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let backplate = unsafe {
         Surface::from_buffer(backplate.as_mut_ptr(), SCREEN_WIDTH, SCREEN_HEIGHT, format)
     };
-    let canvas =
-        unsafe { Surface::from_buffer(canvas.as_mut_ptr(), SCREEN_WIDTH, SCREEN_HEIGHT, format) };
+    let canvas = unsafe {
+        Surface::from_buffer(canvas.words.as_mut_ptr(), canvas.width, canvas.height, format)
+    };
     let mut compositor = Compositor::new(backplate, canvas);
+
+    // The second window. Its canvas is its own size, and it is painted once
+    // into that canvas; the compositor puts it where its rectangle says.
+    {
+        let surface = unsafe {
+            Surface::from_buffer(window.words.as_mut_ptr(), window.width, window.height, format)
+        };
+        desktop::paint_window(&surface);
+        let rect = Rect::new(WINDOW_X, WINDOW_Y, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32);
+        if compositor.add_window(rect, surface).is_none() {
+            // Nothing to recover into: the stack is full at build time, and a
+            // boot without the window is not the boot this build describes.
+            boot::debug_print("compositor: no room for the window\n");
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
 
     fault::stage(4);
     // 1. The background and the lights in it.
