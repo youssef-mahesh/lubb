@@ -35,10 +35,10 @@ use tokens::tokens::color;
 /// The four zones at the design size. The buffers are sized from these, so
 /// they are constants rather than something computed at boot; the layout the
 /// desktop actually uses is checked against them before anything is drawn.
-const RAIL_RECT: Rect = Rect::new(24, 24, 72, 680);
-const MAIN_RECT: Rect = Rect::new(112, 24, 828, 680);
-const RIGHT_RECT: Rect = Rect::new(956, 24, 300, 680);
-const BAR_RECT: Rect = Rect::new(24, 720, 1232, 56);
+const RAIL_RECT: Rect = Rect::new(0, 0, 72, 800);
+const MAIN_RECT: Rect = Rect::new(88, 0, 876, 728);
+const RIGHT_RECT: Rect = Rect::new(980, 0, 300, 728);
+const BAR_RECT: Rect = Rect::new(0, 744, 1280, 56);
 
 const SCREEN_WIDTH: usize = Layout::DESIGN_WIDTH as usize;
 const SCREEN_HEIGHT: usize = Layout::DESIGN_HEIGHT as usize;
