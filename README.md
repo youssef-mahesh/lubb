@@ -11,6 +11,10 @@ named for it except this sentence.
 
 ![The desktop, running on the kernel's own page tables](docs/screenshots/lubb-desktop.png)
 
+The desktop above is the boot that crossed the syscall boundary: a program ran
+in ring 3, called the kernel, was refused twice, exited, and then this was
+drawn. The ticks and irqs rows are from that same boot.
+
 ## Why
 
 Everything here is built around one rule: nothing exists without a need. A
@@ -27,8 +31,8 @@ OVMF firmware. The emulator dominates the boot number: firmware alone is about
 
 | | |
 | --- | --- |
-| Power-on to first frame | 5468 to 5693 ms across runs (firmware about 3.9 s of it) |
-| Kernel entry to first frame | 1192 to 1283 ms |
+| Power-on to first frame | 5468 to 5693 ms across runs (firmware about 4.0 s of it) |
+| Kernel entry to first frame | 1403 ms, of which about 210 ms is the ring 3 probe below |
 | Frame time, steady state | 9.7 to 12.8 ms |
 | Frame rate | 62.5 fps, from a 16 ms frame target |
 | Damaged area, typical frame | about 135,000 px in 4 regions |
@@ -105,7 +109,7 @@ The right panel, at full size: frame time, the interval it targets, the damaged
 region count and area, frames drawn, timer ticks, interrupts taken, and the
 frame allocator's counters. Ticks and interrupts are separate numbers on
 purpose - equal means no device has interrupted, a ticks count that stops
-moving means the timer has died.
+moving means the timer has died. This is the same boot as the desktop above.
 
 ![The fault screen](docs/screenshots/lubb-fault-tables.png)
 

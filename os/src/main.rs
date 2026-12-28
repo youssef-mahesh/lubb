@@ -432,8 +432,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
     boot::debug_print("user: about to enter ring 3\n");
-    kernel::syscall::set_result_frame(data_frame);
-    kernel::syscall::enter_user(user_code, user_stack + 4096 - 16);
+    // SAFETY: both pages are mapped for ring 3 and the GDT and TSS are loaded.
+    unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
+    boot::debug_print("user: returned to the kernel\n");
+    let results = kernel::memory::read_frame(data_frame, 0, 40);
+    for (slot, chunk) in results.chunks(8).enumerate() {
+        let mut value = 0u64;
+        for (index, byte) in chunk.iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+        let label = ["user: result 0 ", "user: result 1 ", "user: result 2 ",
+                     "user: result 3 ", "user: result 4 "][slot];
+        kernel::memory::print_line(label, value as usize, "");
+    }
+    let taken = kernel::fault::USER_INTERRUPTS.load(::core::sync::atomic::Ordering::Relaxed);
+    kernel::memory::print_line("user: interrupts taken in ring 3 ", taken as usize, "");
+    // The boundary probe masked interrupts to swap the GDT. The desktop below
+    // needs them back: without this the frame loop runs and the clock stands
+    // still.
+    unsafe { ::core::arch::asm!("sti", options(nomem, nostack)) };
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.

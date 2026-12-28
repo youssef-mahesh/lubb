@@ -145,8 +145,8 @@ extern "C" {
     swapgs\n
     sysretq\n
 2:  mov rsp, qword ptr [rip + RETURN_RSP]\n
-    mov rbp, 0\n
-    jmp user_returned"
+
+    ret"
 );
 
 #[no_mangle]
@@ -193,67 +193,33 @@ struct Frame {
     ss: u64,
 }
 
-/// Where the kernel picks up when a program leaves through `exit`. A jump to a
-/// known entry point, not a `ret`: the iretq abandoned the caller's frame, so
-/// there is no return address left to trust.
-#[no_mangle]
-pub extern "C" fn user_returned() -> ! {
-    crate::boot::debug_print("user: returned to the kernel\n");
-    let frame = unsafe { RESULT_FRAME };
-    let results = crate::memory::read_frame(frame, 0, 40);
-    for (slot, chunk) in results.chunks(8).enumerate() {
-        let mut value = 0u64;
-        for (index, byte) in chunk.iter().enumerate() {
-            value |= (*byte as u64) << (index * 8);
-        }
-        let label = ["user: result 0 ", "user: result 1 ", "user: result 2 ",
-                     "user: result 3 ", "user: result 4 "][slot];
-        crate::memory::print_line(label, value as usize, "");
-    }
-    let taken = crate::fault::USER_INTERRUPTS.load(::core::sync::atomic::Ordering::Relaxed);
-    let handler = crate::fault::USER_FRAME.load(::core::sync::atomic::Ordering::Relaxed);
-    crate::memory::print_line("user: interrupts taken in ring 3 ", taken as usize, "");
-    crate::memory::print_line("user: handler frame at ", handler as usize, "");
-    loop {
-        // SAFETY: nothing left to do; the machine is stopped on purpose.
-        unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
-    }
-}
-
-/// The frame the user program writes its results into, read when it exits.
-static mut RESULT_FRAME: usize = 0;
-
-pub fn set_result_frame(frame: usize) {
-    // SAFETY: written once, before ring 3 runs.
-    unsafe { RESULT_FRAME = frame };
-}
-
-pub fn enter_user(entry: usize, stack_top: usize) -> ! {
-    let frame = Frame {
-        rip: entry as u64,
-        cs: crate::arch::gdt::USER_CODE as u64,
-        rflags: 0x202,
-        rsp: stack_top as u64,
-        ss: crate::arch::gdt::USER_DATA as u64,
-    };
-    // SAFETY: the frame is built here, and iretq is the only way into ring 3.
-    unsafe {
-        let mut rsp: u64;
-        asm!("mov {}, rsp", out(reg) rsp);
-        RETURN_RSP = rsp;
-        LEAVING = 0;
-        // Loading the ring 3 data selectors writes the low half of rax, so it
-        // happens in its own block where that is declared, not in the one that
-        // builds the frame.
-        asm!(
-            "mov ax, 0x2B",
-            "mov ds, ax",
-            "mov es, ax",
-            "mov fs, ax",
-            out("rax") _,
-            options(nostack, preserves_flags)
-        );
-        asm!("mov rsp, {frame}", "iretq", frame = in(reg) &frame as *const Frame as u64,
-            options(noreturn));
-    }
+/// Enters ring 3 with a frame built on the kernel stack.
+///
+/// Naked on purpose: the `call` into this leaves the return address at `rsp`,
+/// and a Rust prologue would push over it before any inline asm could read it.
+/// `exit` comes back through that address, so it has to be the real one.
+///
+/// # Safety
+/// The entry and stack addresses must be mapped for ring 3, and the GDT and TSS
+/// must already be loaded.
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter_user(_entry: usize, _stack_top: usize) {
+    ::core::arch::naked_asm!(
+        // rdi = entry, rsi = stack top, per the C calling convention.
+        "mov qword ptr [rip + RETURN_RSP], rsp",
+        "mov qword ptr [rip + LEAVING], 0",
+        // The ring 3 data selectors. ecx is dead here, so writing all of it
+        // cannot destroy an operand the way a write to ax did.
+        "mov ecx, 0x2B",
+        "mov ds, cx",
+        "mov es, cx",
+        "mov fs, cx",
+        // SS, RSP, RFLAGS with interrupts on, CS, RIP: the frame iretq wants.
+        "push 0x2B",
+        "push rsi",
+        "push 0x202",
+        "push 0x33",
+        "push rdi",
+        "iretq",
+    )
 }
