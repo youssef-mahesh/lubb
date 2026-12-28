@@ -9,9 +9,6 @@ that will sit on top of it does not have a name yet.
 
 ## Why
 
-> **Pending the author's word.** The paragraph below is a draft: he approves,
-> replaces or cuts it. Until then this section is not final.
-
 Everything here is built around one rule: nothing exists without a need. A
 module, a token, a border, a frame of animation is in the tree because something
 calls it today, and it leaves the day nothing does. That is a harder rule than
