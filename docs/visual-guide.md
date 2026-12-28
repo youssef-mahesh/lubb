@@ -147,7 +147,7 @@ G17. At most four glass surfaces on screen, and only on the navigation layer (G1
 
 G18. A panel is at least 96 x 96 and at least 64 px on its short side, so the bevel has room.
 
-G19. The scene behind a panel spans at least 40 levels of luminance and carries detail at 2 to 30 px. Measured on the current build: block detail 0.99 against 32.6 behind Apple's glass, chroma 0 against 7.5 to 48. A flat panel means the scene is wrong, not the face.
+G19. Two numbers, and they belong to two different surfaces. The **backdrop** carries detail at 20 to 70 px and spans at least 40 levels of luminance; that is the scene's job and it is measured where a person can see it, in the margins and the gaps between panels. The **panel** is expected to destroy that detail: Apple's glass measures 0.22 to 0.45 of block detail against 32.6 in the content behind it, a factor of about a hundred. A panel that preserves structure is a panel whose blur is not working, and a scene target applied to the panel's output is the error this note exists to prevent - it was written that way once and produced a hunt for detail the face is designed to remove.
 
 G20. Glass is cached. `rebuild` runs on invalidate; invalidate on a scene change or a move. An idle frame rebuilds nothing.
 
