@@ -430,6 +430,11 @@ G12a. **Shadows are softness, not darkness.** A shadow reads as elevation throug
 
 G12b. **Air is a ratio, not a number.** The window's title sits 25 px from its own edge on a 420 px window - 0.060 of the short side. The Overview panel's title sits 24 px from a 876 px panel - 0.027. The same material at the same inset is twice as cramped at twice the size; a panel's padding has to be a fraction of the surface, not a constant.
 
+
+G12c. **Rhythm comes from a scale, not from a ratio.** Padding is absolute - the window's title and the Overview panel's title both sit about 24 px from their own edge - and scaling it to the surface would make a big panel look like it is hiding in a box. What differs between a generous surface and a cramped one is the *contrast* between the gaps: the space between sections is the larger end of the scale and the space inside a section is the smaller end, so the eye gets a repeating beat.
+
+The scale is 4, 8, 12, 16, 24, 32. As applied: heading to subtitle 4; subtitle to the first section 24; section to section 24; inside a section 16 and 8; the panel's own inset 16; the gutter between two surfaces 16. Every gap on the screen is one of those six numbers.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.
