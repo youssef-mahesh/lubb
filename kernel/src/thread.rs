@@ -12,6 +12,13 @@ use abi::thread::{Entry, RunQueue, ThreadError, Threads, MAX_THREADS};
 
 /// One thread's own stack. Storage, not state: nothing is kept here between
 /// switches except the stack itself.
+///
+/// These come from a static pool, not the frame allocator, because nothing
+/// outside the kernel can create a thread yet: the number of threads is fixed
+/// at boot and known. The day a program can call thread_create, that stops
+/// being true, the pool becomes something a program can exhaust, and these
+/// stacks move to the frame allocator behind a kernel mapping. That is the
+/// trigger, and it is why this is static today.
 static mut STACKS: [[u8; STACK_BYTES]; MAX_THREADS] = [[0; STACK_BYTES]; MAX_THREADS];
 
 const STACK_BYTES: usize = 16 * 1024;
@@ -58,6 +65,29 @@ impl Scheduler {
                 self.rsp[next],
             )
         }
+    }
+
+    /// The slot that is running now.
+    pub fn current(&self) -> usize {
+        self.queue.current()
+    }
+
+    /// Takes the calling thread off the run queue and gives the CPU to the next
+    /// runnable one. It comes back when something wakes it.
+    pub fn block_current(&mut self) {
+        let current = self.queue.current();
+        self.queue.remove(current);
+        if let Some(next) = self.queue.next() {
+            self.queue.set_current(next);
+            // SAFETY: as in `switch_next`; the slot is not runnable until it is
+            // woken, so nothing else can load this stack pointer meanwhile.
+            unsafe { switch(::core::ptr::addr_of_mut!(self.rsp[current]), self.rsp[next]) }
+        }
+    }
+
+    /// Puts a blocked thread back on the run queue. It runs when it is next.
+    pub fn wake(&mut self, slot: usize) {
+        self.queue.add(slot);
     }
 
     /// Runs until only the boot thread is left runnable.

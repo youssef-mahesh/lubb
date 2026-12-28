@@ -16,6 +16,7 @@ pub mod core;
 pub mod drivers;
 pub mod fault;
 pub mod heap;
+pub mod ipc;
 pub mod memory;
 pub mod syscall;
 pub mod thread;

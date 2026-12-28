@@ -456,12 +456,26 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // nothing else running. IPC is not here on purpose - the switch is proven
     // alone first, because every later bug would be blamed on it otherwise.
     use abi::thread::Threads;
-    let mut sched = kernel::thread::Scheduler::new();
-    let sched_address = &mut sched as *mut kernel::thread::Scheduler as usize;
-    sched.spawn(worker_a, sched_address).expect("a slot for thread A");
-    sched.spawn(worker_b, sched_address).expect("a slot for thread B");
-    sched.run_until_alone();
+    let mut system = kernel::ipc::System::new();
+    let address = &mut system as *mut kernel::ipc::System as usize;
+    system.sched.spawn(worker_a, address).expect("a slot for thread A");
+    system.sched.spawn(worker_b, address).expect("a slot for thread B");
+    system.sched.run_until_alone();
     boot::debug_print("threads: both finished, back on the boot thread\n");
+
+    // The primitive on top of the switch: a call that blocks until it is
+    // answered, a token only the server of that endpoint may use, and a handle
+    // that stops working once it is closed.
+    {
+        use abi::ipc::Endpoints;
+        let server = system.sched.spawn(ipc_server, address).expect("a slot for the server");
+        let endpoint = system.create(server).expect("an endpoint");
+        let client = system.sched.spawn(ipc_client, address).expect("a slot for the client");
+        system.grant(endpoint, client).expect("the client's handle");
+        system.sched.spawn(ipc_impostor, address).expect("a slot for the impostor");
+    }
+    system.sched.run_until_alone();
+    boot::debug_print("ipc: done, back on the boot thread\n");
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.
@@ -830,10 +844,66 @@ fn worker(arg: usize, label: &str) -> ! {
     use abi::thread::Threads;
     // SAFETY: the scheduler outlives both threads and only one thread runs at a
     // time, so this is the only live reference to it at this moment.
-    let sched = unsafe { &mut *(arg as *mut kernel::thread::Scheduler) };
+    let sched = unsafe { &mut (*(arg as *mut kernel::ipc::System)).sched };
     for step in 0..3 {
         kernel::memory::print_line(label, step, "");
         sched.switch_next();
     }
     sched.finish()
+}
+
+/// The server: waits for a call, answers it, then stops.
+extern "C" fn ipc_server(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    boot::debug_print("server: waiting for a call\n");
+    let (request, token) = system.recv().expect("a call to serve");
+    kernel::memory::print_line("server: got ", request as usize, "");
+    system.reply(token, request + 1).expect("a reply");
+    boot::debug_print("server: replied\n");
+    system.sched.finish()
+}
+
+/// The client: calls, and the print before the call and the print after it are
+/// on either side of a block.
+extern "C" fn ipc_client(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    let me = system.sched.current();
+    let handle = system.ipc.first_handle(me).expect("a handle");
+    boot::debug_print("client: calling, and this thread is about to block\n");
+    match system.call(handle, 41) {
+        Ok(reply) => kernel::memory::print_line("client: reply ", reply as usize, ""),
+        Err(error) => kernel::memory::print_line("client: refused ", error_code(error), ""),
+    }
+    system.close(handle).expect("closing a handle it holds");
+    match system.call(handle, 41) {
+        Ok(_) => boot::debug_print("client: DEFECT, a closed handle was accepted\n"),
+        Err(error) => kernel::memory::print_line("client: after close, refused ", error_code(error), ""),
+    }
+    system.sched.finish()
+}
+
+/// A thread that holds nothing and tries to answer a call anyway.
+extern "C" fn ipc_impostor(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    match system.reply(1, 0xDEAD) {
+        Ok(()) => boot::debug_print("impostor: DEFECT, it answered a call it never received\n"),
+        Err(error) => kernel::memory::print_line("impostor: refused ", error_code(error), ""),
+    }
+    system.sched.finish()
+}
+
+fn error_code(error: abi::ipc::IpcError) -> usize {
+    match error {
+        abi::ipc::IpcError::BadHandle => 1,
+        abi::ipc::IpcError::NotServer => 2,
+        abi::ipc::IpcError::NoCall => 3,
+        abi::ipc::IpcError::AlreadyAnswered => 4,
+        abi::ipc::IpcError::NoRoom => 5,
+    }
 }

@@ -9,6 +9,7 @@
 
 pub mod color;
 pub mod service;
+pub mod ipc;
 pub mod surface;
 pub mod thread;
 
