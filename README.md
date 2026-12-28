@@ -119,8 +119,9 @@ fifteen registers, and the last stage the kernel said it was in. It carries its
 own 5x7 bitmap font, because a fault path must not depend on the render stack
 that may have caused it.
 
-[The desktop running, 6.8 seconds](docs/video/lubb-desktop.mp4) - recorded from
-QEMU at 1280x800, 44 fps.
+[The desktop running, 4.0 seconds](docs/video/lubb-desktop.mp4) - recorded from
+QEMU at 1280x800, 44 fps, from the same build: the boundary is crossed, the
+desktop draws, and a command typed into the bar redraws three regions.
 
 The component gallery is in [gallery/](gallery/): every widget, every state,
 rendered on the host by `cargo run --release --target x86_64-unknown-linux-gnu
