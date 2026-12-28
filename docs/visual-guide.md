@@ -443,6 +443,10 @@ One light for the room. The direction is the scene's light taken from the middle
 
 Measured 28 Dec, edge against the face at the same height: window +17/+13/+11, rail +17/+13/+10, Overview +17/+13/+10, Performance +17/+13/+10, command bar +23/+16/+5 (its face is the sixteen-pixel band between its own edge and the field inside it, so the same absolute lift is a larger step on a darker face). The shadow side is the top edge, at -4 to -8 everywhere.
 
+G13. **Focus is a step in the rim's own language, not a different treatment.** The focused window carries the full rim lift - the same seventeen levels every panel's left edge carries - and an unfocused one a smaller amount of the same expression, same light, same ramp. Measured 28 Dec on the two windows at rest: the focused window's left edge is +17/+13/+11 over its own face, the unfocused one +6/+3/+5, and both numbers follow the window when the focus moves rather than belonging to the surface. A focused window is also the top of the stack, which is the same statement in geometry.
+
+A window is dragged by its body, and its glass settles when the pointer lets go rather than during the move: rebuilding a refraction every frame of a drag is a window that drags at the speed of the blur. The backdrop a window's glass samples is the desktop's own canvas, never the screen, because the screen at a window's own rectangle is the window.
+
 ## 8 Current deviations
 
 Where the tree does not yet follow this guide. Each is a decision for him, not a licence. Items marked superseded have been replaced by a rule above; do not keep both.

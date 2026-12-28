@@ -74,18 +74,27 @@ const fn shadow_pixels(rect: Rect) -> usize {
 struct Buffers {
     backplate: &'static mut [u32],
     canvas: Canvas,
-    window: Canvas,
-    window_shadow: &'static mut [u8],
+    windows: [WindowBuffers; WINDOW_COUNT],
+    panels: [GlassBuffers; 4],
+}
+
+/// One window's memory: the canvas it draws itself into, the frame under it at
+/// a quarter scale, the sharp frame around its edge for the bevel, and the
+/// shadow it casts. The shadow leaves this struct the first time the window is
+/// placed - the compositor owns it from then on - so it is an `Option` here and
+/// `None` after the window is on screen.
+struct WindowBuffers {
+    canvas: Canvas,
+    shadow: Option<&'static mut [u8]>,
     /// The frame under the window, downsampled by four and blurred. A window
     /// samples what is behind it, and what is behind it is the composited
     /// frame, so this is a copy of that frame taken before the window is
     /// painted - the window is not in its own backdrop.
-    window_backdrop: &'static mut [u32],
+    backdrop: &'static mut [u32],
     /// The window's bevel band samples the sharp frame outside its own edge, so
     /// it needs the frame at full resolution with the same margin a panel's
     /// backdrop has.
-    window_band: &'static mut [u32],
-    panels: [GlassBuffers; 4],
+    band: &'static mut [u32],
 }
 
 /// A window's canvas: the pixels it draws itself into, and the size it was made
@@ -116,18 +125,20 @@ fn make_canvas(
     })
 }
 
-/// The window that sits over the main panel.
-const WINDOW_WIDTH: usize = 420;
-const WINDOW_HEIGHT: usize = 280;
-const WINDOW_X: i32 = 520;
-const WINDOW_Y: i32 = 300;
+/// The windows that sit over the desktop. Where they start is the desktop's
+/// decision, not this file's: the rectangles come from one place so a buffer
+/// and the window it holds cannot disagree about how big it is.
+const WINDOW_COUNT: usize = desktop::WINDOW_COUNT;
+const WINDOW_W: [usize; WINDOW_COUNT] = [
+    desktop::WINDOW_START[0].w as usize,
+    desktop::WINDOW_START[1].w as usize,
+];
+const WINDOW_H: [usize; WINDOW_COUNT] = [
+    desktop::WINDOW_START[0].h as usize,
+    desktop::WINDOW_START[1].h as usize,
+];
+const WINDOW_RECTS: [Rect; WINDOW_COUNT] = desktop::WINDOW_START;
 const WINDOW_RADIUS: i32 = 26;
-const WINDOW_RECT: Rect = Rect::new(
-    WINDOW_X,
-    WINDOW_Y,
-    WINDOW_WIDTH as i32,
-    WINDOW_HEIGHT as i32,
-);
 
 const fn panel_words(rect: Rect) -> usize {
     // The blurred result at a byte a channel, and the two linear-light working
@@ -144,20 +155,38 @@ const fn panel_shadow(rect: Rect) -> usize {
 /// How much smaller than the window the backdrop is kept: four to one, the same
 /// downsample the panels use, so a blur radius means the same thing on both.
 const WINDOW_DOWN: usize = 4;
-const WINDOW_SMALL_W: usize = WINDOW_WIDTH / WINDOW_DOWN;
-const WINDOW_SMALL_H: usize = WINDOW_HEIGHT / WINDOW_DOWN;
+const WINDOW_SMALL_W: [usize; WINDOW_COUNT] = [
+    WINDOW_W[0] / WINDOW_DOWN,
+    WINDOW_W[1] / WINDOW_DOWN,
+];
+const WINDOW_SMALL_H: [usize; WINDOW_COUNT] = [
+    WINDOW_H[0] / WINDOW_DOWN,
+    WINDOW_H[1] / WINDOW_DOWN,
+];
 
 /// The window's bevel band: the window plus the backdrop margin on every side,
 /// at full resolution.
 const WINDOW_MARGIN: usize = 22;
-const WINDOW_BAND_W: usize = WINDOW_WIDTH + 2 * WINDOW_MARGIN;
-const WINDOW_BAND_H: usize = WINDOW_HEIGHT + 2 * WINDOW_MARGIN;
+const WINDOW_BAND_W: [usize; WINDOW_COUNT] = [
+    WINDOW_W[0] + 2 * WINDOW_MARGIN,
+    WINDOW_W[1] + 2 * WINDOW_MARGIN,
+];
+const WINDOW_BAND_H: [usize; WINDOW_COUNT] = [
+    WINDOW_H[0] + 2 * WINDOW_MARGIN,
+    WINDOW_H[1] + 2 * WINDOW_MARGIN,
+];
 
 const fn heap_bytes() -> usize {
+    let mut window_words = 0;
+    let mut index = 0;
+    while index < WINDOW_COUNT {
+        window_words += WINDOW_W[index] * WINDOW_H[index]
+            + WINDOW_SMALL_W[index] * WINDOW_SMALL_H[index]
+            + WINDOW_BAND_W[index] * WINDOW_BAND_H[index];
+        index += 1;
+    }
     let words = SCREEN_WIDTH * SCREEN_HEIGHT * 2
-        + WINDOW_WIDTH * WINDOW_HEIGHT
-        + WINDOW_SMALL_W * WINDOW_SMALL_H
-        + WINDOW_BAND_W * WINDOW_BAND_H
+        + window_words
         + panel_words(RAIL_RECT)
         + panel_words(MAIN_RECT)
         + panel_words(RIGHT_RECT)
@@ -166,7 +195,8 @@ const fn heap_bytes() -> usize {
         + panel_shadow(MAIN_RECT)
         + panel_shadow(RIGHT_RECT)
         + panel_shadow(BAR_RECT)
-        + shadow_pixels(WINDOW_RECT);
+        + shadow_pixels(WINDOW_RECTS[0])
+        + shadow_pixels(WINDOW_RECTS[1]);
     // Words are handed out eight-byte aligned, so an odd count costs one more
     // word than it says. The claim has to round the same way or the check below
     // fires on a rect whose word count happens to be odd.
@@ -197,10 +227,37 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     let short = "buffers: the heap ran out";
     let backplate = heap.words(SCREEN_WIDTH * SCREEN_HEIGHT).ok_or(short)?;
     let canvas = make_canvas(heap, SCREEN_WIDTH, SCREEN_HEIGHT)?;
-    let window = make_canvas(heap, WINDOW_WIDTH, WINDOW_HEIGHT)?;
-    let window_shadow = heap.bytes(shadow_pixels(WINDOW_RECT), 1).ok_or(short)?;
-    let window_backdrop = heap.words(WINDOW_SMALL_W * WINDOW_SMALL_H).ok_or(short)?;
-    let window_band = heap.words(WINDOW_BAND_W * WINDOW_BAND_H).ok_or(short)?;
+    let mut windows = [
+        WindowBuffers {
+            canvas: make_canvas(heap, 1, 1)?,
+            shadow: None,
+            backdrop: &mut [],
+            band: &mut [],
+        },
+        WindowBuffers {
+            canvas: make_canvas(heap, 1, 1)?,
+            shadow: None,
+            backdrop: &mut [],
+            band: &mut [],
+        },
+    ];
+    let mut index = 0;
+    while index < WINDOW_COUNT {
+        windows[index] = WindowBuffers {
+            canvas: make_canvas(heap, WINDOW_W[index], WINDOW_H[index])?,
+            shadow: Some(
+                heap.bytes(shadow_pixels(WINDOW_RECTS[index]), 1)
+                    .ok_or(short)?,
+            ),
+            backdrop: heap
+                .words(WINDOW_SMALL_W[index] * WINDOW_SMALL_H[index])
+                .ok_or(short)?,
+            band: heap
+                .words(WINDOW_BAND_W[index] * WINDOW_BAND_H[index])
+                .ok_or(short)?,
+        };
+        index += 1;
+    }
     let panels = [
         panel(heap, RAIL_RECT)?,
         panel(heap, MAIN_RECT)?,
@@ -210,10 +267,7 @@ fn buffers(heap: &mut kernel::heap::Heap) -> Result<Buffers, &'static str> {
     Ok(Buffers {
         backplate,
         canvas,
-        window,
-        window_shadow,
-        window_backdrop,
-        window_band,
+        windows,
         panels,
     })
 }
@@ -238,6 +292,261 @@ fn syscall_call(number: u32, pointer: u64, len: u64, slot: u64, code: &mut [u8; 
 
 fn make_glass(rect: Rect, buffers: GlassBuffers, format: abi::surface::PixelFormat) -> Glass {
     Glass::new(format, buffers, rect)
+}
+
+
+/// Builds one window's frame: the frame under it, the glass, the shadow, and
+/// the place it takes in the stack.
+///
+/// `behind` is the frame the window's glass samples. At boot that is the screen,
+/// because the desktop has just been blitted to it; afterwards it is the
+/// desktop's own canvas, because the screen at a window's rectangle is the
+/// window, and a window that samples the screen samples itself.
+fn build_window(
+    index: usize,
+    buffers: &mut WindowBuffers,
+    desktop: &Desktop,
+    behind: &Surface,
+    format: abi::surface::PixelFormat,
+    compositor: &mut Compositor,
+    slot: usize,
+    add: bool,
+) -> Option<usize> {
+    let rect = desktop.window_rect(index);
+    let width = WINDOW_W[index];
+    let height = WINDOW_H[index];
+    // The shadow leaves this struct the first time the window is placed; the
+    // compositor owns it from then on and rebuilds it whenever the window
+    // moves. Taking it before the canvas is borrowed keeps the two borrows
+    // apart.
+    let shadow_buffer = if add { buffers.shadow.take() } else { None };
+    let surface = unsafe {
+        Surface::from_buffer(
+            buffers.canvas.words.as_mut_ptr(),
+            width,
+            height,
+            format,
+        )
+    };
+    // A window over a panel is glass on glass, which G6 forbids, so the
+    // resolver answers with a raised fill and says why.
+    let surroundings = kit::material::Surroundings {
+        reduce_transparency: false,
+        panels: &[MAIN_RECT],
+        glass_count: 4,
+        repetitive_in_column: 0,
+        has_backdrop: true,
+    };
+    let budget = kit::material::Budget { last_two_ms: [0, 0] };
+    let (realisation, reason) = kit::material::resolve(
+        kit::material::Request::Glass,
+        kit::material::Role::Window,
+        rect,
+        kit::material::State::Resting,
+        budget,
+        &surroundings,
+    );
+    let (elevation, whiten) = match realisation {
+        kit::material::Realisation::SurfaceAbove { lift, whiten } => {
+            (lift as f32 / 100.0, whiten as f32 / 100.0)
+        }
+        _ => (1.0, 0.0),
+    };
+    {
+        let mut line = gfx::fmt::Buf::new();
+        line.push_str("window ")
+            .push_u64(index as u64)
+            .push_str(": ")
+            .push_str(match reason {
+                kit::material::Reason::GlassOnGlass => "GlassOnGlass",
+                kit::material::Reason::AsRequested => "AsRequested",
+                kit::material::Reason::NoBackdrop => "NoBackdrop",
+                kit::material::Reason::ReduceTransparency => "ReduceTransparency",
+                kit::material::Reason::TooSmall => "TooSmall",
+                kit::material::Reason::OverCount => "OverCount",
+                kit::material::Reason::FrameBudget => "FrameBudget",
+                kit::material::Reason::RepetitiveContent => "RepetitiveContent",
+                kit::material::Reason::NotASurface => "NotASurface",
+            })
+            .push_str(", a surface above the stack\n");
+        boot::debug_print(line.as_str());
+    }
+    // The backdrop the face derives from: the frame under this rect,
+    // downsampled and blurred.
+    let backdrop = unsafe {
+        Surface::from_buffer(
+            buffers.backdrop.as_mut_ptr(),
+            WINDOW_SMALL_W[index],
+            WINDOW_SMALL_H[index],
+            format,
+        )
+    };
+    compositor.window_backdrop(behind, rect, &backdrop);
+    // The band's backdrop: the sharp frame under the window, with the margin
+    // the refraction reaches into. Its origin is the window's, so a sample at
+    // the window's own coordinates lands where it should.
+    let raw = unsafe {
+        Surface::from_buffer(
+            buffers.band.as_mut_ptr(),
+            WINDOW_BAND_W[index],
+            WINDOW_BAND_H[index],
+            format,
+        )
+    };
+    raw.copy_rect(
+        Rect::new(
+            0,
+            0,
+            WINDOW_BAND_W[index] as i32,
+            WINDOW_BAND_H[index] as i32,
+        ),
+        behind,
+        Rect::new(
+            rect.x - WINDOW_MARGIN as i32,
+            rect.y - WINDOW_MARGIN as i32,
+            WINDOW_BAND_W[index] as i32,
+            WINDOW_BAND_H[index] as i32,
+        ),
+    );
+    let band = raw.with_origin(-(WINDOW_MARGIN as i32), -(WINDOW_MARGIN as i32));
+
+    // What this window says about itself. The two differ only here.
+    let mut size_text = gfx::fmt::Buf::new();
+    size_text
+        .push_u64(width as u64)
+        .push_str(" x ")
+        .push_u64(height as u64);
+    let mut origin_text = gfx::fmt::Buf::new();
+    origin_text
+        .push_u64(rect.x as u64)
+        .push_str(", ")
+        .push_u64(rect.y as u64);
+    let mut order_text = gfx::fmt::Buf::new();
+    let position = desktop
+        .window_order()
+        .iter()
+        .position(|&w| w == index)
+        .unwrap_or(0);
+    order_text
+        .push_u64((position + 1) as u64)
+        .push_str(" of ")
+        .push_u64(WINDOW_COUNT as u64);
+    let label = if index == 0 {
+        desktop::WindowLabel {
+            title: "Ghimd",
+            subtitle: "a window, drawn into its own canvas",
+            rows: [
+                ("size", size_text.as_str()),
+                ("origin", origin_text.as_str()),
+                ("z-order", order_text.as_str()),
+                ("canvas", "its own"),
+            ],
+        }
+    } else {
+        desktop::WindowLabel {
+            title: "Lubb",
+            subtitle: "the kernel under this desktop",
+            rows: [
+                ("version", "0.1.0-preview"),
+                ("arch", "x86-64"),
+                ("mode", "TCG, no KVM"),
+                ("canvas", "its own"),
+            ],
+        }
+    };
+
+    desktop::paint_window(
+        &surface,
+        Rect::new(0, 0, width as i32, height as i32),
+        WINDOW_RADIUS,
+        &backdrop,
+        (0, 0),
+        elevation,
+        whiten,
+        desktop.window_lift(index),
+        desktop.scene_light(),
+        Some((&band, desktop.panel_tint(1))),
+        &label,
+    );
+
+    if add {
+        let (shadow_width, shadow_height) =
+            glass_kit::shadow_size(width as i32, height as i32);
+        let mut shadow = glass_kit::Shadow::new(
+            shadow_buffer?,
+            shadow_width,
+            shadow_height,
+            rect,
+        );
+        shadow.build(&gfx::shape::Shape::RoundedRect {
+            rect,
+            radius: WINDOW_RADIUS,
+        });
+        compositor.add_window(rect, surface, (rect.x, rect.y), WINDOW_RADIUS, shadow)
+    } else {
+        compositor.place_window(slot, rect, (rect.x, rect.y));
+        Some(slot)
+    }
+}
+
+/// One frame of window work: the stack follows the focus, and a window whose
+/// glass is stale is built again.
+fn window_frame(
+    windows: &mut [WindowBuffers; WINDOW_COUNT],
+    desktop: &mut Desktop,
+    compositor: &mut Compositor,
+    slots: &mut [usize; WINDOW_COUNT],
+    last_rects: &mut [Rect; WINDOW_COUNT],
+    damage: &mut Damage,
+    format: abi::surface::PixelFormat,
+) {
+    // The stack follows the focus: the focused window is the top one, and
+    // everything that was above it comes down a place.
+    for index in 0..WINDOW_COUNT {
+        if desktop.window_focused(index) && slots[index] != WINDOW_COUNT {
+            let old = slots[index];
+            let now = compositor.raise(old);
+            for other in 0..WINDOW_COUNT {
+                if other != index && slots[other] > old && slots[other] < WINDOW_COUNT {
+                    slots[other] -= 1;
+                }
+            }
+            slots[index] = now;
+            // What is above what changed, so every window is painted again.
+            for other in 0..WINDOW_COUNT {
+                damage.add(
+                    desktop
+                        .window_rect(other)
+                        .inset(-desktop::WINDOW_SHADOW_REACH),
+                );
+            }
+        }
+    }
+
+    for index in 0..WINDOW_COUNT {
+        let rect = desktop.window_rect(index);
+        if desktop.window_repaint_due(index) {
+            let behind = compositor.desktop_canvas();
+            build_window(
+                index,
+                &mut windows[index],
+                desktop,
+                &behind,
+                format,
+                compositor,
+                slots[index],
+                false,
+            );
+            desktop.window_repainted(index);
+            damage.add(rect.inset(-desktop::WINDOW_SHADOW_REACH));
+            last_rects[index] = rect;
+        } else if rect != last_rects[index] {
+            // A window that is being dragged moves without its glass being
+            // rebuilt: the refraction settles when the pointer lets go.
+            compositor.place_window(slots[index], rect, (rect.x, rect.y));
+            last_rects[index] = rect;
+        }
+    }
 }
 
 #[no_mangle]
@@ -625,10 +934,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let Buffers {
         backplate,
         canvas,
-        window,
-        window_shadow,
-        window_backdrop,
-        window_band,
+        mut windows,
         panels: [rail, main_panel, right_panel, bar],
     } = match buffers(&mut heap) {
         Ok(buffers) => buffers,
@@ -728,142 +1034,37 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
     }
 
-    // The light the window's rim is lit by: the scene's light, as a unit
-    // vector from the window's centre toward it. Below and to the left, so the
-    // bottom and left edges catch it and the top is dim.
-    // The same axis the panels are lit by: one room, one light. The window
-    // used to take its own direction from its own centre, so its left edge was
-    // lit harder than any panel's and the two read as different materials.
-    let window_light = desktop.scene_light();
+    // Which stack slot each window occupies, and where it was when its glass
+    // was last built. A window moves without its glass being rebuilt, so the
+    // two are not the same question.
+    let mut slots: [usize; WINDOW_COUNT] = [0; WINDOW_COUNT];
+    let mut last_rects: [Rect; WINDOW_COUNT] = WINDOW_RECTS;
 
-    // The second window. Its canvas is its own size, and it is painted once
-    // into that canvas; the compositor puts it where its rectangle says.
+    // The windows, bottom of the stack first. Each is built once here, from
+    // the frame the desktop has just been composited into: the window is not
+    // in its own backdrop, which is the whole of what a window's glass needs.
     {
-        let surface = unsafe {
-            Surface::from_buffer(window.words.as_mut_ptr(), window.width, window.height, format)
-        };
-        let rect = Rect::new(WINDOW_X, WINDOW_Y, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32);
-        // The resolver's first caller. A window over the main panel is glass on
-        // glass, which G6 forbids, so it comes back as a raised fill and says
-        // so: the reason is printed here and belongs on the right panel next.
-        let surroundings = kit::material::Surroundings {
-            reduce_transparency: false,
-            panels: &[MAIN_RECT],
-            glass_count: 4,
-            repetitive_in_column: 0,
-            has_backdrop: true,
-        };
-        let budget = kit::material::Budget { last_two_ms: [0, 0] };
-        let (realisation, reason) = kit::material::resolve(
-            kit::material::Request::Glass,
-            kit::material::Role::Window,
-            rect,
-            kit::material::State::Resting,
-            budget,
-            &surroundings,
-        );
-        let (elevation, whiten) = match realisation {
-            kit::material::Realisation::SurfaceAbove { lift, whiten } => {
-                (lift as f32 / 100.0, whiten as f32 / 100.0)
+        let order = desktop.window_order();
+        for position in 0..WINDOW_COUNT {
+            let index = order[position];
+            match build_window(
+                index,
+                &mut windows[index],
+                &desktop,
+                screen,
+                format,
+                &mut compositor,
+                0,
+                true,
+            ) {
+                Some(_) => {}
+                None => {
+                    boot::debug_print("compositor: no room for the window\n");
+                    unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+                }
             }
-            _ => (1.0, 0.0),
-        };
-        {
-            let mut line = gfx::fmt::Buf::new();
-            line.push_str("window: ")
-                .push_str(match reason {
-                    kit::material::Reason::GlassOnGlass => "GlassOnGlass",
-                    kit::material::Reason::AsRequested => "AsRequested",
-                    kit::material::Reason::NoBackdrop => "NoBackdrop",
-                    kit::material::Reason::ReduceTransparency => "ReduceTransparency",
-                    kit::material::Reason::TooSmall => "TooSmall",
-                    kit::material::Reason::OverCount => "OverCount",
-                    kit::material::Reason::FrameBudget => "FrameBudget",
-                    kit::material::Reason::RepetitiveContent => "RepetitiveContent",
-                    kit::material::Reason::NotASurface => "NotASurface",
-                })
-                .push_str(", a surface above the stack\n");
-            boot::debug_print(line.as_str());
-        }
-        // The backdrop the face derives from: the frame under this rect,
-        // downsampled and blurred. Its origin is the window's, so the face
-        // samples it where it sits and the whole of it is behind the glass.
-        let backdrop = unsafe {
-            Surface::from_buffer(
-                window_backdrop.as_mut_ptr(),
-                WINDOW_SMALL_W,
-                WINDOW_SMALL_H,
-                format,
-            )
-        };
-        compositor.window_backdrop(screen, rect, &backdrop);
-        // The band's backdrop: the sharp frame under the window, with the
-        // margin the refraction reaches into. Its origin is the window's, so a
-        // sample at the window's own coordinates lands where it should.
-        let raw = unsafe {
-            Surface::from_buffer(
-                window_band.as_mut_ptr(),
-                WINDOW_BAND_W,
-                WINDOW_BAND_H,
-                format,
-            )
-        };
-        // Copy first, while the surface's origin is its own top-left; the
-        // origin is moved afterwards so a sample at the window's own
-        // coordinates lands on the frame. Setting it first copies nothing -
-        // the destination rectangle falls outside the surface - and the band
-        // then refracts black.
-        raw.copy_rect(
-            Rect::new(0, 0, WINDOW_BAND_W as i32, WINDOW_BAND_H as i32),
-            screen,
-            Rect::new(
-                WINDOW_X - WINDOW_MARGIN as i32,
-                WINDOW_Y - WINDOW_MARGIN as i32,
-                WINDOW_BAND_W as i32,
-                WINDOW_BAND_H as i32,
-            ),
-        );
-        // The band sits a margin outside the window's own top-left, and the
-        // window paints in canvas coordinates, so its origin is minus the
-        // margin - not the window's position on the screen, which is where the
-        // first version put it and the band then sampled past the end of the
-        // buffer and came out black.
-        let band = raw.with_origin(-(WINDOW_MARGIN as i32), -(WINDOW_MARGIN as i32));
-        desktop::paint_window(
-            &surface,
-            Rect::new(0, 0, WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
-            WINDOW_RADIUS,
-            &backdrop,
-            (0, 0),
-            elevation,
-            whiten,
-            window_light,
-            Some((&band, desktop.panel_tint(1))),
-            (WINDOW_X, WINDOW_Y),
-        );
-        // The window's own shadow, built from the window's own silhouette in
-        // screen coordinates, so it falls where the window is and not where
-        // its canvas starts.
-        let (shadow_width, shadow_height) =
-            glass::glass::shadow_size(WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32);
-        let mut shadow = glass::glass::Shadow::new(
-            window_shadow,
-            shadow_width,
-            shadow_height,
-            rect,
-        );
-        shadow.build(&gfx::shape::Shape::RoundedRect {
-            rect,
-            radius: WINDOW_RADIUS,
-        });
-        if compositor
-            .add_window(rect, surface, (WINDOW_X, WINDOW_Y), WINDOW_RADIUS, shadow)
-            .is_none()
-        {
-            // Nothing to recover into: the stack is full at build time, and a
-            // boot without the window is not the boot this build describes.
-            boot::debug_print("compositor: no room for the window\n");
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+            slots[index] = position + 1;
+            last_rects[index] = desktop.window_rect(index);
         }
     }
 
@@ -998,6 +1199,19 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             &mut damage,
         );
 
+        // The windows: the stack follows the focus, the glass is rebuilt when
+        // the desktop says it is stale, and a window that has moved is put
+        // where it now is.
+        window_frame(
+            &mut windows,
+            &mut desktop,
+            &mut compositor,
+            &mut slots,
+            &mut last_rects,
+            &mut damage,
+            format,
+        );
+
         // The cursor: it moves, so where it was and where it is are both
         // damaged.
         let pointer = services.input.pointer();
@@ -1034,8 +1248,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
         let frame_end = boot::rdtsc();
         let frame_micros = services.clock.micros_since(frame_end.saturating_sub(frame_start));
-        // Once a second, say where the frame went.
-        if frame_end.saturating_sub(last_profile) >= ticks_per_millisecond * 1000 {
+        // Once a second, say where the frame went - and say it immediately for
+        // a frame that cost more than a few, because a slow frame that falls
+        // between two samples is a slow frame nobody sees.
+        if frame_end.saturating_sub(last_profile) >= ticks_per_millisecond * 1000
+            || frame_micros > 25_000
+        {
             last_profile = frame_end;
             let mut line = gfx::fmt::Buf::new();
             line.push_str("frame ")
@@ -1055,7 +1273,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 .push_u64(overlay_regions as u64)
                 .push_str(" overlay, ")
                 .push_u64(overlay_area.max(0) as u64)
-                .push_str(" px\n");
+                .push_str(" px, c ")
+                .push_u64(compositor.composed_area() as u64);
             boot::debug_print(line.as_str());
         }
         // A frame that had nothing to draw costs nothing, and reporting that
