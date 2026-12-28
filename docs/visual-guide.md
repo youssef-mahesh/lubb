@@ -127,6 +127,12 @@ G9. The rim amplitude rises as the body darkens. Do not use a fixed alpha: on ou
 
 G10. The hairline is dark and is **subtracted**, not blended: 0.31 across the light axis, falling off as `cos²` around it. It is the counterweight to the rim, and without it the edge has light but no definition.
 
+G8a. **Measured, 28 Dec.** The bevel is currently a one-pixel stroke, not a ramp: across the main panel's right edge at y=365 the values are 42.9, 42.9, 142.1, 31.9, and the bottom edge at x=527 is 43.8, 65.8, 29.0. A line three times the brightness of the surface it sits on, one pixel wide, running around every panel, is an outline - and an outline is what makes a panel read as a card. It should be a ramp over three or four pixels with the specular at the outermost one.
+
+G8b. The rim and the bevel live on different pixels and the rule between them is an **inequality**, not a level: on the lit side the rim is brighter than the bevel pixel inside it, on the unlit side dimmer. The rim derives its value from that pixel rather than from a constant, so the relationship holds by construction at every point of the outline. `Shape::rim` implements it.
+
+G8c. Two instruments, and they answer different questions. A magenta count over the whole frame says whether a thing is painted and where - it needs no coordinates and cannot be fooled by a surface moving. An edge walk says what its value is: for each outline pixel print the coordinate, the value on the outline, and the value one step inside along the normal, which gives rim, bevel and fill as three columns. Fixed probe coordinates lie the moment the geometry changes, and cost a run every time they do.
+
 G11. The rim's light is the scene's light: light at (470, 560), rim axis (-0.7071, 0.7071). If one moves, the other moves in the same commit.
 
 ### 3.4 The blur and the shadow
@@ -352,6 +358,8 @@ Twelve checks. A "no" is a fix, not a discussion.
 10. Every interactive element has a 44 x 44 hit target and a 2 px `FOCUS_RING`.
 11. The rim is visible on **all four** edges: on a dark panel the unlit edge must read at least +40 levels over the interior, not +7.
 12. It was looked at on the running build at 1280x800, and whatever the change made unnecessary was deleted.
+
+G11a. **Paint order.** Anything that samples the scene is painted after the scene. The window's derived face sampled an empty backplate for a whole run because the window was painted before the background was built, and came out a uniform 41 - which is what the face gives a black sample. The same will be true of the blur under the second window.
 
 ## 8 Current deviations
 
