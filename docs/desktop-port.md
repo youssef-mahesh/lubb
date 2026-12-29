@@ -123,3 +123,41 @@ every pixel, and a desktop the program paints with its hand-built format has
 red and blue exchanged against the one the kernel paints now. Before the
 kernel stops painting, the program has to be given the machine's format
 rather than guessing it.
+
+## Open defect: the panels array loses its last element's first words
+
+Not explained, and not to be forgotten before the port is called finished.
+
+What is certain:
+
+- `scene::buffers` returns a `panels: [GlassBuffers; 4]` whose fourth element
+  arrives with `blur` = (pointer 50, length 0) and `wide_a` = (pointer 0,
+  length 34400). Its `wide_b`, `backdrop` and `layer` are sound, and their
+  addresses step by exactly the sizes in between, so the arena's memory for
+  that panel is exactly where the allocator put it.
+- `scene::panel(&mut arena, BAR_RECT)` called on its own, in the same boot,
+  right after `buffers` returns, gives a sound `GlassBuffers` for the same
+  rect: (0x60000008, 17200) and (0x60015008, 34400).
+- The windows come out of an array too and are sound, both elements, every
+  slice: window 0 canvas (1620538880, 117600), window 1 canvas (1621853816,
+  91200).
+- Building the panels one at a time in a loop instead of as a four-element
+  literal changes nothing: the fourth element is wrong the same way. That was
+  tried and reverted.
+- The kernel builds the same array from its own arena and is fine.
+
+So the corruption is not the literal, not the allocator and not the panel
+geometry. What is left is the move: `buffers` returns `Buffers` - about a
+kilobyte and a half - by value, and `panels` is its last field. The next
+experiment is to have the caller hand `buffers` a `&mut Buffers` to fill
+instead of returning one, and see whether the fourth element survives. If it
+does, the defect is in returning that struct by value and the fix is the
+out-parameter; if it does not, the next suspect is the program's own build of
+the scene crate, which is compiled with different flags than the kernel's copy
+(`-C relocation-model=static`, `strip=debuginfo`, `target-feature`), and the
+way to test that is to build the program with the kernel's flags and see
+whether the corruption follows the flags.
+
+Until it is understood, the program asks for each panel's buffers itself
+(`scene::panel` per panel) and leaves the array's copy unused, which is why
+the loader's arena is 64 MiB.
