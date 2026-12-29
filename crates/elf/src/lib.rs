@@ -23,7 +23,11 @@ pub const MAX_SEGMENTS: usize = 8;
 
 /// Where a program's stack goes, and how big it is. Below the image and above
 /// nothing else, so the two cannot meet by accident.
-pub const STACK_SIZE: u64 = 64 * 1024;
+/// Half a megabyte. A program that paints a desktop needs more than the few
+/// kilobytes a program that prints a line needs, and a stack that is too small
+/// does not fail politely: it walks into the page below and the fault says a
+/// null pointer.
+pub const STACK_SIZE: u64 = 512 * 1024;
 pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 
 /// Why an image was refused. Every variant is a thing a malformed file can do.
