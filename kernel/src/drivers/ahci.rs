@@ -263,6 +263,7 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
     let task = read(command.port + PORT_TFD);
     let error = read(command.port + PORT_SERR);
     let status = read(command.port + PORT_IS);
+    if slot != 5 {
     let mut text = abi::fmt::Buf::new();
     text.push_str("ahci: command ")
         .push_u64(slot as u64)
@@ -276,6 +277,7 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
         .push_hex(status as u64)
         .push_str("\n");
     line(text.as_str().as_bytes());
+    }
     task & TFD_ERROR == 0 && task & TFD_BUSY == 0
 }
 
@@ -552,6 +554,8 @@ pub fn read_disk(window: usize, index: usize) {
     // sector after the reserved area and the two FATs. The entries are
     // thirty-two bytes each, the name is eight characters and three, and a
     // first byte of zero ends the directory.
+    let mut kernel_cluster = 0u32;
+    let mut kernel_size = 0u64;
     if read_lba(&command, 5, 2048 + 1986) {
         for entry in 0..8usize {
             let base = entry * 32;
@@ -593,6 +597,22 @@ pub fn read_disk(window: usize, index: usize) {
             let attribute = unsafe {
                 core::ptr::read_volatile((window_data + base + 11) as *const u8)
             };
+            let mut name = [0u8; 8];
+            for offset in 0..8 {
+                name[offset] = unsafe {
+                    core::ptr::read_volatile((window_data + base + offset) as *const u8)
+                };
+            }
+            if &name == b"KERNEL  " {
+                let high = unsafe {
+                    core::ptr::read_volatile((window_data + base + 20) as *const u16)
+                } as u32;
+                let low = unsafe {
+                    core::ptr::read_volatile((window_data + base + 26) as *const u16)
+                } as u32;
+                kernel_cluster = (high << 16) | low;
+                kernel_size = size;
+            }
             text.push_str(" attribute ")
                 .push_hex(attribute as u64)
                 .push_str(" size ")
@@ -604,53 +624,75 @@ pub fn read_disk(window: usize, index: usize) {
         line(b"fat: DEFECT, the root directory did not come back\n");
     }
 
-    // One file, read back through its own chain: LIMINE~1.CON sits at cluster
-    // 805 with 155 bytes, so it begins at sector 1986 + 805 - 2 past the
-    // partition, and the host says those bytes sum to 12661.
-    if read_lba(&command, 5, 4837) {
-        let mut sum = 0u64;
-        let mut head = abi::fmt::Buf::new();
-        head.push_str("fat: file bytes ");
-        for offset in 0..155usize {
-            let byte = unsafe {
-                core::ptr::read_volatile((window_data + offset) as *const u8)
-            };
-            sum += byte as u64;
-            if offset < 12 {
-                if byte >= 0x20 && byte < 0x7f {
-                    head.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
-                } else {
-                    head.push_str(".");
-                }
+    // The kernel file, all of it, through the chain: 2.6 MB is five thousand
+    // sectors, so this walks the FAT rather than assuming the file is
+    // contiguous, and the hash it prints can be compared against the same
+    // file on the host. FNV-1a, because it is one multiply and one xor and
+    // the host can compute it in a line of Python.
+    if kernel_cluster >= 2 && kernel_size > 0 {
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut cluster = kernel_cluster;
+        let mut remaining = kernel_size;
+        let mut walked = 0u64;
+        let mut bytes = 0u64;
+        let mut defect = false;
+        let mut fat_cached = u64::MAX;
+        while remaining > 0 {
+            let fat_sector = 2080 + ((cluster as u64 * 4) / 512);
+            let fat_offset = ((cluster as u64 * 4) % 512) as usize;
+            // The FAT sector is read every time: the window is the same window
+            // the file sector lands in, so a cached copy does not survive.
+            if !read_lba(&command, 5, fat_sector) {
+                defect = true;
+                break;
             }
+            let _ = fat_cached;
+            let mut next = 0u32;
+            for offset in 0..4 {
+                let byte = unsafe {
+                    core::ptr::read_volatile((window_data + fat_offset + offset) as *const u8)
+                };
+                next |= (byte as u32) << (offset * 8);
+            }
+            next &= 0x0fff_ffff;
+            let lba = 2048 + 1986 + (cluster as u64 - 2);
+            if !read_lba(&command, 5, lba) {
+                defect = true;
+                break;
+            }
+            let take = if remaining < 512 { remaining as usize } else { 512 };
+            for offset in 0..take {
+                let byte = unsafe {
+                    core::ptr::read_volatile((window_data + offset) as *const u8)
+                };
+                hash ^= byte as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            bytes += take as u64;
+            remaining -= take as u64;
+            walked += 1;
+            if next >= 0x0fff_fff8 {
+                break;
+            }
+            cluster = next;
         }
         let mut text = abi::fmt::Buf::new();
-        text.push_str("fat: 155 bytes of cluster 805 sum to ")
-            .push_u64(sum)
-            .push_str("\n");
+        if defect {
+            text.push_str("fat: DEFECT, the chain broke after ")
+                .push_u64(walked)
+                .push_str(" clusters\n");
+        } else {
+            text.push_str("fat: kernel ")
+                .push_u64(bytes)
+                .push_str(" bytes in ")
+                .push_u64(walked)
+                .push_str(" clusters, hash ")
+                .push_hex(hash)
+                .push_str("\n");
+        }
         line(text.as_str().as_bytes());
-        head.push_str("\n");
-        line(head.as_str().as_bytes());
     } else {
-        line(b"fat: DEFECT, the file cluster did not come back\n");
-    }
-
-    // The FAT entry for that cluster, which should be the end-of-chain marker:
-    // the first FAT begins at sector 32 of the partition, and cluster 805 is
-    // entry 805 of four bytes.
-    if read_lba(&command, 5, 2086) {
-        let mut next = 0u32;
-        for offset in 0..4 {
-            let byte = unsafe {
-                core::ptr::read_volatile((window_data + 148 + offset) as *const u8)
-            };
-            next |= (byte as u32) << (offset * 8);
-        }
-        let mut text = abi::fmt::Buf::new();
-        text.push_str("fat: next cluster after 805 is ")
-            .push_hex(next as u64)
-            .push_str("\n");
-        line(text.as_str().as_bytes());
+        line(b"fat: DEFECT, the directory did not name the kernel\n");
     }
 
     // The same read at LBA 1, which on a GPT disk is the header and starts
