@@ -408,7 +408,12 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                                     } else {
                                         (high >> ((index - 4) * 8)) as u8
                                     };
-                                    mac.push_hex(byte as u64);
+                                    let digits = b"0123456789abcdef";
+                                    let pair = [digits[(byte >> 4) as usize], digits[(byte & 0xf) as usize]];
+                                    // SAFETY: two ASCII hex digits.
+                                    mac.push_str(unsafe {
+                                        core::str::from_utf8_unchecked(&pair)
+                                    });
                                     if index != 5 {
                                         mac.push_str(":");
                                     }
