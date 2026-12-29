@@ -812,6 +812,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     unsafe { ::core::arch::asm!("sti", options(nomem, nostack)) };
     boot::debug_print("interrupts: enabled\n");
 
+    let mut system = kernel::ipc::System::new();
+    // The syscall layer serves the IPC calls out of this one system, so it has
+    // to exist before ring 3 can call it.
+    kernel::syscall::register_ipc(&mut system as *mut kernel::ipc::System as usize);
     // Ring 3. One page of code, one page of stack, and a stub that exercises
     // the boundary: a real write, two refused pointers, an unknown number, a
     // spin long enough for the timer to fire in user mode, then exit.
@@ -834,6 +838,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     syscall_call(60, 0x90_0000, 16, 0x40_2008, &mut code, &mut at);
     syscall_call(60, 0xFFFF_8000_0000_0000, 16, 0x40_2010, &mut code, &mut at);
     syscall_call(999, 0, 0, 0x40_2018, &mut code, &mut at);
+    // The IPC primitive from ring 3, with a handle this thread does not hold:
+    // it must come back as EBADF rather than ENOSYS, which is the proof that
+    // the call reached the kernel's endpoint table and was refused there.
+    syscall_call(21, 1, 0x1234, 0x40_2028, &mut code, &mut at);
     emit(&[0x48, 0xC7, 0xC1], &(3_000_000u32).to_le_bytes(), &mut code, &mut at);
     emit(&[0x48, 0xFF, 0xC9, 0x75, 0xFB], &[], &mut code, &mut at);
     syscall_call(0, 0, 0, 0x40_2020, &mut code, &mut at);
@@ -860,14 +868,14 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // SAFETY: both pages are mapped for ring 3 and the GDT and TSS are loaded.
     unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
     boot::debug_print("user: returned to the kernel\n");
-    let results = kernel::memory::read_frame(data_frame, 0, 40);
+    let results = kernel::memory::read_frame(data_frame, 0, 48);
     for (slot, chunk) in results.chunks(8).enumerate() {
         let mut value = 0u64;
         for (index, byte) in chunk.iter().enumerate() {
             value |= (*byte as u64) << (index * 8);
         }
         let label = ["user: result 0 ", "user: result 1 ", "user: result 2 ",
-                     "user: result 3 ", "user: result 4 "][slot];
+                     "user: result 3 ", "user: result 4 ", "user: ipc call  "][slot];
         kernel::memory::print_line(label, value as usize, "");
     }
     let taken = kernel::fault::USER_INTERRUPTS.load(::core::sync::atomic::Ordering::Relaxed);
@@ -881,7 +889,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // nothing else running. IPC is not here on purpose - the switch is proven
     // alone first, because every later bug would be blamed on it otherwise.
     use abi::thread::Threads;
-    let mut system = kernel::ipc::System::new();
     let address = &mut system as *mut kernel::ipc::System as usize;
     system.sched.spawn(worker_a, address).expect("a slot for thread A");
     system.sched.spawn(worker_b, address).expect("a slot for thread B");

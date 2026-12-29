@@ -38,10 +38,24 @@ pub const INPUT_OPEN: u64 = 50;
 pub const INPUT_READ: u64 = 51;
 pub const DEBUG_WRITE: u64 = 60;
 
+pub const EBADF: i64 = -9;
+pub const EAGAIN: i64 = -11;
 pub const EINVAL: i64 = -22;
 pub const ENOSYS: i64 = -38;
 
 static mut USER_WINDOW: (usize, usize) = (0, 0);
+
+/// The kernel's IPC, as an address, because the syscall layer is in the kernel
+/// crate and the system is a local in the composition root. Registered once
+/// before ring 3 can run, and never written again.
+static mut SYSTEM: usize = 0;
+
+/// Hands the syscall layer the machine's IPC. Called once, from the boot path,
+/// before any thread can reach ring 3.
+pub fn register_ipc(address: usize) {
+    // SAFETY: written once before ring 3 exists and read only by a syscall.
+    unsafe { SYSTEM = address };
+}
 
 #[repr(C)]
 struct PerCpu {
@@ -157,9 +171,81 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         EXIT => exit(a as i32),
+        IPC_CALL => ipc_call(a as u32, b),
+        IPC_RECV => ipc_recv(c as usize),
+        IPC_REPLY => ipc_reply(a as u64, b),
         _ => ENOSYS,
     };
     result as u64
+}
+
+/// The IPC calls, on the primitive the kernel already has.
+///
+/// They are three of the twenty-one numbers rather than capabilities, and that
+/// is deliberate: this is the step that proves the primitive from ring 3 before
+/// the table is deleted. The object they act on is named by a handle, so the
+/// authority check is the same one a capability invocation will make; what is
+/// still table-shaped is only the number that says "this is a call".
+fn system() -> Option<&'static mut crate::ipc::System> {
+    // SAFETY: the address is written once before ring 3 runs, and a syscall is
+    // the only reader. There is one core, so there is no concurrent writer.
+    let address = unsafe { SYSTEM };
+    if address == 0 {
+        return None;
+    }
+    Some(unsafe { &mut *(address as *mut crate::ipc::System) })
+}
+
+fn error(error: abi::ipc::IpcError) -> i64 {
+    use abi::ipc::IpcError;
+    match error {
+        IpcError::BadHandle => EBADF,
+        IpcError::NoRoom => EAGAIN,
+        IpcError::NotServer | IpcError::NoCall | IpcError::AlreadyAnswered => EINVAL,
+    }
+}
+
+fn ipc_call(handle: u32, request: u64) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        None => ENOSYS,
+        Some(system) => match system.call(handle, request) {
+            Ok(reply) => reply as i64,
+            Err(error) => self::error(error),
+        },
+    }
+}
+
+fn ipc_recv(token_out: usize) -> i64 {
+    use abi::ipc::Endpoints;
+    let (request, token) = match system() {
+        None => return ENOSYS,
+        Some(system) => match system.recv() {
+            Ok(pair) => pair,
+            Err(error) => return self::error(error),
+        },
+    };
+    // The token has to get back to the server, and the server is the caller, so
+    // it is written into the caller's own page. The same check the debug write
+    // makes: the address must be inside the window ring 3 was given.
+    let (base, end) = unsafe { USER_WINDOW };
+    if token_out < base || token_out.saturating_add(8) > end {
+        return EINVAL;
+    }
+    // SAFETY: the range was just checked to lie inside the mapped user window.
+    unsafe { ::core::ptr::write_unaligned(token_out as *mut u64, token) };
+    request as i64
+}
+
+fn ipc_reply(token: u64, reply: u64) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        None => ENOSYS,
+        Some(system) => match system.reply(token, reply) {
+            Ok(()) => 0,
+            Err(error) => self::error(error),
+        },
+    }
 }
 
 fn debug_write(pointer: usize, len: usize) -> i64 {
