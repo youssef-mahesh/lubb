@@ -1021,7 +1021,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             backdrop,
             &desktop.panel_shape(index),
             desktop.panel_tint(index),
-            &Bevel::DEFAULT,
+            &Bevel::current(),
             desktop.light_direction(index),
         );
     }
