@@ -22,6 +22,23 @@ RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/prog/desktop/desktop.ld
   -C target-feature=-soft-float,+sse,+sse2" \
   cargo build --release --target x86_64-unknown-none -p lubb-prog-desktop
 
+# What the kernel is about to embed, printed so a boot can be checked against
+# it. The kernel prints the same FNV-1a of the same bytes at startup; if the two
+# numbers differ, the frame under review is not the frame this build made.
+PROGRAM=target/x86_64-unknown-none/release/desktop-program
+python3 - "$PROGRAM" <<'HASHING'
+import sys
+hash = 0xcbf29ce484222325
+for byte in open(sys.argv[1], "rb").read():
+    hash = ((hash ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+print("==> program image %d (fnv-1a 64), %d bytes" % (hash, len(open(sys.argv[1], "rb").read())))
+HASHING
+# cargo fingerprints the program image by its timestamp, and a program rebuilt
+# inside the same second can look unchanged to it - which is how a frame came
+# back looking like a failed fix when it was a stale image. Touching the file
+# that embeds it makes the kernel take the new bytes every time.
+touch os/src/main.rs
+
 echo "==> building the kernel"
 cargo build --release -p lubb-os --bin lubb
 

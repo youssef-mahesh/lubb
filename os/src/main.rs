@@ -294,9 +294,35 @@ pub extern "C" fn _start() -> ! {
     kernel_main(boot::hand_over(entry_ticks), entry_ticks)
 }
 
+/// FNV-1a, 64 bit. `build.sh` runs the same function over the same file, so the
+/// hash printed at boot can be compared with the one printed at build time: a
+/// frame that does not carry a change is not evidence about the change, and a
+/// stale program image has already cost one wrong conclusion.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    hash
+}
+
 fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let screen = &handover.framebuffer;
     fault::set_screen(screen);
+    // What the kernel actually embedded, before anything else happens. Compare
+    // this number with the one `build.sh` prints for the program it just built.
+    {
+        let mut line = gfx::fmt::Buf::new();
+        line.push_str("desktop image: ")
+            .push_u64(fnv1a(DESKTOP_IMAGE))
+            .push_str(" (fnv-1a 64), ")
+            .push_u64(DESKTOP_IMAGE.len() as u64)
+            .push_str(" bytes\n");
+        boot::debug_print(line.as_str());
+    }
     // SAFETY: written once, before the programs that read it are loaded.
     unsafe {
         SCREEN_FORMAT = [
