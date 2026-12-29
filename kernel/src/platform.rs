@@ -374,7 +374,25 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                             .push_str("\n");
                         line(said.as_str().as_bytes());
                         if id & 0xffff == 0x8086 && bar != 0 {
-                            if let Ok(window) = crate::memory::map_mmio(bar as usize, 1) {
+                            // The window is the bar's whole size: the address
+                            // registers sit at 0x5400, in the sixth page, and a
+                            // one-page window faults there - which is exactly
+                            // what this line did before it was measured.
+                            let bytes = bar_size(bus, device, function, 0);
+                            let pages = if bytes == 0 {
+                                1
+                            } else {
+                                ((bytes as usize + 4095) / 4096).min(512).max(1)
+                            };
+                            let mapped = crate::memory::map_mmio(bar as usize, pages);
+                            if let Err(why) = mapped {
+                                let mut failed = abi::fmt::Buf::new();
+                                failed.push_str("net: DEFECT, the registers would not map: ")
+                                    .push_str(why)
+                                    .push_str("\n");
+                                line(failed.as_str().as_bytes());
+                            }
+                            if let Ok(window) = mapped {
                                 // SAFETY: the card's registers, cache off.
                                 let low = unsafe {
                                     core::ptr::read_volatile((window + 0x5400) as *const u32)
