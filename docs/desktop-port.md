@@ -47,6 +47,28 @@ paints the backdrop" and "a program that is the desktop".
    is a program that will be hard to debug. This is the bug to find before the
    port is called finished.
 
+## Where the construction stands
+
+The construction is written and it faults, so it is not in the tree. What is in
+the tree is the instrument that says where.
+
+A program that crashes cannot say where it was, and its own prints can be lost:
+three of them went missing during this work and one measurement came out
+negative. So the program writes a step number into the first word of its arena
+before each stage, and the fault handler prints that word next to the address
+and the rip. It is read by physical address through the direct map, which is why
+it lives in the first page: the arena's pages are separate frames, and the
+kernel can only find the first one.
+
+With that, the crash is placed exactly: the first three panels rebuild, and the
+fourth - the bar - faults inside `Glass::rebuild` at address 0. Panels 0, 1 and 2
+are through, so the surfaces, the format and the compositor are all sound.
+
+The bar is the thinnest of the four and the only one whose backdrop reaches the
+bottom edge of the screen. The two things to look at next, in this order: what
+`Shadow::new` does with the bar's shadow buffer if its computed size is zero or
+one pixel, and what `rebuild` does when the intersected area it copies is empty.
+
 ## The order matters
 
 3 before 4. The kernel must keep painting until the program paints everything
