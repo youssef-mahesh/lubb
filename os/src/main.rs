@@ -678,6 +678,27 @@ fn run_image(bytes: &[u8]) {
     // One flush for every page mapped above, not one per page.
     kernel::memory::flush_translations();
     kernel::memory::print_line("loader: stack pages ", STACK_PAGES as usize, "");
+    // The screen itself, as device memory: the same flags the kernel's own
+    // mapping carries, so a program's writes reach the display the way the
+    // kernel's do. This is the object the desktop will present through.
+    const SCREEN_AT: usize = 0x0000_0000_5400_0000;
+    // SAFETY: the address was written once, before any program runs.
+    let screen_base = unsafe { SCREEN_BASE };
+    let (present, _, physical) = kernel::memory::probe(screen_base);
+    if present {
+        for page in 0..SURFACE_PAGES {
+            if let Err(error) = kernel::memory::map_user_device_page(
+                SCREEN_AT + page * elf::PAGE as usize,
+                physical + page * elf::PAGE as usize,
+            ) {
+                boot::debug_print(error);
+                unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+            }
+        }
+        kernel::memory::print_line("loader: the screen is mapped for the program at ", SCREEN_AT, "");
+    } else {
+        boot::debug_print("loader: the screen is not mapped, so a program cannot reach it\n");
+    }
     // The syscall entry checks that a pointer from ring 3 names something
     // in the program's own space. That space is the image and its stack,
     // so the range registered is the whole of it, not just the image: a

@@ -530,6 +530,27 @@ pub fn map_user_page(
     Ok(())
 }
 
+/// A user page that is device memory: reachable from ring 3, writable, and
+/// marked the way the framebuffer is marked in the kernel's own tables.
+///
+/// The flags are the point. A framebuffer mapped write-back would be correct
+/// and slow, and the display would read whatever the cache had not written
+/// yet; `map_user_page` cannot express this because it says nothing about
+/// cache behaviour, which is why this exists.
+pub fn map_user_device_page(virt: usize, physical: usize) -> Result<(), &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    if offset == 0 {
+        return Err("memory: the direct map is not set up");
+    }
+    let root = current_root().addr();
+    let pdpt = ensure_table_user(root, (virt >> 39) & 511, offset)?;
+    let pd = ensure_table_user(pdpt, (virt >> 30) & 511, offset)?;
+    let pt = ensure_table_user(pd, (virt >> 21) & 511, offset)?;
+    let flags = PRESENT | USER | WRITABLE | NO_CACHE | WRITE_THROUGH | NX;
+    set_slot(pt, offset, (virt >> 12) & 511, physical as u64 | flags);
+    Ok(())
+}
+
 /// Drops every cached translation. One call after a batch of mappings instead
 /// of one per page: a space of a thousand pages was a thousand CR3 reloads,
 /// and on this machine that was most of the time it took to start a program.
