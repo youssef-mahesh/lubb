@@ -53,7 +53,7 @@ fn syscall_call(number: u32, pointer: u64, len: u64, slot: u64, code: &mut [u8; 
 /// and with the flags the file asks for, a stack at the image's stack top, the
 /// counters page, and the entry point in ring 3. The same function for every
 /// program, because a loader that has one path per program is not a loader.
-fn run_image(bytes: &[u8]) {
+fn run_image(bytes: &[u8], boot_millis: u64) {
     // The second half: map the image into a space of its own and enter it.
     // Nothing here is assembled by hand - the segments, their flags and the
     // entry all come from the file.
@@ -122,13 +122,7 @@ fn run_image(bytes: &[u8]) {
     counters[abi::machine::ARENA] = 0x0000_0000_6000_0000;
     // What a program needs to time itself, and how long it took to get here.
     // SAFETY: both are written once at boot, before any program runs.
-    let (ticks_per_millisecond, boot_millis) = unsafe {
-        (
-            CLOCK_TICKS_PER_MILLISECOND,
-            boot::rdtsc().saturating_sub(CLOCK_ENTRY_TICKS)
-                / CLOCK_TICKS_PER_MILLISECOND.max(1),
-        )
-    };
+    let ticks_per_millisecond = unsafe { CLOCK_TICKS_PER_MILLISECOND };
     counters[abi::machine::TICKS_PER_MILLISECOND] = ticks_per_millisecond;
     counters[abi::machine::BOOT_MILLIS] = boot_millis;
     // And the tick the machine started at, so the program can time its own
@@ -919,12 +913,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
         // Two images, loaded the same way: the small one that proves the
         // loader, and the desktop's own.
-        run_image(IMAGE);
+        run_image(IMAGE, handover.timing.report(boot::rdtsc()).total_ms.unwrap_or(0));
         // The program's whole run, measured where the machine can measure it:
         // load, map, enter, paint and exit. The paint dominates, so this is the
         // first honest number for what the desktop costs as a program.
         let program_started = boot::rdtsc();
-        run_image(DESKTOP_IMAGE);
+        run_image(DESKTOP_IMAGE, handover.timing.report(boot::rdtsc()).total_ms.unwrap_or(0));
         let program_ticks = boot::rdtsc() - program_started;
         let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
         {
