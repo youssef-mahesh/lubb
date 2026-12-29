@@ -161,3 +161,19 @@ whether the corruption follows the flags.
 Until it is understood, the program asks for each panel's buffers itself
 (`scene::panel` per panel) and leaves the array's copy unused, which is why
 the loader's arena is 64 MiB.
+
+## The program draws the whole desktop
+
+The program now builds the desktop's buffers, the backdrop scene, four panels
+of glass, the shadows under them, both windows, and one frame composed where it
+is scanned out - the same `Compositor::present` call the kernel makes every
+frame. Its own frame, captured by holding the kernel after the program returned
+so that nothing painted over it: `docs/measurements/program-frame.md` and the
+frame itself in the repository's gallery.
+
+What the two frames differ in is data, not drawing: the program's says
+"Hello, Youssef" where the kernel's says "Good afternoon, Youssef", and its
+frame, memory, boot and uptime figures are zero or unknown, because the clock,
+the counters and the input are not wired into the program yet. Every pixel of
+the drawing - the dunes, the four panels, their rims and shadows, the two
+windows and their text, the bar - matches the kernel's.
