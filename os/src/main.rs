@@ -1248,6 +1248,35 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
     };
     kernel::memory::print_line("loader: surface reserved at ", surface_run, "");
+    // The same function over the same buffer, called by the kernel instead of
+    // by the program. One boot, one buffer, one clock: whatever differs after
+    // this is the code, and not the memory it writes into.
+    if surface_run != 0 {
+        let format = abi::surface::PixelFormat {
+            red: abi::surface::Channel::new(0, 8),
+            green: abi::surface::Channel::new(8, 8),
+            blue: abi::surface::Channel::new(16, 8),
+            bytes_per_pixel: 4,
+        };
+        // SAFETY: the run is the kernel's own memory, reached through the
+        // direct map, and nothing else is using it yet.
+        let surface = unsafe {
+            abi::Surface::new(kernel::memory::direct(surface_run), 1280, 800, 1280 * 4, format)
+        };
+        let started = boot::rdtsc();
+        glass::backdrop::paint_scene(&surface, Rect::new(0, 0, 1280, 800));
+        let ticks = boot::rdtsc() - started;
+        let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
+        {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("backdrop: the kernel painted the same buffer in ")
+                .push_u64(ticks / per_ms)
+                .push_str(" ms (")
+                .push_u64(ticks)
+                .push_str(" ticks)\n");
+            boot::debug_print(line.as_str());
+        }
+    }
     unsafe { SURFACE_RUN = surface_run };
 
     let mut heap = match kernel::heap::Heap::claim(&handover, heap_bytes()) {

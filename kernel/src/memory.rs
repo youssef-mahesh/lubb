@@ -588,6 +588,14 @@ fn ensure_table_user(parent: usize, index: usize, offset: usize) -> Result<usize
     Ok(frame)
 }
 
+/// The address a physical frame has through the kernel's direct map: how the
+/// kernel reads or writes a frame that is not mapped anywhere yet.
+pub fn direct(physical: usize) -> *mut u8 {
+    // SAFETY: the direct map is set up before anything calls this.
+    let offset = unsafe { DIRECT_MAP };
+    (offset + physical) as *mut u8
+}
+
 /// A run of physically consecutive frames, for something that will be read or
 /// written in a line - a surface, a buffer. Zeroed.
 pub fn user_frames_contiguous(count: usize) -> Result<usize, &'static str> {
