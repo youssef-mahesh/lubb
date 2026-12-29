@@ -643,16 +643,19 @@ fn run_image(bytes: &[u8]) {
         }
     }
     kernel::memory::print_line("loader: arena pages ", ARENA_PAGES, "");
-    let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
-    if let Err(error) = kernel::memory::map_user_page(
-        (image.stack_top - elf::PAGE) as usize,
-        stack_page,
-        true,
-        false,
-    ) {
-        boot::debug_print(error);
-        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    // The stack, as many pages as the image's format says it gets. One page
+    // was enough for a program that prints a line and not for one that paints:
+    // it overflowed into the page below and the fault said so.
+    const STACK_PAGES: u64 = elf::STACK_SIZE / elf::PAGE;
+    for page in 0..STACK_PAGES {
+        let frame = kernel::memory::user_frame().expect("a frame for the stack");
+        let virt = (image.stack_top - (page + 1) * elf::PAGE) as usize;
+        if let Err(error) = kernel::memory::map_user_page(virt, frame, true, false) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
     }
+    kernel::memory::print_line("loader: stack pages ", STACK_PAGES as usize, "");
     // The syscall entry checks that a pointer from ring 3 names something
     // in the program's own space. That space is the image and its stack,
     // so the range registered is the whole of it, not just the image: a
