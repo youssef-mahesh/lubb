@@ -203,6 +203,24 @@ which is the one hole left in that check. What that leaves is a defect that
 exists only in the freestanding build of the program: the same source, the same
 allocator, sound on the host and under Miri, wrong on the machine.
 
+**Found, and it was the destructuring.** With the panels in an array, a raw
+copy of the fourth element read *by address* was sound while the same element
+read through the destructured binding was not - `buffers.panels[3].blur` gave
+(1631563976, 17200) and `bar.blur` after
+`panels: [rail, main_panel, right_panel, bar]` gave (50, 0). The array in the
+returned struct is fine; moving its last element out through a destructuring
+pattern is what loses it, in the program's build and not in the kernel's.
+
+The panels are now four named fields - `rail`, `main_panel`, `right_panel`,
+`bar` - and the fourth reads soundly: `blur` 1631563976, `wide_a` 1631632776,
+`wide_b` 1631770376, each where the sizes say the next one starts. The
+workaround is gone with it: the program uses the buffers `buffers` built, the
+loader's arena is back to 32 MiB, and the program uses 22.7 MB of it instead of
+the 36.5 MB the double allocation cost.
+
+The lesson worth keeping: an array of these in a returned struct is a shape
+this program's build cannot carry. If it comes back, name the fields.
+
 Until it is understood, the program asks for each panel's buffers itself
 (`scene::panel` per panel) and leaves the array's copy unused, which is why
 the loader's arena is 64 MiB.
