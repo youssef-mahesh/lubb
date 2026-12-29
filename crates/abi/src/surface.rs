@@ -202,6 +202,17 @@ impl Surface {
         self.base == other.base
     }
 
+    /// Where this surface's pixels begin, and the distance between rows. The
+    /// two facts a caller needs to name the same memory as a memory object and
+    /// build a surface over the address a map hands back.
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
     pub fn new(
         base: *mut u8,
         width: usize,

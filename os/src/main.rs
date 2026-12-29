@@ -990,6 +990,26 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 "",
             ),
         }
+
+        // The framebuffer as a capability. The object names the frames the
+        // screen lives in and the map is the address the compositor draws
+        // through; the display server below is what a present goes to. A
+        // process that was not granted it has no way to name these pixels.
+        let base = screen.base() as u64;
+        let framebuffer = system
+            .create_object(&[base], abi::memory::Access::ReadWrite)
+            .expect("the framebuffer object");
+        let mapped = system
+            .map_object(framebuffer, 0)
+            .expect("the framebuffer mapping");
+        if mapped != base as usize {
+            boot::debug_print("display: DEFECT, the map is not the framebuffer\n");
+        }
+        kernel::memory::print_line(
+            "display: framebuffer granted, handle ",
+            framebuffer as usize,
+            "",
+        );
     }
     system.sched.run_until_alone();
     boot::debug_print("ipc: done, back on the boot thread\n");
@@ -1182,6 +1202,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             source: services.clock.source(),
         }
     };
+
+    // The display becomes a service too: a thread answers the endpoint, and a
+    // present is one word saying a frame is up. No pixels move - they are
+    // already in the framebuffer the compositor was granted - which is the
+    // point of the capability: what crosses the boundary is the fact that a
+    // frame happened, not a copy of it.
+    let display_client = {
+        use abi::ipc::Endpoints;
+        let server = system
+            .sched
+            .spawn(display_server, address)
+            .expect("a slot for the display");
+        let handle = system.create(server).expect("the display's endpoint");
+        system.grant(handle, 0).expect("the boot thread's handle");
+        DisplayClient {
+            system: address as *mut kernel::ipc::System,
+            handle,
+        }
+    };
     // The glass rebuild's cost, measured around the loop that does it. It is on
     // the panel as well as in the boot line, because the boot line is a
     // snapshot and this is the number that will move.
@@ -1356,6 +1395,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             }, &mut |surface, region| {
                 desktop.paint_overlay(surface, region);
             });
+            // The frame is up. One word to the display server, no pixels in it.
+            display_client.present(frames);
         }
 
         let frame_end = boot::rdtsc();
@@ -1650,6 +1691,20 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
         ),
         Err(error) => kernel::memory::print_line("stranger: object refused ", error_code(error), ""),
     }
+    // And the framebuffer, which is the one that matters: it tries every
+    // number the table could hold and not one of them maps. The screen is not
+    // something this process can name, so it cannot draw on it.
+    let mut mapped_any = false;
+    for handle in 1..=8u32 {
+        if system.map_object(handle, 0).is_ok() {
+            mapped_any = true;
+        }
+    }
+    if mapped_any {
+        boot::debug_print("stranger: DEFECT, it mapped a frame it does not hold\n");
+    } else {
+        boot::debug_print("stranger: no handle maps, its table is empty\n");
+    }
     system.sched.finish()
 }
 
@@ -1737,6 +1792,41 @@ extern "C" fn clock_server(arg: usize) -> ! {
             _ => u64::MAX,
         };
         if system.reply(token, answer).is_err() {
+            system.sched.finish()
+        }
+    }
+}
+
+/// The display, as a client of the display endpoint.
+struct DisplayClient {
+    system: *mut kernel::ipc::System,
+    handle: abi::ipc::Handle,
+}
+
+impl DisplayClient {
+    /// Says a frame is up. The reply echoes the frame number back, which
+    /// nothing reads yet: what matters is that the call crossed the boundary.
+    fn present(&self, frame: u64) {
+        use abi::ipc::Endpoints;
+        // SAFETY: the system outlives every thread in the kernel, there is one
+        // core, and the only borrow that exists while this runs is this one.
+        let _ = unsafe { (*self.system).call(self.handle, frame) };
+    }
+}
+
+/// The display's server. The pixels are already in the framebuffer it was
+/// granted; this answers the handoff and nothing else until there is a reason
+/// for it to do more.
+extern "C" fn display_server(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    loop {
+        let (frame, token) = match system.recv() {
+            Ok(pair) => pair,
+            Err(_) => system.sched.finish(),
+        };
+        if system.reply(token, frame).is_err() {
             system.sched.finish()
         }
     }

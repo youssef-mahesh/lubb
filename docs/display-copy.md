@@ -136,3 +136,57 @@ arithmetic as a conversion done directly, and a level or two is exactly what
 that difference looks like. It is testable: compare the backplate's format with
 the framebuffer's, and check whether `copy_rect` takes its same-format fast path
 in both cases or only one.
+
+## Stage 2, built: the framebuffer is a capability
+
+The framebuffer is a memory object now, created before the desktop draws and
+mapped into the process that composes. The compositor's canvas is the address
+the map returned, and a present is one word to a display thread - no pixels in
+it, because the pixels are already in the object both sides hold.
+
+The refusal, which is the point of the capability:
+
+    display: framebuffer granted, handle 0X0000000000000003
+    stranger: no handle maps, its table is empty
+
+A thread in a second process tries every handle number the table could hold and
+not one of them maps. The screen is not something that process can name, so it
+cannot draw on it.
+
+**What the handoff costs.** Three boots before it and three after, frame
+profile line, p50 of each:
+
+    before   present 5365, 5494, 5454     frame 5384, 5507, 5468
+    after    present 5587, 5418, 5539     frame 5607, 5436, 5554
+
+About 80 us at p50, roughly 1.5% of the frame, which is the same order as the
+clock's 0.12 ms rendezvous and inside the run-to-run spread at this sample
+size. QEMU TCG, no KVM.
+
+**Pixel identity, done properly this time.** The earlier 1.66-level figure was
+measured across two builds captured at different times; two boots of the *same*
+build already differ by exactly 1 level everywhere on the backdrop, which is a
+per-boot dither. Rebuilt the previous commit and captured it with the same
+script and the same capture time:
+
+    region              nonzero samples   max   mean
+    window (Ghimd)                    0     0   0.00
+    main panel face                 354  4700   0.59
+    top backdrop                   3470  4270   1.62
+    left backdrop                  2500  2500   2.75
+    dock strip                     5856  5856   2.78
+    bottom bar                     8526  9696   3.05
+
+The window is byte identical and most of the backdrop sits at the 1-2 level
+dither floor. The larger maxima are in the dock strip and the bottom bar, which
+carry the pointer's hover highlight and the clock - both of which differ between
+two boots of any build. So the change is pixel-neutral to within the noise this
+machine produces between boots, and the earlier 1.66 was measurement confound,
+not a rendering change.
+
+**What is still on the target.** A window's backdrop is captured from
+`desktop_canvas()`, which is the framebuffer now, so a window dragged over
+another can capture that window's pixels. The panel glass does not have this
+problem: `compositor.backdrop()` returns the backplate, a separate buffer. The
+window capture is the remaining piece of work and it is why this is not yet
+called finished.
