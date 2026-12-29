@@ -120,6 +120,7 @@ version = "0.1.0"
 dependencies = [
  "lubb-abi",
  "lubb-memory",
+ "lubb-scene",
 ]
 
 [[package]]
@@ -157,6 +158,7 @@ dependencies = [
  "lubb-glass",
  "lubb-kernel",
  "lubb-kit",
+ "lubb-scene",
  "lubb-tokens",
 ]
 
@@ -173,6 +175,17 @@ dependencies = [
  "lubb-tokens",
  "lubb-type",
  "lubb-widgets",
+]
+
+[[package]]
+name = "lubb-scene"
+version = "0.1.0"
+dependencies = [
+ "lubb-abi",
+ "lubb-desktop",
+ "lubb-gfx",
+ "lubb-glass",
+ "lubb-tokens",
 ]
 
 [[package]]

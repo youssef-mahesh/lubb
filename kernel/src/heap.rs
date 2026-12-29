@@ -78,3 +78,15 @@ impl Heap {
         self.len
     }
 }
+
+/// The heap is an arena like any other: the two methods the buffer code asks
+/// for, which the heap already had under the same names.
+impl scene::Arena for Heap {
+    fn words(&mut self, len: usize) -> Option<&'static mut [u32]> {
+        Heap::words(self, len)
+    }
+
+    fn bytes(&mut self, len: usize, align: usize) -> Option<&'static mut [u8]> {
+        Heap::bytes(self, len, align)
+    }
+}
