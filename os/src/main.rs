@@ -571,6 +571,10 @@ static IMAGE: &[u8] = include_bytes!("../../prog/hello/target/x86_64-unknown-non
 /// refused. A loader that only ever sees good input is a loader untested.
 static mut BROKEN_IMAGE: [u8; 64] = [0; 64];
 
+/// Room to break a segment in: the header and its program headers, with a
+/// segment that claims more bytes than the file holds.
+static mut TORN_IMAGE: [u8; 176] = [0; 176];
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // The floating point unit the compiler assumes: SSE2 is baseline x86-64, so
@@ -1326,6 +1330,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             Ok(_) => kernel::memory::print_line("loader: DEFECT, accepted a broken image ", 0, ""),
             Err(fault) => {
                 kernel::memory::print_line("loader: a broken image was refused, reason ", fault.code() as usize, "")
+            }
+        }
+        // A header that is fine and a segment that is not: the sizes say the
+        // text runs past the end of the file. This is the refusal that matters
+        // most, because the alternative is a loader that maps what it was told
+        // and faults in the program instead of at the door.
+        let torn = unsafe {
+            let bytes = &mut *core::ptr::addr_of_mut!(TORN_IMAGE);
+            bytes.copy_from_slice(&IMAGE[..176]);
+            // Program header 0: filesz at 64 + 32, memsz at 64 + 40. Both say
+            // a megabyte, which the file does not have.
+            bytes[96..104].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            bytes[104..112].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            &bytes[..]
+        };
+        match elf::read(torn) {
+            Ok(_) => kernel::memory::print_line("loader: DEFECT, accepted a torn segment ", 0, ""),
+            Err(fault) => {
+                kernel::memory::print_line("loader: a torn segment was refused, reason ", fault.code() as usize, "")
             }
         }
     }
