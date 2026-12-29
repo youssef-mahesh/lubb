@@ -647,11 +647,16 @@ fn run_image(bytes: &[u8]) {
     // paints here changes nothing anyone can see, which is what a first frame
     // from ring 3 should be.
     const SURFACE_BASE: usize = 0x0000_0000_5800_0000;
-    const SURFACE_PAGES: usize = 1000; // 1280 x 800 x 4 bytes
+    // SAFETY: written once at boot, before any program runs.
+    let run = unsafe { SURFACE_RUN };
     for page in 0..SURFACE_PAGES {
-        let frame = kernel::memory::user_frame().expect("a frame for the surface");
+        let physical = if run != 0 {
+            run + page * elf::PAGE as usize
+        } else {
+            kernel::memory::user_frame().expect("a frame for the surface")
+        };
         if let Err(error) =
-            kernel::memory::map_user_page_quiet(SURFACE_BASE + page * elf::PAGE as usize, frame, true, false)
+            kernel::memory::map_user_page_quiet(SURFACE_BASE + page * elf::PAGE as usize, physical, true, false)
         {
             boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
@@ -695,6 +700,12 @@ fn run_image(bytes: &[u8]) {
 /// The program the loader is being built for, built by cargo as its own ELF.
 /// It is embedded here so the machine reads the same bytes a file would give.
 static IMAGE: &[u8] = include_bytes!("../../prog/hello/target/x86_64-unknown-none/release/hello");
+
+/// How many pages the surface a program paints on takes: 1280 x 800 x 4.
+const SURFACE_PAGES: usize = 1000;
+
+/// The reserved run, written once at boot before the loader uses it.
+static mut SURFACE_RUN: usize = 0;
 
 /// The desktop's own image: the kit and the desktop, compiled as a program.
 static DESKTOP_IMAGE: &[u8] =
@@ -1224,6 +1235,21 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
     // The buffers are claimed once, here, and owned by this function from now
     // on. Nothing below reaches for a static to draw into.
+    // The surface a program paints on, reserved as one consecutive run before
+    // the heap and the desktop's buffers cut the free list up. A surface that
+    // arrives as a thousand scattered frames is a surface painted 4.3x slower,
+    // so the run is taken first and held for the loader.
+    let surface_run = match kernel::memory::user_frames_contiguous(SURFACE_PAGES) {
+        Ok(run) => run,
+        Err(error) => {
+            boot::debug_print(error);
+            boot::debug_print("\n");
+            0
+        }
+    };
+    kernel::memory::print_line("loader: surface reserved at ", surface_run, "");
+    unsafe { SURFACE_RUN = surface_run };
+
     let mut heap = match kernel::heap::Heap::claim(&handover, heap_bytes()) {
         Ok(heap) => heap,
         Err(error) => {

@@ -232,18 +232,30 @@ impl FrameAllocator {
             return None;
         }
         let first = self.alloc()?;
-        let mut expected = first.addr() + crate::PAGE_SIZE;
+        let mut previous = first.addr();
+        let mut step: isize = 0;
         for _ in 1..count {
             let next = match self.alloc() {
                 Some(frame) => frame,
                 None => return None,
             };
-            if next.addr() != expected {
+            let delta = next.addr() as isize - previous as isize;
+            if delta != crate::PAGE_SIZE as isize && delta != -(crate::PAGE_SIZE as isize) {
                 return None;
             }
-            expected += crate::PAGE_SIZE;
+            if step == 0 {
+                step = delta;
+            }
+            if delta != step {
+                return None;
+            }
+            previous = next.addr();
         }
-        Some(first)
+        // The list hands frames out in one direction, and which direction is
+        // not a promise: a run that descends is a run, and its base is the
+        // last frame it took.
+        let base = if step < 0 { previous } else { first.addr() };
+        Some(Frame::from_addr(base))
     }
 
     /// Return a frame to the free list.
