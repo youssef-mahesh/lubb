@@ -14,10 +14,7 @@ bench = false
 [dependencies]
 abi = { package = "lubb-abi", path = "../crates/abi" }
 elf = { package = "lubb-elf", path = "../crates/elf" }
-scene = { package = "lubb-scene", path = "../crates/scene" }
-tokens = { package = "lubb-tokens", path = "../crates/tokens" }
-gfx = { package = "lubb-gfx", path = "../crates/gfx" }
-glass = { package = "lubb-glass", path = "../crates/glass" }
-kit = { package = "lubb-kit", path = "../kit" }
 kernel = { package = "lubb-kernel", path = "../kernel" }
-desktop = { package = "lubb-desktop", path = "../desktop" }
+
+# The kernel has no desktop in it any more: the program that draws one is
+# loaded, not linked. What is left above is the contract and the machine.

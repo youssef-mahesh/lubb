@@ -69,6 +69,12 @@ pub const TICKS_PER_MILLISECOND: usize = 20;
 /// machine knows when it loads the program. Load-time.
 pub const BOOT_MILLIS: usize = 21;
 
+/// The time stamp counter at power-on, as the bootloader read it. A program
+/// subtracts its own reading to say how long after power-on something happened
+/// - which is how the first-frame number is measured now that the frame is the
+/// program's and the kernel no longer paints one. Load-time.
+pub const ENTRY_TICKS: usize = 22;
+
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 

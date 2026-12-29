@@ -22,20 +22,12 @@ use kernel::fault;
 use kernel::core::services;
 use kernel::drivers::{framebuffer, keyboard, ps2};
 
-use gfx::blend::Color;
-use desktop::compositor::{Compositor, Cursor, Damage};
-use desktop::{Desktop, Layout};
-use glass::glass as glass_kit;
-use glass::glass::{Glass, GlassBuffers};
-use glass::refraction::Bevel;
 use abi::service::InputService;
 use abi::surface::{Rect, Surface};
-use tokens::tokens::color;
 
 /// The four zones at the design size. The buffers are sized from these, so
 /// they are constants rather than something computed at boot; the layout the
 /// desktop actually uses is checked against them before anything is drawn.
-use scene::*;
 
 
 
@@ -139,6 +131,9 @@ fn run_image(bytes: &[u8]) {
     };
     counters[abi::machine::TICKS_PER_MILLISECOND] = ticks_per_millisecond;
     counters[abi::machine::BOOT_MILLIS] = boot_millis;
+    // And the tick the machine started at, so the program can time its own
+    // first frame from power-on rather than from its own start.
+    counters[abi::machine::ENTRY_TICKS] = unsafe { CLOCK_ENTRY_TICKS };
     {
         let mut bytes = [0u8; abi::machine::SLOTS * 8];
         for (index, value) in counters.iter().enumerate() {
@@ -315,7 +310,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // What the kernel actually embedded, before anything else happens. Compare
     // this number with the one `build.sh` prints for the program it just built.
     {
-        let mut line = gfx::fmt::Buf::new();
+        let mut line = abi::fmt::Buf::new();
         line.push_str("desktop image: ")
             .push_u64(fnv1a(DESKTOP_IMAGE))
             .push_str(" (fnv-1a 64), ")
@@ -335,14 +330,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             screen.format.bytes_per_pixel as u64,
         ];
     }
-    let layout = Layout::for_screen(screen.width as i32, screen.height as i32);
-
-    // The buffers above are sized for the design layout. If the firmware hands
-    // over a different size, the layout would no longer match them, so say so
-    // rather than drawing outside a buffer.
-    let panels = layout.panels();
-    if panels[0] != RAIL_RECT || panels[1] != MAIN_RECT || panels[2] != RIGHT_RECT || panels[3] != BAR_RECT {
-        boot::debug_print("desktop: the screen is not the design size; drawing the design centred\n");
+    // The design size is the program's business now: it asks the machine page
+    // for the screen it was given. The kernel only needs to know the pixels are
+    // there at all.
+    if screen.width != 1280 || screen.height != 800 {
+        boot::debug_print("screen: not the design size; the program places itself\n");
     }
 
     // The frame allocator, from the map the bootloader handed over. A map
@@ -358,7 +350,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
     };
     {
-        let mut line = gfx::fmt::Buf::new();
+        let mut line = abi::fmt::Buf::new();
         line.push_str("frames: ")
             .push_u64(frames.total as u64)
             .push_str(" total, ")
@@ -417,7 +409,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
     // What the allocator thinks, now that the tables are ours.
     {
-        let mut line = gfx::fmt::Buf::new();
+        let mut line = abi::fmt::Buf::new();
         let stats = kernel::memory::stats();
         line.push_str("memory after takeover: ")
             .push_u64(stats.total as u64)
@@ -446,7 +438,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             match machine.ioapic {
                 Some((address, base)) => {
                     kernel::memory::print_line("acpi: IOAPIC at ", address as usize, "");
-                    let mut line = gfx::fmt::Buf::new();
+                    let mut line = abi::fmt::Buf::new();
                     line.push_str("acpi: gsi base ")
                         .push_u64(base as u64)
                         .push_str("\n");
@@ -466,7 +458,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // line is routed yet: this step only proves the hardware answers.
     let apic = match kernel::arch::apic::init(&machine) {
         Ok(apic) => {
-            let mut line = gfx::fmt::Buf::new();
+            let mut line = abi::fmt::Buf::new();
             line.push_str("apic: id ")
                 .push_u64(apic.id as u64)
                 .push_str(", version ")
@@ -485,7 +477,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             }
             line.push_str("; 8259 masked, every line masked\n");
             boot::debug_print(line.as_str());
-            let mut line = gfx::fmt::Buf::new();
+            let mut line = abi::fmt::Buf::new();
             line.push_str("irq1 -> gsi ")
                 .push_u64(machine.gsi[1] as u64)
                 .push_str(", irq12 -> gsi ")
@@ -516,7 +508,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             apic.id,
             false,
         );
-        let mut line = gfx::fmt::Buf::new();
+        let mut line = abi::fmt::Buf::new();
         line.push_str("ioapic: gsi ")
             .push_u64(machine.gsi[1] as u64)
             .push_str(" -> vector ")
@@ -541,7 +533,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         handover.timing.ticks_per_millisecond().unwrap_or(1_000_000),
     ) {
         Ok(frequency) => {
-            let mut line = gfx::fmt::Buf::new();
+            let mut line = abi::fmt::Buf::new();
             line.push_str("timer: ")
                 .push_u64(frequency as u64)
                 .push_str(" counts a second at divide 16, vector 32, 1000 hz\n");
@@ -823,210 +815,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     }
     system.sched.run_until_alone();
     boot::debug_print("ipc: done, back on the boot thread\n");
-
-    // The buffers are claimed once, here, and owned by this function from now
-    // on. Nothing below reaches for a static to draw into.
-    // The surface a program paints on, reserved as one consecutive run before
-    // the heap and the desktop's buffers cut the free list up. A surface that
-    // arrives as a thousand scattered frames is a surface painted 4.3x slower,
-    // so the run is taken first and held for the loader.
-    let surface_run = match kernel::memory::user_frames_contiguous(SURFACE_PAGES) {
-        Ok(run) => run,
-        Err(error) => {
-            boot::debug_print(error);
-            boot::debug_print("\n");
-            0
-        }
-    };
-    kernel::memory::print_line("loader: surface reserved at ", surface_run, "");
-    // The same function over the same buffer, called by the kernel instead of
-    // by the program. One boot, one buffer, one clock: whatever differs after
-    // this is the code, and not the memory it writes into.
-    if surface_run != 0 {
-        let format = abi::surface::PixelFormat {
-            red: abi::surface::Channel::new(0, 8),
-            green: abi::surface::Channel::new(8, 8),
-            blue: abi::surface::Channel::new(16, 8),
-            bytes_per_pixel: 4,
-        };
-        // SAFETY: the run is the kernel's own memory, reached through the
-        // direct map, and nothing else is using it yet.
-        let surface = unsafe {
-            abi::Surface::new(kernel::memory::direct(surface_run), 1280, 800, 1280 * 4, format)
-        };
-        let started = boot::rdtsc();
-        glass::backdrop::paint_scene(&surface, Rect::new(0, 0, 1280, 800));
-        let ticks = boot::rdtsc() - started;
-        let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
-        {
-            let mut line = gfx::fmt::Buf::new();
-            line.push_str("backdrop: the kernel painted the same buffer in ")
-                .push_u64(ticks / per_ms)
-                .push_str(" ms (")
-                .push_u64(ticks)
-                .push_str(" ticks)\n");
-            boot::debug_print(line.as_str());
-        }
-    }
-    unsafe { SURFACE_RUN = surface_run };
-
-    let mut heap = match kernel::heap::Heap::claim(&handover, heap_bytes()) {
-        Ok(heap) => heap,
-        Err(error) => {
-            boot::debug_print(error);
-            boot::debug_print("\n");
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-    };
-    let claimed = heap.len_bytes();
-    let Buffers {
-        backplate,
-        canvas,
-        mut windows,
-        rail,
-        main_panel,
-        right_panel,
-        bar,
-    } = match buffers(&heap) {
-        Ok(buffers) => buffers,
-        Err(error) => {
-            boot::debug_print(error);
-            boot::debug_print("\n");
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-    };
-    // The claim and the buffers have to agree to the byte: a heap sized by a
-    // constant that drifted from the code would hand out overlapping slices.
-    // The claim must cover the buffers, to the byte in the dangerous
-    // direction: a heap sized by a constant that drifted short would hand out
-    // overlapping slices. A few bytes of alignment slack at the end is the
-    // allocator rounding each slice up to eight, not a disagreement.
-    if heap.used_bytes() > heap_bytes() {
-        {
-            let mut line = gfx::fmt::Buf::new();
-            line.push_str("heap: used ")
-                .push_u64(heap.used_bytes() as u64)
-                .push_str(" claimed ")
-                .push_u64(heap_bytes() as u64)
-                .push_str("\n");
-            boot::debug_print(line.as_str());
-        }
-        boot::debug_print("heap: the claim and the buffers disagree\n");
-        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-    }
-    {
-        let mut line = gfx::fmt::Buf::new();
-        line.push_str("heap: ")
-            .push_u64(claimed as u64)
-            .push_str(" bytes claimed, ")
-            .push_u64(heap.used_bytes() as u64)
-            .push_str(" used for buffers\n");
-        boot::debug_print(line.as_str());
-    }
-
-    let format = screen.format;
-    let glass = [
-        {
-            let mut glass = make_glass(panels[0], rail, format);
-            glass.set_face(glass::glass::Face::FRAME);
-            glass
-        },
-        make_glass(panels[1], main_panel, format),
-        make_glass(panels[2], right_panel, format),
-        make_glass(panels[3], bar, format),
-    ];
-
-    let mut desktop = Desktop::new(layout, glass, 0);
-    let backplate = unsafe {
-        Surface::from_buffer(backplate.as_mut_ptr(), SCREEN_WIDTH, SCREEN_HEIGHT, format)
-    };
-    let canvas = unsafe {
-        Surface::from_buffer(canvas.words.as_mut_ptr(), canvas.width, canvas.height, format)
-    };
-    // The desktop's canvas is the framebuffer itself: the base layer is
-    // composed where it is scanned out, so a frame costs no copy for it. The
-    // separate canvas is still allocated and unused until the tearing question
-    // is answered - see docs/display-copy.md.
-    let mut compositor = Compositor::new(backplate, screen.view());
-
-    fault::stage(4);
-    // 1. The background and the lights in it.
-    let t0 = boot::rdtsc();
-    compositor.build_background(screen, &desktop.scene());
-    let t1 = boot::rdtsc();
-    fault::stage(5);
-    // 2. The glass, from that background.
-    for index in 0..desktop::PANEL_COUNT {
-        let backdrop = compositor.backdrop();
-        desktop.glass[index].rebuild(
-            backdrop,
-            &desktop.panel_shape(index),
-            desktop.panel_tint(index),
-            &Bevel::current(),
-            desktop.light_direction(index),
-        );
-    }
-    let t2 = boot::rdtsc();
-    // 3. The shadows, under the panels.
-    {
-        let layers = desktop.layers();
-        compositor.paint_shadows(&layers);
-    }
-
-    // The window samples the frame, so the frame has to exist first. This
-    // composites the desktop - the scene, the panels, their shadows and their
-    // rims - to the screen once, before the window is added. The window is
-    // painted after this and is therefore not in its own backdrop, and the
-    // window's shadow goes in with the window, not before this, so that the
-    // blur sees the frame without either of them.
-    {
-        // The panels go straight to the screen rather than through a
-        // composite, because the composite would write them into the
-        // backplate: with no window attached the desktop's canvas *is* the
-        // backplate, and painting the panels into it destroys the scene
-        // underneath them. Measured, that took the backdrop's detail from 2.07
-        // to 0.87. A blit to the screen puts the same pixels where the blur
-        // needs them and leaves the scene intact.
-        let bounds = screen.bounds();
-        for layer in desktop.layers() {
-            layer.blit(screen, bounds);
-        }
-    }
-
-    // Which stack slot each window occupies, and where it was when its glass
-    // was last built. A window moves without its glass being rebuilt, so the
-    // two are not the same question.
-    let mut slots: [usize; WINDOW_COUNT] = [0; WINDOW_COUNT];
-    let mut last_rects: [Rect; WINDOW_COUNT] = WINDOW_RECTS;
-
-    // The windows, bottom of the stack first. Each is built once here, from
-    // the frame the desktop has just been composited into: the window is not
-    // in its own backdrop, which is the whole of what a window's glass needs.
-    {
-        let order = desktop.window_order();
-        for position in 0..WINDOW_COUNT {
-            let index = order[position];
-            match build_window(
-                index,
-                &mut windows[index],
-                &desktop,
-                screen,
-                format,
-                &mut compositor,
-                0,
-                true,
-            ) {
-                Some(_) => {}
-                None => {
-                    boot::debug_print("compositor: no room for the window\n");
-                    unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-                }
-            }
-            slots[index] = position + 1;
-            last_rects[index] = desktop.window_rect(index);
-        }
-    }
-
     let t3 = boot::rdtsc();
     let mut services = services::Services::new(screen, &handover, entry_ticks);
 
@@ -1081,11 +869,6 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // The glass rebuild's cost, measured around the loop that does it. It is on
     // the panel as well as in the boot line, because the boot line is a
     // snapshot and this is the number that will move.
-    desktop.stats.glass_ms = services.clock.micros_since(t2 - t1) as f32 / 1000.0;
-    let mut damage = Damage::new();
-    // The desktop comes up out of black. The fade starts before the first
-    // frame reaches the screen, so the first thing anyone sees is black and
-    // the desktop rises out of it.
     // The loader's first half, on the machine. The image is a real ELF that
     // cargo built as its own program, not something assembled here; it is read
     // and checked, and then the same bytes with one field broken are handed to
@@ -1145,7 +928,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let program_ticks = boot::rdtsc() - program_started;
         let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
         {
-            let mut line = gfx::fmt::Buf::new();
+            let mut line = abi::fmt::Buf::new();
             line.push_str("loader: the desktop program ran ")
                 .push_u64(program_ticks / per_ms)
                 .push_str(" ms (")
@@ -1155,291 +938,40 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
     }
 
-    let entry_start = boot::rdtsc();
-    let entry_ms = desktop.theme.timing.entry_ms.max(1);
-    compositor.set_entry(0);
-
-    damage.add_all();
-    {
-        let layers = desktop.layers();
-        compositor.present(
-            screen,
-            &mut damage,
-            &layers,
-            &mut |surface, region| desktop.paint(surface, region),
-            &mut |surface, region| desktop.paint_overlay(surface, region),
-        );
-    }
-
-    let t4 = boot::rdtsc();
-    {
-        let mut line = gfx::fmt::Buf::new();
-        line.push_str("boot: scene ")
-            .push_u64(services.clock.micros_since(t1 - t0) / 1000)
-            .push_str(" ms, glass ")
-            .push_u64(services.clock.micros_since(t2 - t1) / 1000)
-            .push_str(" ms, shadows ")
-            .push_u64(services.clock.micros_since(t3 - t2) / 1000)
-            .push_str(" ms, backdrop detail ")
-            .push_fixed2(compositor.backdrop_detail())
-            .push_str(", first frame ")
-            .push_u64(services.clock.micros_since(t4 - t3) / 1000)
-            .push_str(" ms\n");
-        boot::debug_print(line.as_str());
-    }
     fault::stage(6);
-    // The first frame is on the screen: this is the number that matters.
-    let first_frame_ticks = boot::rdtsc();
-    let report = handover.timing.report(first_frame_ticks);
-    desktop.stats.boot_ms = report.total_ms;
-    // The panel reads the allocator now, not the snapshot taken at boot: the
-    // takeover allocated frames, and a panel that reports the numbers from
-    // before it is a panel that lies. A displayed value comes from the live
-    // source, and the loop below fails loudly if it ever stops doing that.
-    let live = kernel::memory::stats();
-    desktop.stats.memory_free = live.free as u64;
-    desktop.stats.memory_used = live.used as u64;
-    desktop.stats.memory_reserved = live.reserved as u64;
-    desktop.stats.firmware_ms = report.firmware_ms;
-    desktop.stats.bootloader_ms = report.bootloader_ms;
-    desktop.stats.kernel_ms = report.kernel_ms;
-    {
-        let mut line = gfx::fmt::Buf::new();
-        line.push_str("first frame ")
-            .push_millis(report.total_ms)
-            .push_str(" after power-on (firmware ")
-            .push_millis(report.firmware_ms)
-            .push_str(", bootloader ")
-            .push_millis(report.bootloader_ms)
-            .push_str(", kernel ")
-            .push_millis(report.kernel_ms)
-            .push_str(")\n");
-        boot::debug_print(line.as_str());
-    }
 
-    // The first frame did not have the boot numbers on it; paint them. Only
-    // the readout carries them, so only the readout is repainted.
-    damage.add(desktop.readout_rect());
-
+    // The program owns the screen from here. The kernel's loop is what a kernel
+    // has left to do once something else is drawing: keep the services
+    // answering, say once a second that the timer is still being delivered, and
+    // hand the CPU to whatever thread is ready. The frame loop that used to be
+    // here - the desktop's update, its windows, its cursor, its compose - was
+    // the last of the desktop in the kernel, and it is gone.
     let ticks_per_millisecond = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
-    let frame_ticks = ticks_per_millisecond * FRAME_MILLISECONDS;
-    let mut deadline = boot::rdtsc() + frame_ticks;
-    let mut previous = boot::rdtsc();
-    let mut last_readout = boot::rdtsc();
-    let mut last_profile = boot::rdtsc();
-    let mut frames: u64 = 0;
-    let mut memory_checked = false;
-
+    let mut last_beat = boot::rdtsc();
+    let mut beats: u64 = 0;
     loop {
         fault::stage(7);
-        let frame_start = boot::rdtsc();
-
-        // The entry fade: a multiply over the frame already in the canvas, on
-        // the way out, driven from the clock. Progress is clamped, and past
-        // twice the duration it snaps to done, so a clock that stalls turns
-        // the fade into a cut rather than a dim screen.
-        if compositor.entry_level() < 255 {
-            let since = boot::rdtsc().wrapping_sub(entry_start);
-            let millis = services.clock.micros_since(since) / 1000;
-            let progress = if millis >= entry_ms * 2 {
-                1.0
-            } else {
-                desktop.theme.timing.curve_enter.at(millis as f32 / entry_ms as f32)
-            };
-            compositor.set_entry(((progress * 255.0) as u8).min(255));
-            compositor.fade_to(screen);
-            if frames < 6 {
-                let mut line = gfx::fmt::Buf::new();
-                line.push_str("fade: tsc ")
-                    .push_u64(since)
-                    .push_str(" ms ")
-                    .push_u64(millis)
-                    .push_str(" level ")
-                    .push_u64(compositor.entry_level() as u64)
-                    .push_str("\n");
-                boot::debug_print(line.as_str());
-            }
-        }
-
-
-        let interval = services.clock.micros_since(frame_start.saturating_sub(previous));
-        previous = frame_start;
-        desktop.stats.interval_ms = interval as f32 / 1000.0;
-
-        let update_start = boot::rdtsc();
-        desktop.update(
-            &mut services.input,
-            &clock_client,
-            &services.storage,
-            &services.display,
-            &mut services.power,
-            &mut damage,
-        );
-
-        // The windows: the stack follows the focus, the glass is rebuilt when
-        // the desktop says it is stale, and a window that has moved is put
-        // where it now is.
-        window_frame(
-            &mut windows,
-            &mut desktop,
-            &mut compositor,
-            &mut slots,
-            &mut last_rects,
-            &mut damage,
-            format,
-        );
-
-        // The cursor: it moves, so where it was and where it is are both
-        // damaged.
-        let pointer = services.input.pointer();
-        let previous_cursor = compositor.cursor();
-        let cursor = Cursor {
-            x: pointer.x,
-            y: pointer.y,
-            visible: true,
-        };
-        if previous_cursor.x != cursor.x || previous_cursor.y != cursor.y {
-            // Erasing is content work, drawing is overlay work: the old
-            // position has to be repainted, the new one only drawn over.
-            damage.add(previous_cursor.bounds().inset(-2));
-            damage.add_overlay(cursor.bounds().inset(-2));
-        }
-        compositor.set_cursor(cursor);
-
-        let update_end = boot::rdtsc();
-        let regions = damage.count();
-        let area = damage.area();
-        let overlay_regions = damage.overlay_count();
-        let overlay_area = damage.overlay_area();
-        let mut content_ticks = 0u64;
-        {
-            let layers = desktop.layers();
-            compositor.present(screen, &mut damage, &layers, &mut |surface, region| {
-                let content_start = boot::rdtsc();
-                desktop.paint(surface, region);
-                content_ticks += boot::rdtsc().saturating_sub(content_start);
-            }, &mut |surface, region| {
-                desktop.paint_overlay(surface, region);
-            });
-            // The frame is up. One word to the display server, no pixels in it.
-            display_client.present(frames);
-        }
-
-        let frame_end = boot::rdtsc();
-        let frame_micros = services.clock.micros_since(frame_end.saturating_sub(frame_start));
-        // Once a second, say where the frame went - and say it immediately for
-        // a frame that cost more than a few, because a slow frame that falls
-        // between two samples is a slow frame nobody sees.
-        if frame_end.saturating_sub(last_profile) >= ticks_per_millisecond * 1000
-            || frame_micros > 4_000
-        {
-            last_profile = frame_end;
-            let mut line = gfx::fmt::Buf::new();
-            line.push_str("frame ")
-                .push_u64(frame_micros)
-                .push_str(" us: update ")
-                .push_u64(services.clock.micros_since(update_end.saturating_sub(update_start)))
-                .push_str(" us, present ")
-                .push_u64(services.clock.micros_since(frame_end.saturating_sub(update_end)))
-                .push_str(" us (content ")
-                .push_u64(services.clock.micros_since(content_ticks))
-                .push_str(" us)")
-                .push_str(" us, ")
-                .push_u64(regions as u64)
-                .push_str(" regions, ")
-                .push_u64(area.max(0) as u64)
-                .push_str(" px, ")
-                .push_u64(overlay_regions as u64)
-                .push_str(" overlay, ")
-                .push_u64(overlay_area.max(0) as u64)
-                .push_str(" px, c ")
-                .push_u64(compositor.composed_area() as u64);
-            boot::debug_print(line.as_str());
-        }
-        // A frame that had nothing to draw costs nothing, and reporting that
-        // as "the frame time" would be true and useless. The readout shows the
-        // last frame that actually painted something; the interval beside it
-        // is the real rate.
-        if regions > 0 {
-            desktop.stats.frame_ms = frame_micros as f32 / 1000.0;
-            desktop.stats.damaged = regions;
-            desktop.stats.damage_area = area;
-            // The first painted frame carries the boot work, not a frame's
-            // worth of it, so it is shown as the frame time but kept out of
-            // the history: one cold sample would flatten the whole chart.
-            if frames > 1 {
-                desktop.stats.push(desktop.stats.frame_ms);
-            }
-        }
-        desktop.stats.frames = frames;
-        // Two numbers, not one: the timer line alone, and everything. If they
-        // match, no device has interrupted; if the timer one stops moving, the
-        // timer has stalled.
-        desktop.stats.ticks =
-            kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64;
-        desktop.stats.interrupts = kernel::core::interrupts::total();
-
-        // The panel must show what the allocator holds at this moment. If a
-        // frame is handed out and the screen still shows the old count, say so
-        // once instead of showing a number nobody can trust.
-        // Once, early: proof that the timer interrupt is delivered rather than
-        // merely programmed.
-        if frames == 2 {
-            let mut line = gfx::fmt::Buf::new();
-            let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
-            let micros = kernel::core::interrupts::poll_ticks() * 1000 / per_ms;
-            let worst = kernel::core::interrupts::poll_worst() * 1000 / per_ms;
-            line.push_str("interrupts: ")
-                .push_u64(kernel::core::interrupts::total())
-                .push_str(" taken, timer line ")
+        if boot::rdtsc().saturating_sub(last_beat) >= ticks_per_millisecond * 1000 {
+            last_beat = boot::rdtsc();
+            beats += 1;
+            let mut line = abi::fmt::Buf::new();
+            line.push_str("kernel: alive ")
+                .push_u64(beats)
+                .push_str(" s, timer line ")
                 .push_u64(
                     kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
                 )
-                .push_str(", input poll ")
-                .push_u64(micros)
-                .push_str(" us (worst ")
-                .push_u64(worst)
-                .push_str(" us)\n");
+                .push_str(", interrupts ")
+                .push_u64(kernel::core::interrupts::total())
+                .push_str("\n");
             boot::debug_print(line.as_str());
         }
-        if !memory_checked {
-            let now = kernel::memory::stats();
-            if desktop.stats.memory_used != now.used as u64
-                || desktop.stats.memory_free != now.free as u64
-            {
-                boot::debug_print("memory: the panel disagrees with the allocator\n");
-                memory_checked = true;
-            }
-        }
-        frames += 1;
-
-        // The readout is redrawn ten times a second rather than sixty: the
-        // numbers are just as true, and repainting them sixty times a second
-        // would spend a sixth of the frame budget on text nobody can read that
-        // fast.
-        if frame_end.saturating_sub(last_readout) >= ticks_per_millisecond * READOUT_MILLISECONDS {
-            last_readout = frame_end;
-            damage.add(desktop.readout_rect());
-            damage.add(desktop.live_cards_rect());
-            damage.add(desktop.chart_rect());
-            damage.add(desktop.bar_clock_rect());
-        }
-
         if services.power.shut_down {
             boot::halt();
         }
-
-        // Wait for the next frame. If the work overran the deadline, start
-        // again from now rather than trying to catch up: a late frame is late,
-        // and a burst of frames afterwards would only look worse.
-        let now = boot::rdtsc();
-        if now > deadline + frame_ticks {
-            deadline = now;
-        }
-        while boot::rdtsc() < deadline {
-            ::core::hint::spin_loop();
-        }
-        deadline += frame_ticks;
+        // Nothing here to draw, so the turn goes to the threads: the program's
+        // loop and the service servers are what run now.
+        ::core::hint::spin_loop();
     }
 }
 
