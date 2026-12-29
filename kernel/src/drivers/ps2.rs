@@ -78,6 +78,58 @@ fn read_data() -> u8 {
     inb(DATA)
 }
 
+/// The byte a device sends to say it has done what it was told, and the one it
+/// sends to say it did not understand and wants the command again.
+const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+
+/// Waits for a device's acknowledge after a command.
+///
+/// The controller is two devices on one data port, and a byte can arrive
+/// between the command and its answer - a key pressed while the mouse was
+/// being configured is the ordinary case. So this reads until it sees the
+/// ack, answers a resend with a resend of its own, and gives up rather than
+/// hanging the boot. QEMU answers in a handful of polls; VirtualBox's 8042 is
+/// slower and this is the difference between a mouse that comes up there and
+/// one that does not.
+fn wait_ack(retries: u32) -> bool {
+    for _ in 0..retries {
+        if !wait_to_read() {
+            return false;
+        }
+        match read_data() {
+            ACK => return true,
+            RESEND => return false,
+            // Something else (a keystroke, a stray byte): keep waiting.
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Sends a byte to the auxiliary port, waits for its ack, and retries once on
+/// a resend: the sequence the OSDev controller notes and Linux's i8042 both
+/// use, minus the retry loops that exist for broken hardware we have not met.
+fn write_mouse(value: u8) -> bool {
+    if !write_command(0xD4) {
+        return false;
+    }
+    if !write_data(value) {
+        return false;
+    }
+    if wait_ack(64) {
+        return true;
+    }
+    // One retry: a device that asked for the byte again gets it again.
+    if !write_command(0xD4) {
+        return false;
+    }
+    if !write_data(value) {
+        return false;
+    }
+    wait_ack(64)
+}
+
 /// Throws away anything already waiting, including the mouse's leftovers.
 fn flush() {
     for _ in 0..64 {
@@ -106,6 +158,9 @@ pub struct Ps2 {
     /// How many bytes have been thrown away because they did not look like a
     /// packet: a diagnostic the desktop can print.
     pub resynchronised: u32,
+    /// The mouse acknowledged its configuration. A controller that did not
+    /// answer is reported rather than assumed.
+    pub present: bool,
 }
 
 impl Ps2 {
@@ -113,19 +168,33 @@ impl Ps2 {
     /// reporting on. Everything it reads while doing so is discarded, because
     /// there is no interpreter yet.
     pub fn init(width: i32, height: i32) -> Self {
+        // Disable both ports and drain what is already there before touching
+        // the configuration. A controller a bootloader left enabled can be
+        // holding a byte, and the first byte read after that is not the answer
+        // to the question just asked - Linux's i8042 does exactly this, and
+        // says so in as many words.
+        write_command(0xAD);
+        write_command(0xA7);
         flush();
 
         // Read the configuration byte, then set the two interrupt bits: the
         // controller now raises IRQ1 and IRQ12 instead of being asked.
+        let mut config_written = false;
         if write_command(0x20) {
             if wait_to_read() {
                 let mut config = read_data();
                 config |= 0b0000_0011; // IRQ1 and IRQ12 on
                 config |= 0b0100_0000; // translation on: scancode set 1
+                config &= !0b0001_0000; // the aux clock stays on
                 if write_command(0x60) {
-                    write_data(config);
+                    config_written = write_data(config);
                 }
             }
+        }
+        if !config_written {
+            // Nothing here is worth a wrong configuration: say so and leave
+            // the controller alone rather than writing half a byte.
+            return Self::dead(width, height);
         }
 
         // Enable both ports.
@@ -133,14 +202,33 @@ impl Ps2 {
         write_command(0xA8);
         flush();
 
-        // The mouse: default settings, then data reporting on.
-        write_command(0xD4);
-        write_data(0xF6);
-        flush();
-        write_command(0xD4);
-        write_data(0xF4);
+        // The mouse: default settings, then data reporting on, each one
+        // acknowledged. A mouse that did not ack is a mouse that is not there.
+        let mut reporting = false;
+        if write_mouse(0xF6) {
+            reporting = write_mouse(0xF4);
+        }
         flush();
 
+        let mut device = Self {
+            packet: MousePacket {
+                bytes: [0; 3],
+                filled: 0,
+            },
+            x: width / 2,
+            y: height / 2,
+            buttons: 0,
+            resynchronised: 0,
+            present: reporting,
+        };
+        device.x = width / 2;
+        device.y = height / 2;
+        device
+    }
+
+    /// A controller that did not answer: the pointer stays in the middle and
+    /// says so, instead of pretending to be a mouse.
+    fn dead(width: i32, height: i32) -> Self {
         Self {
             packet: MousePacket {
                 bytes: [0; 3],
@@ -150,6 +238,7 @@ impl Ps2 {
             y: height / 2,
             buttons: 0,
             resynchronised: 0,
+            present: false,
         }
     }
 
@@ -210,6 +299,7 @@ static mut DEVICE: Ps2 = Ps2 {
     y: 0,
     buttons: 0,
     resynchronised: 0,
+    present: false,
 };
 
 /// The controller, for anything that needs the pointer position.

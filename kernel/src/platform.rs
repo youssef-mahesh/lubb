@@ -130,6 +130,34 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
     platform
 }
 
+/// Which input path the system will take, said once at boot.
+///
+/// The platform layer is the only place that knows this, and a person reading
+/// a boot log on a machine nobody has booted before wants one line that says
+/// whether the machine was understood: ps2 when the 8042 answered, usb when
+/// there is a USB controller and no PS/2 (a path that exists in the log
+/// before it exists as a driver, and says so), none when there is neither.
+pub fn describe_input(platform: &Platform) -> ([u8; 128], usize) {
+    let mut line = abi::fmt::Buf::new();
+    line.push_str("input: ");
+    if platform.ps2 {
+        line.push_str("ps2 keyboard and mouse, the 8042 answered");
+    } else if platform.xhci {
+        line.push_str("usb only, an xHCI controller with no HID driver yet");
+    } else {
+        line.push_str("none, no PS/2 and no USB controller");
+    }
+    line.push_str("\n");
+    let mut bytes = [0u8; 128];
+    let text = line.as_str().as_bytes();
+    let mut index = 0;
+    while index < text.len() && index < bytes.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    (bytes, index)
+}
+
 /// One line saying what the machine has, so a boot log can be read without a
 /// driver having to speak first.
 pub fn describe(platform: &Platform) -> ([u8; 128], usize) {

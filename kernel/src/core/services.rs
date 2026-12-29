@@ -138,6 +138,13 @@ impl Services {
             // returns, and the length is its own.
             unsafe { core::str::from_utf8_unchecked(&line[..length]) },
         );
+        // And which input path that adds up to: one line, so the first thing
+        // a log says on a machine nobody has booted is whether it was read.
+        let (line, length) = crate::platform::describe_input(&platform);
+        crate::boot::debug_print(
+            // SAFETY: as above.
+            unsafe { core::str::from_utf8_unchecked(&line[..length]) },
+        );
         Self {
             input: Input { width, height },
             clock: Clock::new(&handover.timing, entry_ticks),
