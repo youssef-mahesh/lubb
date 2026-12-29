@@ -175,11 +175,33 @@ Three more experiments, each of which narrowed it:
 
 That is the shape of a codegen or aliasing defect rather than a logic error:
 the same call in isolation is sound, the words are already wrong at the point
-of construction, and the values move when the code around them moves. The next
-experiment is to take `&'static mut` out of the arena path - have `Bump` hand
-back a raw pointer and a length and build the slice at the call site - and to
-reproduce the whole thing in a host unit test over the same `Bump`, where a
-miscompile can be told from a mistake.
+of construction, and the values move when the code around them moves.
+
+Ruled out since, one experiment each, every one of them still showing the
+fourth panel wrong:
+
+- `#[repr(C)]` on `GlassBuffers`, so it is not a field-layout disagreement.
+- `&self` and a `Cell` cursor on both arenas instead of `&mut self`, which is
+  the aliasing fix and is worth keeping on its own terms: a `&mut` borrow of a
+  whole arena that outlives the slices it hands out is a promise the slices
+  break. It did not change the symptom.
+- The arena's address published by the loader in the counters page and read at
+  runtime, instead of a constant spelled in the program's source: not a folded
+  constant either.
+- `opt-level = 1` for the program crate alone: not the optimizer's level.
+
+And the host build is clean. `crates/scene/tests/buffers.rs` builds the same
+`Bump`, calls the same `buffers`, and asserts every panel's slices are inside
+the run and none overlap - and the same two tests pass under Miri:
+
+```
+MIRIFLAGS="-Zmiri-ignore-leaks" cargo miri test --target x86_64-unknown-linux-gnu -p lubb-scene --test buffers
+```
+
+Miri warns that the arena's integer-to-pointer cast could hide a pointer bug,
+which is the one hole left in that check. What that leaves is a defect that
+exists only in the freestanding build of the program: the same source, the same
+allocator, sound on the host and under Miri, wrong on the machine.
 
 Until it is understood, the program asks for each panel's buffers itself
 (`scene::panel` per panel) and leaves the array's copy unused, which is why

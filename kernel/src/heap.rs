@@ -16,7 +16,10 @@ use memory::PAGE_SIZE;
 pub struct Heap {
     base: usize,
     len: usize,
-    used: usize,
+    /// The cursor is a `Cell` so the heap can hand out a slice without a
+    /// `&mut` borrow of the whole run: a `&mut` that outlives the call is a
+    /// promise that nothing else reaches the run, and the slices do.
+    used: core::cell::Cell<usize>,
 }
 
 impl Heap {
@@ -46,32 +49,33 @@ impl Heap {
         Ok(Heap {
             base,
             len,
-            used: 0,
+            used: core::cell::Cell::new(0),
         })
     }
 
     /// Takes `len` bytes, aligned to `align`.
-    pub fn bytes(&mut self, len: usize, align: usize) -> Option<&'static mut [u8]> {
-        let start = (self.used + align - 1) & !(align - 1);
+    pub fn bytes(&self, len: usize, align: usize) -> Option<&'static mut [u8]> {
+        let used = self.used.get();
+        let start = (used + align - 1) & !(align - 1);
         let end = start.checked_add(len)?;
         if end > self.len {
             return None;
         }
-        self.used = end;
+        self.used.set(end);
         // SAFETY: the range lies inside the claimed run, which belongs to the
         // kernel for the rest of the boot and is never handed out twice.
         Some(unsafe { ::core::slice::from_raw_parts_mut((self.base + start) as *mut u8, len) })
     }
 
     /// Takes `len` words, four-byte aligned.
-    pub fn words(&mut self, len: usize) -> Option<&'static mut [u32]> {
+    pub fn words(&self, len: usize) -> Option<&'static mut [u32]> {
         let bytes = self.bytes(len.checked_mul(4)?, 4)?;
         // SAFETY: `bytes` is four-byte aligned and a multiple of four long.
         Some(unsafe { ::core::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut u32, len) })
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used
+        self.used.get()
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -82,11 +86,11 @@ impl Heap {
 /// The heap is an arena like any other: the two methods the buffer code asks
 /// for, which the heap already had under the same names.
 impl scene::Arena for Heap {
-    fn words(&mut self, len: usize) -> Option<&'static mut [u32]> {
+    fn words(&self, len: usize) -> Option<&'static mut [u32]> {
         Heap::words(self, len)
     }
 
-    fn bytes(&mut self, len: usize, align: usize) -> Option<&'static mut [u8]> {
+    fn bytes(&self, len: usize, align: usize) -> Option<&'static mut [u8]> {
         Heap::bytes(self, len, align)
     }
 }

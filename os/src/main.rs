@@ -102,7 +102,7 @@ fn run_image(bytes: &[u8]) {
     let memory = kernel::memory::stats();
     // SAFETY: the format is written once at boot, before any program runs.
     let display = unsafe { SCREEN_FORMAT };
-    let counters: [u64; 15] = [
+    let counters: [u64; 16] = [
         kernel::core::interrupts::total(),
         kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
         kernel::core::interrupts::poll_ticks() as u64,
@@ -121,9 +121,15 @@ fn run_image(bytes: &[u8]) {
         display[4],
         display[5],
         display[6],
+        // And where the arena is. The program used to spell this address as a
+        // constant in its own source, and a constant is something the compiler
+        // may fold into every use of it: the fourth panel's buffers came back
+        // with a null pointer. The loader owns the address, so the loader says
+        // what it is.
+        0x0000_0000_6000_0000,
     ];
     {
-        let mut bytes = [0u8; 120];
+        let mut bytes = [0u8; 128];
         for (index, value) in counters.iter().enumerate() {
         bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -834,7 +840,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         canvas,
         mut windows,
         panels: [rail, main_panel, right_panel, bar],
-    } = match buffers(&mut heap) {
+    } = match buffers(&heap) {
         Ok(buffers) => buffers,
         Err(error) => {
             boot::debug_print(error);
