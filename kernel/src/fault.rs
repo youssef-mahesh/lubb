@@ -423,8 +423,13 @@ pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
     {
         let arena = crate::memory::probe(0x0000_0000_6000_0000);
         if arena.0 {
-            let crumb = crate::memory::read_word(arena.2);
-            crate::memory::print_line("fault: last breadcrumb ", crumb as usize, "");
+            // Four words: the step the program reached, and three numbers it
+            // left for the occasion.
+            for slot in 0..4 {
+                let crumb = crate::memory::read_word(arena.2 + slot * 8);
+                let label = ["fault: last breadcrumb ", "fault: crumb 1 ", "fault: crumb 2 ", "fault: crumb 3 "][slot];
+                crate::memory::print_line(label, crumb as usize, "");
+            }
         }
     }
 
