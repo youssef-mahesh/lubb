@@ -965,6 +965,23 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             .create_object(&frames, abi::memory::Access::ReadWrite)
             .expect("a memory object");
         kernel::memory::print_line("memory: two frames behind handle ", object as usize, "");
+        // The map, with the space it is mapped into named explicitly. One space
+        // today, so the answer is the frame the object names.
+        match system.map_object(object, 0) {
+            Ok(address) if address == stack_bottom => boot::debug_print(
+                "memory: mapped into space 0 at the frame itself, one space\n",
+            ),
+            Ok(address) => kernel::memory::print_line(
+                "memory: DEFECT, mapped somewhere else: ",
+                address,
+                "",
+            ),
+            Err(error) => kernel::memory::print_line(
+                "memory: DEFECT, the map was refused ",
+                error_code(error),
+                "",
+            ),
+        }
         match system.object_frames(object) {
             Ok(count) => kernel::memory::print_line("memory: the holder counts frames ", count, ""),
             Err(error) => kernel::memory::print_line(

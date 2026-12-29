@@ -137,4 +137,12 @@ pub trait Memory {
     fn object_frames(&self, handle: Handle) -> Result<usize, IpcError>;
     /// What the object behind this handle may be used for.
     fn object_access(&self, handle: Handle) -> Result<Access, IpcError>;
+    /// Maps the object this handle names into `space` and returns the address
+    /// the first frame begins at.
+    ///
+    /// The space argument is the seam. There is one address space today and the
+    /// kernel ignores the value, but a caller that has to pass it is a caller
+    /// that stage 3 does not have to rewrite, and a kernel that has to accept
+    /// it is a kernel that already knows which space it is answering for.
+    fn map_object(&mut self, handle: Handle, space: usize) -> Result<usize, IpcError>;
 }

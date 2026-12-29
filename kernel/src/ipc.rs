@@ -422,6 +422,24 @@ impl Memory for System {
         }
     }
 
+    fn map_object(&mut self, handle: Handle, space: usize) -> Result<usize, IpcError> {
+        let me = self.sched.current();
+        let index = self.ipc.resolve(me, handle)?;
+        // One address space, so the frames are already where they are and the
+        // answer is the frame itself. The argument is accepted and unused on
+        // purpose: a map with no space in its signature is the thing stage 3
+        // would have to unpick.
+        let _ = space;
+        match self.ipc.objects[index] {
+            Some(Object::Memory { object, .. }) => object
+                .frames()
+                .first()
+                .map(|frame| *frame as usize)
+                .ok_or(IpcError::BadHandle),
+            _ => Err(IpcError::WrongType),
+        }
+    }
+
     fn object_access(&self, handle: Handle) -> Result<Access, IpcError> {
         let me = self.sched.current();
         let index = self.ipc.resolve(me, handle)?;

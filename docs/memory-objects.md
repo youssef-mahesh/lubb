@@ -109,3 +109,42 @@ Not built, and not pretended: the map, and with it the read-only write refusal
 as a fault. A map needs an address space to map into, which is stage 3 by the
 agreed order, so the refusal is a decision on the host rather than a fault on
 the machine.
+
+## Stage 2, where it stands and what it costs
+
+The map exists with the space argument the design needs:
+
+    memory: mapped into space 0 at the frame itself, one space
+
+`map_object(handle, space)` takes the space and ignores it, because there is
+one. That is deliberate: a map with no space in its signature is the thing
+stage 3 would have to unpick, and a caller that already passes it is a caller
+that does not change.
+
+**The number that matters, measured before touching the compositor.** Present is
+not a small part of the frame here - it is the frame. From the frame profile
+line, which prints once a second and on any slow frame, across two boots:
+
+- boot A: 59 samples, min 43 us, median 6746 us, max 57579 us (first frame)
+- boot B: 50 samples, min 37 us, median 7063 us, p90 7235 us, max 62343 us
+
+The frame total over the same samples has a median of 6764 us. So presenting -
+the copy of the damaged pixels into the framebuffer - is about 99% of a frame,
+and the glass, the text and the layout are inside the remaining 1%. At the
+emulator's memory factor that is what a 540 KB blit costs.
+
+That sets the bar for stage 2: a present through a memory object adds a second
+copy of the same damaged pixels, because the compositor would draw into an
+offscreen canvas and the display server would then copy that canvas to the
+framebuffer. The prediction, labelled a prediction: roughly double the present
+cost, a frame near 13 ms against a 16 ms interval, and 62.5 fps held only just.
+The alternative that avoids it is double buffering the canvas and letting the
+copy overlap the next frame's composition, which is a bigger change than the
+handoff itself.
+
+Not started, and why: the handoff needs an offscreen canvas of the screen's
+size, the compositor drawing into it instead of the framebuffer, and a copy per
+damaged region in the display thread. Done carelessly that is a desktop that
+does not render, and done quickly it is a number nobody should trust. The next
+run does it with the measurement across enough boots to separate the cost from
+the noise, as asked.
