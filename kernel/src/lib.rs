@@ -20,5 +20,6 @@ pub mod heap;
 pub mod ipc;
 pub mod machine;
 pub mod memory;
+pub mod platform;
 pub mod syscall;
 pub mod thread;

@@ -75,6 +75,18 @@ pub const BOOT_MILLIS: usize = 21;
 /// program's and the kernel no longer paints one. Load-time.
 pub const ENTRY_TICKS: usize = 22;
 
+/// What the platform layer found: a bit field, one bit a controller, so a
+/// program reads one number instead of asking three questions.
+pub const PLATFORM: usize = 25;
+/// The 8042 answered and both of its ports came up.
+pub const PLATFORM_PS2: u64 = 1 << 0;
+/// A USB controller that speaks xHCI.
+pub const PLATFORM_XHCI: u64 = 1 << 1;
+/// An AHCI disk controller.
+pub const PLATFORM_AHCI: u64 = 1 << 2;
+/// An NVMe disk controller.
+pub const PLATFORM_NVME: u64 = 1 << 3;
+
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 

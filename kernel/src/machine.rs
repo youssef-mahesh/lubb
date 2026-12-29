@@ -21,8 +21,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use abi::machine::{
     ARENA, BLUE, BYTES_PER_PIXEL, GREEN, HEARTBEAT, HEIGHT, INTERRUPTS, MEMORY_FREE, MEMORY_RESERVED,
-    MEMORY_USED, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS, STRIDE,
-    TIMER_LINE, UPTIME_MILLIS, WALL, WIDTH,
+    MEMORY_USED, PLATFORM, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
+    STRIDE, TIMER_LINE, UPTIME_MILLIS, WALL, WIDTH,
 };
 
 /// Where the page is, in the kernel's own map. Zero until a program is loaded.
@@ -32,6 +32,13 @@ static TICKS_PER_MILLISECOND: AtomicU64 = AtomicU64::new(1_000_000);
 /// How many key events have been published into the ring, ever. Monotonic: the
 /// ring's slot is this modulo its length.
 static KEY_COUNT_STATE: AtomicU64 = AtomicU64::new(0);
+/// What the platform layer found, as the bit field the page carries.
+static PLATFORM_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes what the platform layer found, once, at boot.
+pub fn set_platform(bits: u64) {
+    PLATFORM_BITS.store(bits, Ordering::Relaxed);
+}
 static ENTRY_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Points the updater at the page the loader mapped for a program.
@@ -63,7 +70,7 @@ pub fn update() {
         Some(wall) => (wall.hours as u64) << 16 | (wall.minutes as u64) << 8 | wall.seconds as u64,
         None => 0,
     };
-    let live: [(usize, u64); 13] = [
+    let live: [(usize, u64); 14] = [
         (INTERRUPTS, interrupts),
         (
             TIMER_LINE,
@@ -81,6 +88,7 @@ pub fn update() {
         (WALL, wall),
         // The last slot says the page is being written, which is how a program
         // can tell a live page from one the loader filled and left.
+        (PLATFORM, PLATFORM_BITS.load(Ordering::Relaxed)),
         (HEARTBEAT, interrupts | 1),
     ];
     // SAFETY: the page is a frame the loader mapped for a program and the

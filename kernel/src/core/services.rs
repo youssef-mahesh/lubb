@@ -119,6 +119,25 @@ impl Services {
         // The controller comes up here, in interrupt mode: from now on it
         // raises IRQ1 and IRQ12 and nothing polls it.
         ps2::init(width, height);
+        // What this machine is, in one place, once: the screen the firmware
+        // left, whether the 8042 answered, and which PCI controllers are on
+        // the bus. Everything above asks this rather than finding out itself.
+        let platform = crate::platform::probe(
+            true,
+            (
+                screen.width,
+                screen.height,
+                screen.stride(),
+                screen.bytes_per_pixel(),
+            ),
+        );
+        crate::machine::set_platform(platform.bits());
+        let (line, length) = crate::platform::describe(&platform);
+        crate::boot::debug_print(
+            // SAFETY: the line is a local the printer copies out of before this
+            // returns, and the length is its own.
+            unsafe { core::str::from_utf8_unchecked(&line[..length]) },
+        );
         Self {
             input: Input { width, height },
             clock: Clock::new(&handover.timing, entry_ticks),
