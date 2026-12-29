@@ -12,4 +12,3 @@ path = "src/lib.rs"
 [dependencies]
 abi = { package = "lubb-abi", path = "../crates/abi" }
 memory = { package = "lubb-memory", path = "../crates/memory" }
-scene = { package = "lubb-scene", path = "../crates/scene" }

@@ -120,7 +120,6 @@ version = "0.1.0"
 dependencies = [
  "lubb-abi",
  "lubb-memory",
- "lubb-scene",
 ]
 
 [[package]]

@@ -85,7 +85,7 @@ impl Heap {
 
 /// The heap is an arena like any other: the two methods the buffer code asks
 /// for, which the heap already had under the same names.
-impl scene::Arena for Heap {
+impl abi::arena::Arena for Heap {
     fn words(&self, len: usize) -> Option<&'static mut [u32]> {
         Heap::words(self, len)
     }

@@ -7,7 +7,9 @@
 
 #![no_std]
 
+pub mod arena;
 pub mod color;
+pub mod fmt;
 pub mod service;
 pub mod ipc;
 pub mod machine;
