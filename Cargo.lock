@@ -161,6 +161,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lubb-prog-desktop"
+version = "0.1.0"
+dependencies = [
+ "lubb-abi",
+ "lubb-desktop",
+ "lubb-gfx",
+ "lubb-glass",
+ "lubb-kit",
+ "lubb-motion",
+ "lubb-tokens",
+ "lubb-type",
+ "lubb-widgets",
+]
+
+[[package]]
 name = "lubb-tokens"
 version = "0.1.0"
 dependencies = [
