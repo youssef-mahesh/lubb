@@ -208,3 +208,24 @@ fn the_span_is_whole_pages() {
     let image = read(&file).unwrap();
     assert_eq!(image.pages(), 2);
 }
+
+#[test]
+fn reads_a_real_program_image() {
+    // The program in prog/hello, built as its own image. Skipped when it has
+    // not been built: a reader tested only on hand-made headers is a reader
+    // that has never seen what a compiler emits.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../prog/hello/target/x86_64-unknown-none/release/hello"
+    );
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let image = read(&bytes).expect("the compiler's own output is a valid image");
+    assert_eq!(image.entry, 0x40_0000);
+    assert!(image.count >= 1);
+    assert!(image.segments()[0].executable, "the first segment is text");
+    assert!(image.pages() >= 2);
+    assert!(image.end < STACK_TOP - STACK_SIZE, "the image leaves the stack alone");
+}

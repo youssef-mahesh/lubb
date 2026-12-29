@@ -1,0 +1,19 @@
+# Its own workspace root on purpose: a program that the kernel loads must not
+# be built by the kernel's workspace, or its rustflags and its linker script
+# would come from the kernel and it would be the kernel again.
+[workspace]
+
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The smallest thing the loader can be proved on: a program in its own image."
+
+[[bin]]
+name = "hello"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
