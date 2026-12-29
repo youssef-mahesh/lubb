@@ -78,6 +78,72 @@ pub const ENTRY_TICKS: usize = 22;
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 
+/// A monotonic count of the key events the kernel has published, and the
+/// events themselves. The page is read-only in a program's map, so there is no
+/// tail here: a reader remembers how far it has read and reads forward, which
+/// is the contract a reader of a log has. An event is written to
+/// `KEY_RING + count % KEY_RING_SLOTS` before the count is raised, so a reader
+/// that sees the count sees the event.
+pub const KEY_COUNT: usize = 24;
+/// Where the events start. Slots 24 and 25 are the count and a spare.
+pub const KEY_RING: usize = 32;
+/// How many events the ring holds. A program that falls behind by more than
+/// this loses the oldest, which is what a keyboard should do.
+pub const KEY_RING_SLOTS: usize = 448;
+
+/// A key event as one slot.
+///
+/// The key is in the low sixteen bits - the character itself for a character
+/// key, and a number for the rest - then the pressed flag, then the modifiers.
+/// One u64 an event is what makes the ring a straight write.
+pub fn encode_key(event: crate::service::KeyEvent) -> u64 {
+    use crate::service::Key;
+    let code: u64 = match event.key {
+        Key::Character(character) => 0x100 | character as u64,
+        Key::Enter => 1,
+        Key::Escape => 2,
+        Key::Backspace => 3,
+        Key::Tab => 4,
+        Key::Left => 5,
+        Key::Right => 6,
+        Key::Up => 7,
+        Key::Down => 8,
+    };
+    code | (event.pressed as u64) << 16
+        | (event.modifiers.shift as u64) << 17
+        | (event.modifiers.ctrl as u64) << 18
+        | (event.modifiers.alt as u64) << 19
+        | (event.modifiers.gui as u64) << 20
+}
+
+/// The same slot, back as a key event.
+pub fn decode_key(slot: u64) -> crate::service::KeyEvent {
+    use crate::service::{Key, KeyEvent, Modifiers};
+    let code = slot & 0xffff;
+    let key = match code {
+        1 => Key::Enter,
+        2 => Key::Escape,
+        3 => Key::Backspace,
+        4 => Key::Tab,
+        5 => Key::Left,
+        6 => Key::Right,
+        7 => Key::Up,
+        8 => Key::Down,
+        _ => Key::Character((code & 0xff) as u8 as char),
+    };
+    KeyEvent {
+        key,
+        pressed: (slot >> 16) & 1 == 1,
+        modifiers: Modifiers {
+            shift: (slot >> 17) & 1 == 1,
+            ctrl: (slot >> 18) & 1 == 1,
+            alt: (slot >> 19) & 1 == 1,
+            gui: (slot >> 20) & 1 == 1,
+        },
+    }
+}
+
+
 /// The last slot, which the updater writes every time it rewrites the page: a
 /// program can tell a page that is being kept current from one that was filled
 /// at load and left.

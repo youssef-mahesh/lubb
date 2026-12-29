@@ -29,6 +29,9 @@ pub use abi::machine::{
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 /// The two numbers an uptime is computed from, published by the loader.
 static TICKS_PER_MILLISECOND: AtomicU64 = AtomicU64::new(1_000_000);
+/// How many key events have been published into the ring, ever. Monotonic: the
+/// ring's slot is this modulo its length.
+static KEY_COUNT_STATE: AtomicU64 = AtomicU64::new(0);
 static ENTRY_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Points the updater at the page the loader mapped for a program.
@@ -86,6 +89,21 @@ pub fn update() {
     // cannot be hurt by - every slot is a counter or a coordinate.
     unsafe {
         let base = page as *mut u64;
+        // The key events the interrupt handler queued, into the ring a program
+        // reads. The count is raised after the event is written, so a reader
+        // that sees the count sees the event; the slot is the count modulo the
+        // ring, so a reader that falls behind loses the oldest rather than
+        // reading a torn one. This is the only place the queue is drained now:
+        // the desktop is a program, and a program's input comes through the
+        // page it was given.
+        let mut keys = KEY_COUNT_STATE.load(Ordering::Relaxed);
+        while let Some(event) = crate::core::interrupts::pop() {
+            let slot = abi::machine::KEY_RING + (keys as usize % abi::machine::KEY_RING_SLOTS);
+            core::ptr::write_volatile(base.add(slot), abi::machine::encode_key(event));
+            keys += 1;
+        }
+        KEY_COUNT_STATE.store(keys, Ordering::Relaxed);
+        core::ptr::write_volatile(base.add(abi::machine::KEY_COUNT), keys);
         for (slot, value) in live {
             core::ptr::write_volatile(base.add(slot), value);
         }
