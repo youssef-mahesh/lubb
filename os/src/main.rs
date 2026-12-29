@@ -935,8 +935,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let server = system.sched.spawn(ipc_server, address).expect("a slot for the server");
         let endpoint = system.create(server).expect("an endpoint");
         let client = system.sched.spawn(ipc_client, address).expect("a slot for the client");
+        // The client is in the same process, so the table is shared and this is
+        // the no-op the ABI says it is: it succeeds because the client already
+        // holds the number, and the client below learns it by asking the table.
         system.grant(endpoint, client).expect("the client's handle");
         system.sched.spawn(ipc_impostor, address).expect("a slot for the impostor");
+
+        // The same right, offered to a thread in another process, is refused by
+        // name: a handle that crossed without a message would have to be found
+        // in the receiver's table by guessing, and there is no message yet.
+        let stranger = system.sched.spawn(ipc_stranger, address).expect("a slot for the stranger");
+        system.ipc.new_process(stranger).expect("a second process");
+        match system.grant(endpoint, stranger) {
+            Ok(_) => boot::debug_print("ipc: DEFECT, a handle crossed into another process\n"),
+            Err(error) => kernel::memory::print_line(
+                "ipc: across processes, refused ",
+                error_code(error),
+                "",
+            ),
+        }
     }
     system.sched.run_until_alone();
     boot::debug_print("ipc: done, back on the boot thread\n");
@@ -1532,6 +1549,29 @@ extern "C" fn ipc_impostor(arg: usize) -> ! {
     system.sched.finish()
 }
 
+/// A thread in a process of its own. It holds nothing, and the number its
+/// neighbour in the other process holds must not resolve here: that is what
+/// makes the table per process rather than one table for the machine.
+extern "C" fn ipc_stranger(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    let me = system.sched.current();
+    match system.ipc.first_handle(me) {
+        None => boot::debug_print("stranger: its own table is empty, as it should be\n"),
+        Some(handle) => kernel::memory::print_line(
+            "stranger: DEFECT, it holds a handle it was never given: ",
+            handle as usize,
+            "",
+        ),
+    }
+    match system.call(1, 41) {
+        Ok(_) => boot::debug_print("stranger: DEFECT, it called another process's handle\n"),
+        Err(error) => kernel::memory::print_line("stranger: refused ", error_code(error), ""),
+    }
+    system.sched.finish()
+}
+
 fn error_code(error: abi::ipc::IpcError) -> usize {
     match error {
         abi::ipc::IpcError::BadHandle => 1,
@@ -1539,5 +1579,6 @@ fn error_code(error: abi::ipc::IpcError) -> usize {
         abi::ipc::IpcError::NoCall => 3,
         abi::ipc::IpcError::AlreadyAnswered => 4,
         abi::ipc::IpcError::NoRoom => 5,
+        abi::ipc::IpcError::CrossProcess => 6,
     }
 }

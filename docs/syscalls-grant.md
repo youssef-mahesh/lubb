@@ -12,10 +12,12 @@ between the two: after a grant there are two independent rights, and either can
 be dropped without touching the other.
 
 What the receiver gets is a number, and the number is only meaningful in its own
-table. Today `Endpoints::grant(handle, slot)` writes `held[slot][index] = true`
-and returns the handle number for that slot, which is the right shape: the
-grant names the receiver by thread index and the receiver learns the number from
-the caller out of band, because there is no channel yet to tell it any other way.
+table. `Endpoints::grant(handle, slot)` names the receiver by thread index. The
+table belongs to a process, so a receiver in the caller's own process already
+holds the number and the call succeeds without changing anything, which is the
+honest answer rather than a no-op standing in for one. A receiver in another
+process is refused with `CrossProcess`. Either way the receiver learns the
+number out of band, because there is no channel yet to tell it any other way.
 
 What it must not become: a share of one counter. If closing one holder's copy
 invalidated the other's, a grant would be a loan and every server would have to
@@ -57,16 +59,25 @@ is not there at the rendezvous is gone.
 
 ## The limit of the first version, stated in the code
 
-There is one address space, so a grant is a grant *within one process*: the
-receiver is named by thread index and the table is the kernel's, not the
-receiver's. That is honest for as long as the kernel has no address spaces, and
-it is written down in `crates/abi/src/ipc.rs` next to the method rather than
-left to be discovered.
+The table is per process, and there is one process. `crates/abi/src/ipc.rs`
+carries a `HandleTable` per process rather than a `[[bool; 4]; MAX_THREADS]` row
+per thread, so a handle is a right the process holds: every thread in it can use
+the number, and a thread that closes one has closed it for its siblings. That
+is the shape a real capability table has, and it is the reason a grant inside a
+process is not a transfer at all - there is nothing to transfer, the receiver
+already holds it.
+
+What is still missing is the other side of the boundary. `grant` names the
+receiver by thread index, `Ipc::new_process` is a second handle table with no
+address space behind it, and a grant that would cross is refused by name
+(`CrossProcess`) rather than half performed. The boot path exercises exactly
+that refusal and prints the answer, so the limit is a line in the serial log and
+not a claim in a comment.
 
 When there are address spaces, three things change and nothing else does:
 
-1. the receiver is named by a process, and the slot is in a table the kernel
-   owns per process rather than a row indexed by thread;
+1. the receiver is named by a process id that a program can be trusted with,
+   rather than by a thread index that only the kernel knows;
 2. the number has to reach the receiver through a message, so a grant becomes
    part of a message rather than a call of its own;
 3. `close` on the last right to an endpoint must wake anyone blocked on it, so

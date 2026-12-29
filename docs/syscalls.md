@@ -135,6 +135,22 @@ first, with `DEBUG_WRITE` still numbered, so the primitive is proven from ring 3
 before the table is removed. Then move `Clock` and `Display` onto capabilities,
 which are the two the desktop needs. Then delete the rest of the table.
 
+## Status, 29 Dec
+
+Two of the three steps are in the tree, each committed and each booted.
+
+- `IPC_CALL`, `IPC_RECV` and `IPC_REPLY` reach the existing `Ipc` from ring 3
+  with `DEBUG_WRITE` still numbered, and a ring 3 thread made a real call and
+  took a real reply on a boot (`user: ipc call` in the serial log).
+- The handle table is one `HandleTable` per process rather than a four-wide row
+  per thread. Host tests in `crates/abi/tests/handles.rs`; the boot path puts a
+  thread in a second process and prints both refusals - a handle from another
+  process does not resolve, and a grant across the boundary is refused with
+  `CrossProcess`.
+
+What remains is the third step: `Clock` and `Display` onto the primitive, then
+the nineteen `ENOSYS` stubs and the numbered table deleted.
+
 ## What I am not proposing
 
 Not a stable ABI, not a POSIX shape, not a table with room reserved for the

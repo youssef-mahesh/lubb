@@ -42,6 +42,9 @@ pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
 pub const EINVAL: i64 = -22;
 pub const ENOSYS: i64 = -38;
+/// The right exists but this thread may not use it here: a grant that would
+/// cross a process boundary, which the first version does not do.
+pub const EPERM: i64 = -1;
 
 static mut USER_WINDOW: (usize, usize) = (0, 0);
 
@@ -202,6 +205,7 @@ fn error(error: abi::ipc::IpcError) -> i64 {
         IpcError::BadHandle => EBADF,
         IpcError::NoRoom => EAGAIN,
         IpcError::NotServer | IpcError::NoCall | IpcError::AlreadyAnswered => EINVAL,
+        IpcError::CrossProcess => EPERM,
     }
 }
 
