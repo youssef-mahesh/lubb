@@ -642,6 +642,26 @@ pub fn user_frame() -> Result<usize, &'static str> {
     Ok(frame)
 }
 
+/// Writes back and invalidates the cache lines covering a range, so a device
+/// and the CPU agree about what is in memory.
+///
+/// This is the rule for every buffer a device reads or writes: the CPU's cache
+/// is not the device's memory. Drivers write a structure through the direct
+/// map, flush it, and only then tell the controller to look; and they read what
+/// a device wrote through a window mapped with the cache off.
+pub fn flush_lines(physical: usize, length: usize) {
+    let base = direct(physical) as usize;
+    let mut at = base;
+    while at < base + length {
+        // SAFETY: clflush only writes back and invalidates one line of a frame
+        // the kernel owns.
+        unsafe { ::core::arch::asm!("clflush [{}]", in(reg) at, options(nostack)) };
+        at += 64;
+    }
+    // SAFETY: a fence is not privileged and orders the flushes.
+    unsafe { ::core::arch::asm!("mfence", options(nostack)) };
+}
+
 /// Copies bytes into a frame through the direct map: how the kernel fills a
 /// page before it is mapped anywhere.
 pub fn fill_frame(frame: usize, bytes: &[u8]) {

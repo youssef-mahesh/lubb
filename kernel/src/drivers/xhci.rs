@@ -548,21 +548,6 @@ struct Device {
     buffer: usize,
 }
 
-/// Writes back and invalidates the cache lines covering a frame, so a device
-/// and the CPU agree about what is in memory.
-fn flush_lines(physical: usize, length: usize) {
-    let base = crate::memory::direct(physical) as usize;
-    let mut at = base;
-    while at < base + length {
-        // SAFETY: clflush only writes back and invalidates one line of a frame
-        // the kernel owns.
-        unsafe { ::core::arch::asm!("clflush [{}]", in(reg) at, options(nostack)) };
-        at += 64;
-    }
-    // SAFETY: a fence is not privileged and orders the flushes.
-    unsafe { ::core::arch::asm!("mfence", options(nostack)) };
-}
-
 fn write32(physical: usize, offset: usize, value: u32) {
     // SAFETY: the frame is the kernel's, zeroed, and the direct map reaches it.
     unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u32, value) }
@@ -662,7 +647,7 @@ fn control_in(
     length: usize,
     request: u64,
 ) -> bool {
-    flush_lines(buffer, 4096);
+    crate::memory::flush_lines(buffer, 4096);
     let mut index = rings.transfer_index;
     let mut cycle = rings.transfer_cycle;
     let mut push = |parameter: u64, status: u32, control: u32| {
@@ -949,7 +934,7 @@ fn configure_endpoint(
         12,
         (TRB_LINK << 10) | (1 << 1) | 1,
     );
-    flush_lines(endpoint_ring, 4096);
+    crate::memory::flush_lines(endpoint_ring, 4096);
 
     let report = match crate::memory::user_frames_contiguous(1) {
         Ok(report) => report,
@@ -1027,7 +1012,7 @@ fn arm() {
     // ring is ordinary cacheable RAM and the controller does not read the CPU's
     // cache. Without this the doorbell can arrive before the TRB does, and the
     // controller fetches a TRB that is still all zeros.
-    flush_lines(at, TRB_BYTES);
+    crate::memory::flush_lines(at, TRB_BYTES);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // The doorbell's value is the Device Context Index, which is two times the
     // endpoint number plus one for an IN endpoint: endpoint one IN is three,

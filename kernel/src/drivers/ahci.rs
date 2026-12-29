@@ -18,6 +18,32 @@ const PORT_STRIDE: usize = 0x80;
 /// Port 0's task file data register, which is where the signature of what is
 /// attached lives: 0x00000101 is a disk.
 const PORT_SIG: usize = 0x24;
+/// The rest of a port's registers: the command list and FIS receive buffers
+/// the controller is told about, the interrupt status, the command register,
+/// the task file, the interrupt-issued register that starts a command, and the
+/// error register that says why one failed.
+const PORT_CLB: usize = 0x00;
+const PORT_FB: usize = 0x08;
+const PORT_IS: usize = 0x10;
+const PORT_CMD: usize = 0x18;
+const PORT_TFD: usize = 0x20;
+const PORT_SERR: usize = 0x30;
+const PORT_CI: usize = 0x38;
+/// PxCMD: start the port, and let it receive FISes.
+const CMD_START: u32 = 1 << 0;
+const CMD_FIS_RECEIVE: u32 = 1 << 4;
+const CMD_LIST_RUNNING: u32 = 1 << 15;
+/// Task file data: the error bit, and the busy bit.
+const TFD_ERROR: u32 = 1 << 0;
+const TFD_BUSY: u32 = 1 << 7;
+
+/// One dword into a frame the kernel owns, through the direct map.
+fn write32(physical: usize, offset: usize, value: u32) {
+    // SAFETY: the frame is the kernel's and the direct map reaches it.
+    unsafe {
+        core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u32, value)
+    }
+}
 
 fn line(text: &[u8]) {
     // SAFETY: every caller passes ASCII it built itself.
@@ -111,6 +137,7 @@ pub fn probe(bar: u64) {
         line(text.as_str().as_bytes());
         if detection == 3 {
             bring_up(&read, window, index);
+            read_disk(window, index);
         }
     }
     let _ = (GHC, IS);
@@ -160,4 +187,245 @@ fn bring_up(read: &dyn Fn(usize) -> u32, window: usize, index: usize) {
         .push_u64(polls as u64)
         .push_str(" polls\n");
     line(text.as_str().as_bytes());
+}
+
+/// One command's worth of memory, and the port that will run it.
+struct Command {
+    list: usize,
+    table: usize,
+    data: usize,
+    fis: usize,
+    port: usize,
+    window: usize,
+}
+
+/// Runs a command on the port and waits for it.
+///
+/// Everything the controller reads or writes is memory it fetches itself, so
+/// the same rule as the USB buffers applies: the structures are written
+/// through the direct map and flushed before the command is issued, and the
+/// data the controller writes back is read through a window mapped with the
+/// cache off. The addresses in the structures are physical.
+fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
+    // The command table: the FIS first, five dwords, then the PRDT entry for
+    // the data. The FIS is twenty bytes, so it is packed a dword at a time.
+    let mut words = [0u32; 5];
+    for index in 0..20 {
+        words[index / 4] |= (fis[index] as u32) << ((index % 4) * 8);
+    }
+    for (index, word) in words.iter().enumerate() {
+        write32(command.table, index * 4, *word);
+    }
+    // The PRDT entry: one region, 512 bytes, at a physical address.
+    let prdt = 0x80;
+    write32(command.table, prdt, (command.data as u32) & !1);
+    write32(command.table, prdt + 4, (command.data >> 32) as u32);
+    write32(command.table, prdt + 8, 0);
+    write32(command.table, prdt + 12, 511);
+
+    // The command header: the FIS length in dwords, one PRDT entry, and the
+    // table's address in 128-byte units - the field is not in bytes.
+    // The command header is four dwords: the FIS length and the PRDT count in
+    // the first, the byte count in the second, and the command table's address
+    // in the third and fourth - low half first. Putting the address one dword
+    // late is a command whose table pointer is zero, and the controller
+    // rejects it instantly, which reads like a command that ran in no time.
+    let header = command.list + slot * 32;
+    write32(header, 0, 5 | (1 << 16));
+    write32(header, 4, 0);
+    write32(header, 8, (command.table as u32) & !0x7f);
+    write32(header, 12, (command.table >> 32) as u32);
+    for offset in (0..32).step_by(4) {
+        crate::memory::flush_lines(command.list + slot * 32 + offset, 4);
+    }
+    crate::memory::flush_lines(command.table, 256);
+
+    // Issue it, and wait for the controller to clear the bit: a failed command
+    // clears it exactly like a successful one, which is why the task file and
+    // the error register are read as well.
+    let ci = command.port + PORT_CI;
+    let write = |offset: usize, value: u32| unsafe {
+        core::ptr::write_volatile((command.window + offset) as *mut u32, value)
+    };
+    let read = |offset: usize| -> u32 {
+        unsafe { core::ptr::read_volatile((command.window + offset) as *const u32) }
+    };
+    write(ci, 1 << slot);
+    let mut polls = 0u32;
+    while polls < 2_000_000 {
+        if read(ci) & (1 << slot) == 0 {
+            break;
+        }
+        polls += 1;
+    }
+    let task = read(command.port + PORT_TFD);
+    let error = read(command.port + PORT_SERR);
+    let status = read(command.port + PORT_IS);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("ahci: command ")
+        .push_u64(slot as u64)
+        .push_str(" after ")
+        .push_u64(polls as u64)
+        .push_str(" polls, task ")
+        .push_hex(task as u64)
+        .push_str(", error ")
+        .push_hex(error as u64)
+        .push_str(", interrupt ")
+        .push_hex(status as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    task & TFD_ERROR == 0 && task & TFD_BUSY == 0
+}
+
+/// Identifies the device on a port and prints its model, then reads sector zero
+/// and prints what came back.
+pub fn read_disk(window: usize, index: usize) {
+    let port = PORT_BASE + index * PORT_STRIDE;
+    let list = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let table = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let data = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let fis = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let write = |offset: usize, value: u32| unsafe {
+        core::ptr::write_volatile((window + offset) as *mut u32, value)
+    };
+    let read = |offset: usize| -> u32 {
+        unsafe { core::ptr::read_volatile((window + offset) as *const u32) }
+    };
+
+    // The port is told where its command list and FIS area are, then started.
+    // Both are physical addresses and both are 1 KiB and 256 byte aligned.
+    write(port + PORT_CLB, (list as u32) & !0x3ff);
+    write(port + PORT_CLB + 4, (list >> 32) as u32);
+    write(port + PORT_FB, (fis as u32) & !0xff);
+    write(port + PORT_FB + 4, (fis >> 32) as u32);
+    write(port + PORT_IS, 0xffff_ffff);
+    write(port + PORT_CMD, read(port + PORT_CMD) | CMD_FIS_RECEIVE);
+    let mut polls = 0u32;
+    while read(port + PORT_CMD) & CMD_FIS_RECEIVE != 0 && polls < 1_000_000 {
+        polls += 1;
+    }
+    write(port + PORT_CMD, read(port + PORT_CMD) | CMD_START);
+    polls = 0;
+    while read(port + PORT_CMD) & CMD_LIST_RUNNING == 0 && polls < 1_000_000 {
+        polls += 1;
+    }
+
+    let command = Command {
+        list,
+        table,
+        data,
+        fis,
+        port,
+        window,
+    };
+
+    // IDENTIFY DEVICE: command 0xec, no address, no count.
+    // The port, as the controller has it after being started: a command issued
+    // to a port that is not running is rejected without being executed, and
+    // that looks exactly like a command that failed.
+    {
+        let command_register = read(port + PORT_CMD);
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: port command ")
+            .push_hex(command_register as u64)
+            .push_str(", interrupt status ")
+            .push_hex(read(port + PORT_IS) as u64)
+            .push_str(", task file ")
+            .push_hex(read(port + PORT_TFD) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    let mut identify = [0u8; 20];
+    identify[0] = 0x27;
+    identify[1] = 0x80;
+    identify[2] = 0xec;
+    // Device 0, and the head register's fixed bits: 0xa0 is what every ATA
+    // IDENTIFY sends.
+    identify[7] = 0xa0;
+    if !run(&command, 0, &identify) {
+        line(b"ahci: DEFECT, IDENTIFY DEVICE failed\n");
+        return;
+    }
+    // The controller wrote the identify data straight into memory, so it is
+    // read through a window with the cache off: the CPU's cache still holds the
+    // zeros this frame had when it was handed out, and reading through the
+    // direct map would return those - which is what the empty model line was.
+    let window_data = match crate::memory::map_mmio(data, 1) {
+        Ok(window) => window,
+        Err(_) => return,
+    };
+    // The model is words 27 to 46, and ATA stores text as byte pairs in each
+    // word, so the two bytes of a word come out the other way round.
+    let mut model = [0u8; 40];
+    for word in 0..20 {
+        let value = unsafe {
+            core::ptr::read_volatile((window_data + 54 + word * 2) as *const u16)
+        };
+        model[word * 2] = (value >> 8) as u8;
+        model[word * 2 + 1] = (value & 0xff) as u8;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("ahci: model ");
+    for byte in model.iter() {
+        if *byte >= 0x20 && *byte < 0x7f {
+            text.push_str(unsafe { core::str::from_utf8_unchecked(&[*byte]) });
+        }
+    }
+    text.push_str("\n");
+    line(text.as_str().as_bytes());
+
+    // READ DMA EXT, one sector at LBA zero.
+    let mut read_fis = [0u8; 20];
+    read_fis[0] = 0x27;
+    read_fis[1] = 0x80;
+    read_fis[2] = 0x25;
+    read_fis[3] = 0;
+    read_fis[4] = 0;
+    read_fis[5] = 0;
+    read_fis[6] = 0;
+    read_fis[7] = 0x40;
+    read_fis[8] = 0;
+    read_fis[9] = 0;
+    read_fis[10] = 0;
+    read_fis[11] = 0;
+    read_fis[12] = 0;
+    read_fis[13] = 0;
+    if !run(&command, 1, &read_fis) {
+        line(b"ahci: DEFECT, the read failed\n");
+        return;
+    }
+    // Sixteen bytes a line: the formatter's buffer is bounded, and a sector
+    // printed as one string was cut off in the middle of its third dword.
+    for row in 0..4usize {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: sector 0 ");
+        for column in 0..16usize {
+            let offset = row * 16 + column;
+            let byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+            let digit = |value: u8| -> u8 {
+                if value < 10 {
+                    b'0' + value
+                } else {
+                    b'a' + value - 10
+                }
+            };
+            text.push_str(unsafe {
+                core::str::from_utf8_unchecked(&[digit(byte >> 4), digit(byte & 0xf)])
+            });
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
 }
