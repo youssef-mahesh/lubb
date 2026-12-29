@@ -492,8 +492,12 @@ pub fn probe(bar: u64) -> Summary {
         // Acknowledge the event: the dequeue pointer moves past the TRB just
         // read, with the handler-busy bit set so the controller knows the
         // interrupt was handled.
+        // ERDP with the event handler busy bit *clear*: clearing it is how
+        // software says it has finished with the events and is ready for more.
+        // Writing the bit set says the opposite, and the controller then stops
+        // posting - which is what it did, after the first command's completion.
         let next = rings.event + rings.event_index * TRB_BYTES;
-        registers.write64(runtime + ERDP, (next as u64) | (1 << 3));
+        registers.write64(runtime + ERDP, next as u64);
 
         // The rings above are the controller's rings - it is reading them. A
         // second set of frames would be a second set of rings nobody reads,
@@ -698,6 +702,48 @@ fn control_in(
     false
 }
 
+/// A control transfer with no data stage: a setup packet and a status stage
+/// going the other way. This is the shape of every request that only tells the
+/// device something.
+fn control_out(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    transfer: usize,
+    request: u64,
+) -> bool {
+    let mut index = rings.transfer_index;
+    let mut cycle = rings.transfer_cycle;
+    let mut push = |parameter: u64, status: u32, control: u32| {
+        let at = transfer + index * TRB_BYTES;
+        write64(at, 0, parameter);
+        write32(at, 8, status);
+        write32(at, 12, control | cycle);
+        index += 1;
+        if index == TRBS {
+            index = 0;
+            cycle ^= 1;
+        }
+    };
+    push(request, 8, (TRB_SETUP_STAGE << 10) | (1 << 6));
+    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5) | (1 << 16));
+    rings.transfer_index = index;
+    rings.transfer_cycle = cycle;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array + 4 * slot as usize, 1);
+    let mut polls = 0u32;
+    while polls < 1_000_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_TRANSFER_EVENT {
+                return ((status >> 24) & 0xff) == 1;
+            }
+        }
+        polls += 1;
+    }
+    false
+}
+
 /// Reads a block of bytes from the device into a frame, through a window the
 /// CPU cannot cache, and returns how many were read.
 fn read_into(buffer: usize, length: usize) -> usize {
@@ -773,7 +819,7 @@ fn describe_device(
 
     read_configuration(registers, doorbell_array, rings, slot, transfer, buffer);
     set_configuration(registers, doorbell_array, rings, slot, transfer);
-    configure_endpoint(registers, doorbell_array, rings, slot);
+    configure_endpoint(registers, doorbell_array, rings, slot, transfer);
 }
 
 /// Prints a context, one dword a line, so a context that the controller refuses
@@ -795,7 +841,13 @@ fn dump(label: &[u8], physical: usize, dwords: usize) {
 
 /// The interrupt IN endpoint: added to the device's context with a ring of its
 /// own, then armed with one transfer so the first key has somewhere to land.
-fn configure_endpoint(registers: &Registers, doorbell_array: usize, rings: &mut Rings, slot: u32) {
+fn configure_endpoint(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    transfer: usize,
+) {
     let input = match crate::memory::user_frames_contiguous(1) {
         Ok(input) => input,
         Err(_) => return,
@@ -853,6 +905,28 @@ fn configure_endpoint(registers: &Registers, doorbell_array: usize, rings: &mut 
     }
     if !configured {
         return;
+    }
+
+    // Tell the keyboard which protocol to speak and how often to be idle. A
+    // HID device comes up in report protocol with an idle rate of its own
+    // choosing; a boot-protocol host that never says so is a host reading
+    // reports in a format nobody agreed on.
+    for (request_type, request, value, name) in [
+        (0x21u64, 0x0bu64, 0u64, "SET_PROTOCOL boot"),
+        (0x21, 0x0a, 0, "SET_IDLE 0"),
+    ] {
+        let packet = request_type | (request << 8) | (value << 16);
+        // A control request goes on the default control pipe - the transfer
+        // ring endpoint zero already uses - not on the endpoint's own ring.
+        if !control_out(registers, doorbell_array, rings, slot, transfer, packet) {
+            line(b"usb: DEFECT, a HID request was not answered\n");
+            return;
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: ")
+            .push_str(name)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
     }
 
     // The endpoint is armed from here on: the keyboard belongs to the
@@ -932,6 +1006,11 @@ fn arm() {
         keyboard.endpoint_index = 0;
         keyboard.endpoint_cycle ^= 1;
     }
+    // The TRB has to be in memory before the controller is told to look: the
+    // ring is ordinary cacheable RAM and the controller does not read the CPU's
+    // cache. Without this the doorbell can arrive before the TRB does, and the
+    // controller fetches a TRB that is still all zeros.
+    flush_lines(at, TRB_BYTES);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // Endpoint one's doorbell target is two: the target is the device context
     // index, and endpoint zero is index one.
@@ -939,6 +1018,29 @@ fn arm() {
     unsafe {
         let doorbell = keyboard.doorbell as *mut u32;
         core::ptr::write_volatile(doorbell, 2);
+    }
+    // Once, so the arm can be checked against what the controller holds: the
+    // TRB as it went in, where the doorbell was rung, and which cycle bit the
+    // driver is waiting for.
+    static ARMED: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+    if ARMED.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed) == 0 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: armed trb ")
+            .push_hex(at as u64)
+            .push_str(" status ")
+            .push_hex(unsafe {
+                core::ptr::read_volatile(crate::memory::direct(at + 8) as *const u32)
+            } as u64)
+            .push_str(" control ")
+            .push_hex(unsafe {
+                core::ptr::read_volatile(crate::memory::direct(at + 12) as *const u32)
+            } as u64)
+            .push_str(", doorbell ")
+            .push_hex(keyboard.doorbell as u64)
+            .push_str(", event cycle ")
+            .push_u64(keyboard.event_cycle as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
     }
 }
 
@@ -1023,7 +1125,7 @@ pub fn poll() {
     // Acknowledge the event by moving the dequeue pointer past it.
     unsafe {
         let next = (keyboard.event + keyboard.event_index * TRB_BYTES) as u64;
-        core::ptr::write_volatile(keyboard.erdp as *mut u64, next | (1 << 3));
+        core::ptr::write_volatile(keyboard.erdp as *mut u64, next);
     }
 }
 
