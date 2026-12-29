@@ -338,3 +338,30 @@ Still wrong on the frame, and next: `frames drawn` reads 0 and `rate` reads
 line still shows zero, so either that line is painted from somewhere else or
 the damage that would repaint it is not being raised; the interval is a real
 0.00 ms because an idle frame with no damage is a few microseconds of work.
+
+## The mouse acts
+
+A click reaches the desktop now. QEMU's monitor moves the pointer and presses
+the left button, and the desktop does what it does with a click: the sidebar
+row under the pointer takes the selection (`Display` in
+`gallery/program-click-frame.png`), the row is highlighted and the main panel
+switches to it. The pointer's position and buttons come from the machine page,
+and the desktop's own hit testing and selection do the rest - there is nothing
+in the program that knows what a sidebar is.
+
+Two defects this exposed, both in the program's repaint path and neither fixed:
+
+- After a click, a translucent band is painted across the whole desktop at the
+  selected row's height, and the top row of the main panel is drawn twice at
+  two offsets. The damage for a selection is the row's rect plus the main
+  panel, and the panel is being painted into a region whose origin is not the
+  one its text was measured against. It does not appear until something is
+  clicked, which is why the static frames never showed it.
+- `FRAMES drawn` keeps the value from the first paint (1) while `UPTIME` in the
+  same row keeps up. The right panel's figures - ticks, irqs, boot, memory -
+  are all live, so the field is being read; the cell is cached somewhere in the
+  left panel's paint path.
+
+Both are in the program's frame loop rather than in the desktop crate: the
+kernel's own loop painted the same panels through the same call without either
+symptom, which is where the next hour goes.
