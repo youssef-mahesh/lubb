@@ -155,7 +155,7 @@ extern "C" {
     swapgs\n
     sysretq\n
 2:  mov rsp, qword ptr [rip + RETURN_RSP]\n
-
+    swapgs\n
     ret"
 );
 

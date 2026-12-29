@@ -1351,6 +1351,64 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 kernel::memory::print_line("loader: a torn segment was refused, reason ", fault.code() as usize, "")
             }
         }
+
+        // The second half: map the image into a space of its own and enter it.
+        // Nothing here is assembled by hand - the segments, their flags and the
+        // entry all come from the file.
+        let image = match elf::read(IMAGE) {
+            Ok(image) => image,
+            Err(fault) => {
+                kernel::memory::print_line("loader: DEFECT, the good image did not read, ", fault.code() as usize, "");
+                unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+            }
+        };
+        let space = kernel::memory::build_kernel_space().expect("a space for the program");
+        kernel::memory::switch_to_root(space);
+        let mut mapped = 0usize;
+        for segment in image.segments() {
+            let pages = ((segment.memsz + elf::PAGE - 1) / elf::PAGE) as usize;
+            for page in 0..pages {
+                let frame = kernel::memory::user_frame().expect("a frame for the program");
+                let start = page * elf::PAGE as usize;
+                let within = segment.filesz.saturating_sub(start as u64).min(elf::PAGE) as usize;
+                if within > 0 {
+                    let from = segment.offset as usize + start;
+                    kernel::memory::fill_frame(frame, &IMAGE[from..from + within]);
+                }
+                let virt = segment.vaddr as usize + start;
+                if let Err(error) =
+                    kernel::memory::map_user_page(virt, frame, segment.writable, segment.executable)
+                {
+                    boot::debug_print(error);
+                    unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+                }
+                mapped += 1;
+            }
+        }
+        let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
+        if let Err(error) = kernel::memory::map_user_page(
+            (image.stack_top - elf::PAGE) as usize,
+            stack_page,
+            true,
+            false,
+        ) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+        // The syscall entry checks that a pointer from ring 3 names something
+        // in the program's own space; this image's space is 0x400000 up.
+        if let Err(error) = kernel::syscall::init((image.base as usize, image.end as usize)) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+        kernel::memory::print_line("loader: mapped pages ", mapped, "");
+        kernel::memory::print_line("loader: its space is root ", space, "");
+        boot::debug_print("loader: about to enter the image, in ring 3\n");
+        // SAFETY: the image's text and its stack are mapped for ring 3 in this
+        // root, and the GDT and TSS are the ones the demo above already loaded.
+        unsafe { kernel::syscall::enter_user(image.entry as usize, (image.stack_top - 16) as usize) };
+        kernel::memory::restore_root();
+        boot::debug_print("loader: the image returned, back on the kernel's root\n");
     }
 
     let entry_start = boot::rdtsc();

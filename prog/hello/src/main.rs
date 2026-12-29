@@ -33,9 +33,19 @@ fn line(text: &[u8]) {
     debug_write(b"\n");
 }
 
+/// Leave, so the kernel gets its thread back and the desktop still comes up
+/// after this program has had its turn.
+fn exit() -> ! {
+    unsafe {
+        asm!("syscall", in("rax") 0u64, in("rdi") 0u64, out("rcx") _, out("r11") _);
+        asm!("ud2", options(noreturn));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     line(b"hello: a program from its own image");
+    exit();
     loop {
         unsafe { asm!("hlt", options(nomem, nostack)) }
     }
