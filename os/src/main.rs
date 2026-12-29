@@ -1112,6 +1112,36 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
     let t3 = boot::rdtsc();
     let mut services = services::Services::new(screen, &handover, entry_ticks);
+
+    // The clock becomes a service with a server behind it: a thread answers the
+    // endpoint and the desktop is handed a handle instead of a struct it can
+    // call directly. The kernel's own timing keeps reading the TSC - a frame
+    // that measured itself through a rendezvous would be measuring the
+    // rendezvous and not the frame.
+    let clock_client = {
+        use abi::ipc::Endpoints;
+        use abi::service::ClockService as _;
+        // The server cannot reach `services`, so the two numbers it needs are
+        // written down once, before it can run.
+        unsafe {
+            CLOCK_TICKS_PER_MILLISECOND = handover
+                .timing
+                .ticks_per_millisecond()
+                .unwrap_or(1_000_000);
+            CLOCK_ENTRY_TICKS = entry_ticks;
+        }
+        let server = system
+            .sched
+            .spawn(clock_server, address)
+            .expect("a slot for the clock");
+        let handle = system.create(server).expect("the clock's endpoint");
+        system.grant(handle, 0).expect("the boot thread's handle");
+        ClockClient {
+            system: address as *mut kernel::ipc::System,
+            handle,
+            source: services.clock.source(),
+        }
+    };
     // The glass rebuild's cost, measured around the loop that does it. It is on
     // the panel as well as in the boot line, because the boot line is a
     // snapshot and this is the number that will move.
@@ -1234,7 +1264,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let update_start = boot::rdtsc();
         desktop.update(
             &mut services.input,
-            &services.clock,
+            &clock_client,
             &services.storage,
             &services.display,
             &mut services.power,
@@ -1570,6 +1600,95 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
         Err(error) => kernel::memory::print_line("stranger: refused ", error_code(error), ""),
     }
     system.sched.finish()
+}
+
+/// The two questions the clock endpoint answers.
+const CLOCK_MILLIS: u64 = 0;
+const CLOCK_WALL: u64 = 1;
+
+/// The clock server's copy of the calibration, written once before the thread
+/// that reads it can run.
+static mut CLOCK_TICKS_PER_MILLISECOND: u64 = 1_000_000;
+static mut CLOCK_ENTRY_TICKS: u64 = 0;
+
+/// The desktop's clock, as a client of the clock endpoint. It holds a handle,
+/// not a struct: the answer comes from another thread, which is the whole point
+/// of the move.
+struct ClockClient {
+    system: *mut kernel::ipc::System,
+    handle: abi::ipc::Handle,
+    source: &'static str,
+}
+
+impl ClockClient {
+    fn invoke(&self, request: u64) -> u64 {
+        use abi::ipc::Endpoints;
+        // SAFETY: the system outlives every thread in the kernel, there is one
+        // core, and the only borrow that exists while this runs is this one.
+        unsafe { (*self.system).call(self.handle, request).unwrap_or(0) }
+    }
+}
+
+impl abi::service::ClockService for ClockClient {
+    fn millis(&self) -> u64 {
+        self.invoke(CLOCK_MILLIS)
+    }
+
+    /// The time of day is three bytes and the message is one word, so the three
+    /// bytes are packed into it. A wider message would carry them properly; a
+    /// word is what the primitive has.
+    fn wall(&self) -> Option<abi::service::WallClock> {
+        let packed = self.invoke(CLOCK_WALL);
+        if packed == 0 {
+            return None;
+        }
+        Some(abi::service::WallClock {
+            hours: ((packed >> 16) & 0xff) as u8,
+            minutes: ((packed >> 8) & 0xff) as u8,
+            seconds: (packed & 0xff) as u8,
+            label: "UTC",
+        })
+    }
+
+    fn source(&self) -> &'static str {
+        self.source
+    }
+}
+
+/// The clock's server. It answers until the machine stops; nothing can ask it
+/// to stop, and a server that is not there is a caller that blocks forever.
+extern "C" fn clock_server(arg: usize) -> ! {
+    use abi::ipc::Endpoints;
+    use abi::thread::Threads;
+    let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
+    loop {
+        let (request, token) = match system.recv() {
+            Ok(pair) => pair,
+            Err(_) => system.sched.finish(),
+        };
+        let answer = match request {
+            CLOCK_MILLIS => {
+                // SAFETY: both are written once, before this thread can run.
+                let ticks_per_millisecond = unsafe { CLOCK_TICKS_PER_MILLISECOND };
+                let entry_ticks = unsafe { CLOCK_ENTRY_TICKS };
+                if ticks_per_millisecond == 0 {
+                    0
+                } else {
+                    boot::rdtsc().saturating_sub(entry_ticks) / ticks_per_millisecond
+                }
+            }
+            CLOCK_WALL => match kernel::arch::clock::wall_now() {
+                Some(wall) => {
+                    (wall.hours as u64) << 16 | (wall.minutes as u64) << 8 | wall.seconds as u64
+                }
+                None => 0,
+            },
+            _ => u64::MAX,
+        };
+        if system.reply(token, answer).is_err() {
+            system.sched.finish()
+        }
+    }
 }
 
 fn error_code(error: abi::ipc::IpcError) -> usize {

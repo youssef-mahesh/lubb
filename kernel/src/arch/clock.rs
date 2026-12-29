@@ -48,18 +48,26 @@ impl ClockService for Clock {
     }
 
     fn wall(&self) -> Option<WallClock> {
-        let (hours, minutes, seconds) = read_rtc()?;
-        Some(WallClock {
-            hours,
-            minutes,
-            seconds,
-            label: "UTC",
-        })
+        wall_now()
     }
 
     fn source(&self) -> &'static str {
         "TSC + CMOS RTC"
     }
+}
+
+/// The wall clock, for a caller that has no `Clock` of its own - the thread
+/// that answers the clock endpoint, which is handed a pointer and nothing else.
+/// Same source, so the time it answers with is the time the panel showed before
+/// there was an endpoint.
+pub fn wall_now() -> Option<WallClock> {
+    let (hours, minutes, seconds) = read_rtc()?;
+    Some(WallClock {
+        hours,
+        minutes,
+        seconds,
+        label: "UTC",
+    })
 }
 
 fn cmos(register: u8) -> u8 {
