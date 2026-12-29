@@ -248,6 +248,12 @@ fn ipc_reply(token: u64, reply: u64) -> i64 {
 fn debug_write(pointer: usize, len: usize) -> i64 {
     let (base, end) = unsafe { USER_WINDOW };
     if pointer < base || pointer.saturating_add(len) > end {
+        // Say so. A call that is refused and says nothing is a call that looks
+        // like a program printing nothing, and that has cost an hour already.
+        crate::memory::print_line("user: write refused, pointer ", pointer, "");
+        crate::memory::print_line("user: write refused, length ", len, "");
+        crate::memory::print_line("user: window starts ", base, "");
+        crate::memory::print_line("user: window ends ", end, "");
         return EINVAL;
     }
     // SAFETY: the range was just checked to lie inside the mapped user window.

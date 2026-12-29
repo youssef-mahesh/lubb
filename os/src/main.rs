@@ -1486,7 +1486,22 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // Two images, loaded the same way: the small one that proves the
         // loader, and the desktop's own.
         run_image(IMAGE);
+        // The program's whole run, measured where the machine can measure it:
+        // load, map, enter, paint and exit. The paint dominates, so this is the
+        // first honest number for what the desktop costs as a program.
+        let program_started = boot::rdtsc();
         run_image(DESKTOP_IMAGE);
+        let program_ticks = boot::rdtsc() - program_started;
+        let per_ms = handover.timing.ticks_per_millisecond().unwrap_or(1_000_000);
+        {
+            let mut line = gfx::fmt::Buf::new();
+            line.push_str("loader: the desktop program ran ")
+                .push_u64(program_ticks / per_ms)
+                .push_str(" ms (")
+                .push_u64(program_ticks)
+                .push_str(" ticks)\n");
+            boot::debug_print(line.as_str());
+        }
     }
 
     let entry_start = boot::rdtsc();
