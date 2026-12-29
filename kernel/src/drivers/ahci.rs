@@ -462,4 +462,90 @@ pub fn read_disk(window: usize, index: usize) {
     }
     text.push_str("\n");
     line(text.as_str().as_bytes());
+
+    // The same read at LBA 1, which on a GPT disk is the header and starts
+    // with the eight characters "EFI PART". Two different sectors with
+    // different contents is the proof that the LBA in the FIS is the address
+    // the disk used, not a constant that happened to work for sector zero.
+    let mut second = [0u8; 20];
+    second[0] = 0x27;
+    second[1] = 0x80;
+    second[2] = 0x25;
+    second[4] = 1; // LBA low: sector one
+    second[7] = 0x40;
+    second[12] = 1;
+    for offset in 0..512 {
+        unsafe { core::ptr::write_volatile(crate::memory::direct(data + offset), 0xccu8) };
+    }
+    crate::memory::flush_lines(data, 512);
+    if run(&command, 2, &second) {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: sector 1 starts ");
+        for offset in 0..8 {
+            let byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+            if byte >= 0x20 && byte < 0x7f {
+                text.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
+            } else {
+                text.push_str(".");
+            }
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    } else {
+        line(b"ahci: DEFECT, sector one did not come back\n");
+    }
+
+    // The GPT header, checked rather than trusted. Its CRC32 covers the header
+    // with the CRC field itself zeroed and its length taken from the header.
+    // A partition table that is walked without this check is how a kernel ends
+    // up writing to the wrong place on a disk whose table was half written.
+    let header_size = {
+        let mut size = 0usize;
+        for offset in 12..16 {
+            let byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+            size |= (byte as usize) << ((offset - 12) * 8);
+        }
+        size
+    };
+    let stored = {
+        let mut crc = 0u32;
+        for offset in 16..20 {
+            let byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+            crc |= (byte as u32) << ((offset - 16) * 8);
+        }
+        crc
+    };
+    let mut computed = 0xffff_ffffu32;
+    if header_size >= 92 && header_size <= 512 {
+        for offset in 0..header_size {
+            let mut byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+            if (16..20).contains(&offset) {
+                byte = 0;
+            }
+            computed ^= byte as u32;
+            for _ in 0..8 {
+                computed = if computed & 1 != 0 {
+                    (computed >> 1) ^ 0xedb8_8320
+                } else {
+                    computed >> 1
+                };
+            }
+        }
+        computed ^= 0xffff_ffff;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("ahci: gpt header ")
+        .push_u64(header_size as u64)
+        .push_str(" bytes, crc ")
+        .push_hex(stored as u64)
+        .push_str(" computed ")
+        .push_hex(computed as u64)
+        .push_str(if stored == computed && header_size >= 92 {
+            ", match\n"
+        } else {
+            ", MISMATCH\n"
+        });
+    line(text.as_str().as_bytes());
+
+
 }
