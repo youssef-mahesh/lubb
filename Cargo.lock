@@ -172,6 +172,7 @@ dependencies = [
  "lubb-glass",
  "lubb-kit",
  "lubb-motion",
+ "lubb-scene",
  "lubb-tokens",
  "lubb-type",
  "lubb-widgets",

@@ -126,7 +126,9 @@ fn run_image(bytes: &[u8]) {
     // allocates them from here, which is the difference between a program that
     // was handed memory and one that asks the machine for it.
     const ARENA_BASE: usize = 0x0000_0000_6000_0000;
-    const ARENA_PAGES: usize = 64;
+    // 16 MiB: the desktop's own buffers are four surfaces of 1280 x 800 and
+    // the frames around the windows, and they all come out of here.
+    const ARENA_PAGES: usize = 8192;
     for page in 0..ARENA_PAGES {
         let frame = kernel::memory::user_frame().expect("a frame for the arena");
         if let Err(error) =
