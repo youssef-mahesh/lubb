@@ -501,6 +501,7 @@ pub fn read_disk(window: usize, index: usize) {
     // anything in it is trusted. 0x55aa in the last two bytes is what every FAT
     // boot sector ends with, and the BPB's own arithmetic is what says whether
     // the numbers inside it describe a filesystem at all.
+    let mut volume = 0u64;
     if read_lba(&command, 4, 2048) {
         let byte = |offset: usize| -> u8 {
             unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) }
@@ -546,6 +547,7 @@ pub fn read_disk(window: usize, index: usize) {
             .push_u64(if clusters < 4085 { 12 } else if clusters < 65525 { 16 } else { 32 })
             .push_str("\n");
         line(text.as_str().as_bytes());
+        volume = clusters as u64 * per_cluster.max(1) as u64 * per_sector as u64;
     } else {
         line(b"fat: DEFECT, the partition's boot sector did not come back\n");
     }
@@ -623,6 +625,12 @@ pub fn read_disk(window: usize, index: usize) {
     } else {
         line(b"fat: DEFECT, the root directory did not come back\n");
     }
+
+    // What the desktop shows about storage, published rather than printed: the
+    // size of the volume and the size of the kernel file in its directory. The
+    // panel's Storage row reads these out of the machine page, so the row says
+    // what the disk said instead of a mock.
+    crate::machine::set_storage(volume, kernel_size);
 
     // The kernel file, all of it, through the chain: 2.6 MB is five thousand
     // sectors, so this walks the FAT rather than assuming the file is

@@ -87,6 +87,14 @@ pub const PLATFORM_AHCI: u64 = 1 << 2;
 /// An NVMe disk controller.
 pub const PLATFORM_NVME: u64 = 1 << 3;
 
+/// The size of the volume the disk answered with, in bytes, and the size of the
+/// kernel file as its own directory entry states it. Zero when no volume
+/// answered, so a program can tell a machine with no disk from a disk of size
+/// zero. Load-time.
+pub const STORAGE_BYTES: usize = 26;
+/// The kernel file's size, from the directory entry on that volume. Load-time.
+pub const STORAGE_KERNEL_BYTES: usize = 27;
+
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 

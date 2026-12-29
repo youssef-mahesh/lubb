@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use abi::machine::{
     ARENA, BLUE, BYTES_PER_PIXEL, GREEN, HEARTBEAT, HEIGHT, INTERRUPTS, MEMORY_FREE, MEMORY_RESERVED,
-    MEMORY_USED, PLATFORM, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
+    MEMORY_USED, PLATFORM, STORAGE_BYTES, STORAGE_KERNEL_BYTES, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
     STRIDE, TIMER_LINE, UPTIME_MILLIS, WALL, WIDTH,
 };
 
@@ -38,6 +38,17 @@ static PLATFORM_BITS: AtomicU64 = AtomicU64::new(0);
 /// Publishes what the platform layer found, once, at boot.
 pub fn set_platform(bits: u64) {
     PLATFORM_BITS.store(bits, Ordering::Relaxed);
+}
+
+/// The volume the disk answered with, in bytes, and the size the kernel file's
+/// own directory entry states. Zero when no volume answered.
+static STORAGE_BYTES_STATE: AtomicU64 = AtomicU64::new(0);
+static STORAGE_KERNEL_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes what storage turned out to be, once, when the volume answers.
+pub fn set_storage(bytes: u64, kernel_bytes: u64) {
+    STORAGE_BYTES_STATE.store(bytes, Ordering::Relaxed);
+    STORAGE_KERNEL_STATE.store(kernel_bytes, Ordering::Relaxed);
 }
 static ENTRY_TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -75,7 +86,7 @@ pub fn update() {
         Some(wall) => (wall.hours as u64) << 16 | (wall.minutes as u64) << 8 | wall.seconds as u64,
         None => 0,
     };
-    let live: [(usize, u64); 14] = [
+    let live: [(usize, u64); 16] = [
         (INTERRUPTS, interrupts),
         (
             TIMER_LINE,
@@ -94,6 +105,8 @@ pub fn update() {
         // The last slot says the page is being written, which is how a program
         // can tell a live page from one the loader filled and left.
         (PLATFORM, PLATFORM_BITS.load(Ordering::Relaxed)),
+        (STORAGE_BYTES, STORAGE_BYTES_STATE.load(Ordering::Relaxed)),
+        (STORAGE_KERNEL_BYTES, STORAGE_KERNEL_STATE.load(Ordering::Relaxed)),
         (HEARTBEAT, interrupts | 1),
     ];
     // SAFETY: the page is a frame the loader mapped for a program and the
