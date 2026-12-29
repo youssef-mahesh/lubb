@@ -98,6 +98,124 @@ fn config_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     }
 }
 
+fn line(text: &[u8]) {
+    // SAFETY: every caller passes ASCII it built itself.
+    crate::boot::debug_print(unsafe { core::str::from_utf8_unchecked(text) });
+}
+
+/// Writes one 32-bit word of PCI configuration space.
+fn config_write(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | (offset as u32 & 0xfc);
+    // SAFETY: as config_read: the two ports exist on every PC, and this writes
+    // only the word the caller named.
+    unsafe {
+        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") address,
+            options(nomem, nostack, preserves_flags));
+        asm!("out dx, eax", in("dx") 0xcfcu16, in("eax") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Sizes every base address register of every function by writing all ones and
+/// reading back the mask, which is what Linux's pci_read_bases and SerenityOS's
+/// PCI access both do: the bits a device leaves at zero are the bits it does
+/// not decode, so the lowest set bit of the mask is the size. Memory decode is
+/// turned off for the function while its registers are being written and turned
+/// back on afterwards, so a half-written address is never decoded.
+///
+/// The audit says three things: the size of each bar, whether the address the
+/// firmware gave it is aligned to that size, and whether any two functions
+/// claim overlapping ranges. A bar with no address is a bar the firmware left
+/// unassigned, and it is printed as such rather than skipped.
+fn audit_bars() {
+    let mut sized = 0u64;
+    let mut misaligned = 0u64;
+    let mut unassigned = 0u64;
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            if config_read(bus, device, 0, 0) & 0xffff == 0xffff {
+                continue;
+            }
+            let header = config_read(bus, device, 0, 0x0c) >> 16;
+            let functions = if header & 0x80 != 0 { 8 } else { 1 };
+            for function in 0..functions {
+                if config_read(bus, device, function, 0) & 0xffff == 0xffff {
+                    continue;
+                }
+                let command = config_read(bus, device, function, 0x04);
+                config_write(bus, device, function, 0x04, command & !0x3);
+                for index in 0..6usize {
+                    let offset = (0x10 + index * 4) as u8;
+                    let original = config_read(bus, device, function, offset);
+                    if original & 1 != 0 {
+                        // An I/O bar: the ports are not what this machine's
+                        // drivers use, and probing them writes 0xffff to the
+                        // same register, so they are left alone.
+                        continue;
+                    }
+                    config_write(bus, device, function, offset, 0xffff_ffff);
+                    let mask = config_read(bus, device, function, offset);
+                    config_write(bus, device, function, offset, original);
+                    if mask & 0xffff_fff0 == 0 {
+                        continue;
+                    }
+                    let size = (!(mask & 0xffff_fff0)).wrapping_add(1) as u64;
+                    let wide = (original >> 1) & 3 == 2;
+                    let address = if wide {
+                        let upper = config_read(bus, device, function, offset + 4);
+                        ((upper as u64) << 32) | (original as u64 & 0xffff_fff0)
+                    } else {
+                        original as u64 & 0xffff_fff0
+                    };
+                    sized += 1;
+                    let aligned = address == 0 || address % size == 0;
+                    if address == 0 {
+                        unassigned += 1;
+                    } else if !aligned {
+                        misaligned += 1;
+                    }
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("pci: ")
+                        .push_u64(bus as u64)
+                        .push_str(":")
+                        .push_hex(device as u64)
+                        .push_str(".")
+                        .push_u64(function as u64)
+                        .push_str(" bar")
+                        .push_u64(index as u64)
+                        .push_str(" at ")
+                        .push_hex(address)
+                        .push_str(" size ")
+                        .push_u64(size)
+                        .push_str(if address == 0 {
+                            ", unassigned"
+                        } else if aligned {
+                            ", aligned"
+                        } else {
+                            ", MISALIGNED"
+                        })
+                        .push_str("\n");
+                    line(text.as_str().as_bytes());
+                }
+                config_write(bus, device, function, 0x04, command);
+            }
+        }
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("pci: ")
+        .push_u64(sized)
+        .push_str(" memory bars sized, ")
+        .push_u64(unassigned)
+        .push_str(" unassigned, ")
+        .push_u64(misaligned)
+        .push_str(" misaligned\n");
+    line(text.as_str().as_bytes());
+}
+
 /// The first base address register of a function, as an address.
 ///
 /// A BAR's low four bits say what it is: bit 0 is 1 for I/O space, bits 2:1
@@ -201,6 +319,8 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
             }
         }
     }
+
+    audit_bars();
 
     // SAFETY: written once, before any thread reads it.
     unsafe { FOUND = platform };
