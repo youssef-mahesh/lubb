@@ -636,7 +636,7 @@ fn run_image(bytes: &[u8]) {
     for page in 0..ARENA_PAGES {
         let frame = kernel::memory::user_frame().expect("a frame for the arena");
         if let Err(error) =
-            kernel::memory::map_user_page(ARENA_BASE + page * elf::PAGE as usize, frame, true, false)
+            kernel::memory::map_user_page_quiet(ARENA_BASE + page * elf::PAGE as usize, frame, true, false)
         {
             boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
@@ -651,7 +651,7 @@ fn run_image(bytes: &[u8]) {
     for page in 0..SURFACE_PAGES {
         let frame = kernel::memory::user_frame().expect("a frame for the surface");
         if let Err(error) =
-            kernel::memory::map_user_page(SURFACE_BASE + page * elf::PAGE as usize, frame, true, false)
+            kernel::memory::map_user_page_quiet(SURFACE_BASE + page * elf::PAGE as usize, frame, true, false)
         {
             boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
@@ -665,11 +665,13 @@ fn run_image(bytes: &[u8]) {
     for page in 0..STACK_PAGES {
         let frame = kernel::memory::user_frame().expect("a frame for the stack");
         let virt = (image.stack_top - (page + 1) * elf::PAGE) as usize;
-        if let Err(error) = kernel::memory::map_user_page(virt, frame, true, false) {
+        if let Err(error) = kernel::memory::map_user_page_quiet(virt, frame, true, false) {
             boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
     }
+    // One flush for every page mapped above, not one per page.
+    kernel::memory::flush_translations();
     kernel::memory::print_line("loader: stack pages ", STACK_PAGES as usize, "");
     // The syscall entry checks that a pointer from ring 3 names something
     // in the program's own space. That space is the image and its stack,

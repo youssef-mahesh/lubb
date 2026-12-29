@@ -258,7 +258,30 @@ fn debug_write(pointer: usize, len: usize) -> i64 {
     }
     // SAFETY: the range was just checked to lie inside the mapped user window.
     let bytes = unsafe { ::core::slice::from_raw_parts(pointer as *const u8, len) };
-    crate::boot::debug_print("user: ");
+    // Every line a program writes is stamped with the machine's own clock, so
+    // a program's own timing cannot be the only evidence of what it cost: the
+    // kernel knows when the line arrived, in ticks.
+    crate::boot::debug_print("user [");
+    // Raw TSC ticks: the kernel's own reading of when the line arrived. The
+    // calibration turns them into milliseconds, and the log keeps them exact.
+    let millis = crate::boot::rdtsc();
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut value = millis;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while value > 0 {
+        digits[count] = b'0' + (value % 10) as u8;
+        value /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        crate::boot::debug_byte(digits[count]);
+    }
+    crate::boot::debug_print("] ");
     for byte in bytes {
         crate::boot::debug_byte(*byte);
     }

@@ -525,6 +525,32 @@ pub fn map_user_page(
     writable: bool,
     executable: bool,
 ) -> Result<(), &'static str> {
+    map_user_page_quiet(virt, physical, writable, executable)?;
+    flush_translations();
+    Ok(())
+}
+
+/// Drops every cached translation. One call after a batch of mappings instead
+/// of one per page: a space of a thousand pages was a thousand CR3 reloads,
+/// and on this machine that was most of the time it took to start a program.
+pub fn flush_translations() {
+    // SAFETY: reloading CR3 with its own value changes no mapping; it only
+    // invalidates the cached translations, which is the point.
+    unsafe {
+        let mut cr3: u64;
+        ::core::arch::asm!("mov {}, cr3", out(reg) cr3);
+        ::core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+}
+
+/// A user page mapped without dropping the translations afterwards. The caller
+/// must call `flush_translations` once before anything uses the new mappings.
+pub fn map_user_page_quiet(
+    virt: usize,
+    physical: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
     let offset = unsafe { DIRECT_MAP };
     if offset == 0 {
         return Err("memory: the direct map is not set up");
@@ -541,13 +567,6 @@ pub fn map_user_page(
         flags |= NX;
     }
     set_slot(pt, offset, (virt >> 12) & 511, physical as u64 | flags);
-    // SAFETY: the mapping is new; flushing everything is simpler than tracking
-    // one translation.
-    unsafe {
-        let mut cr3: u64;
-        ::core::arch::asm!("mov {}, cr3", out(reg) cr3);
-        ::core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
-    }
     Ok(())
 }
 
