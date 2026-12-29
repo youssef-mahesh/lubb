@@ -1,9 +1,9 @@
-# The tighter material: the numbers, what applies, and the work left
+# The material: four values, and the one the desktop ships
 
-Written 29 Dec 2026, after the Apple edge measurement in
-`apple-glass-edge.md`. Nothing here is built yet.
+Written 29 Dec 2026, after the Apple edge measurement in `apple-glass-edge.md`.
+This file started as a plan and is now the record of what was built.
 
-## The numbers, in the units the framebuffer actually has
+## The capture's numbers, and what of them exists at 1x
 
 The capture gives three lengths in points, at 3x. Our framebuffer is 1x, so one
 point is one pixel, and two of the three are smaller than a pixel.
@@ -15,67 +15,88 @@ point is one pixel, and two of the three are smaller than a pixel.
 | frost sigma | 0.69 pt | 0.69 px | no: sub-pixel |
 | displacement at the rim, bounded | under 18.7 pt | under 18.7 px | yes |
 
-So the tight variant cannot be Apple's material at 1x, it can only be the
-nearest thing that exists there: a one pixel rim, a one pixel unfrosted band, a
-frost of sigma one pixel, and a displacement inside 18.7 px. That is the honest
-translation and the report has to say so rather than quote 0.7 px as if it were
-drawable.
+The tight material is the nearest representable version of those: the frost
+drops both Gaussian passes so only the 4x4 downsample's own box is left, a
+Gaussian of sigma 1.12 px, and the displacement clamps at 18 px.
 
-Two of the three move a token: `BEVEL_RAMP` is 4 today and would be 1,
-`BLUR_ORDER` is 16 at `DOWNSAMPLE` 4 (sigma 8 px) and sigma 1 px at the same
-downsample is an order of 0.25, which the kernel cannot express because a
-binomial of order n has sigma sqrt(n/4). A sigma of 1 px at a downsample of 4
-therefore means `DOWNSAMPLE` 1 and `BLUR_ORDER` 4, which is a different code
-path and a cost the glass does not pay today. That is the real shape of the
-work and it is why this is a variant and not a token edit.
+**The tight material is not Apple's material and must never be described as it.**
+Apple's material at our resolution would be one pixel of rim, one pixel of band
+and one pixel of blur, which is a tint rather than a sheet of glass.
 
-The displacement is the easy one: `push` from 60 to 18 px with `band` from 20 to
-the 18.7 px the capture bounds, which changes nothing structural.
+## The four materials
 
-## What the capture does not license at panel size
+| name | base Gaussian | frost cloud | sigma on screen | displacement |
+| --- | --- | --- | --- | --- |
+| `Current` | order 16 | yes | about 8 px, then the cloud over it | 60 px |
+| `Mid3` | order 2 | no | 3.04 px | 60 px |
+| `Mid4` | order 4 | no | 4.15 px | 60 px |
+| `Tight` | none | no | 1.12 px, the downsample's own box | 18 px |
 
-The measurement is of a 48 pt control. Three reasons a 300 px panel may
-legitimately differ, and each has to be stated rather than assumed:
+Measured on the same frame, with nine lines of Mono13 drawn into the backplate
+behind the main panel, through the face: a nine-pixel high-pass, and one line's
+p95 minus p5.
 
-1. **The rim scales with the element or it does not, and this capture cannot
-   say.** Our own code takes the band as `min(h/4, 20)`, so it scales and then
-   clamps; Apple's clamp is unknown. A 1 pt rim on a 700 px panel is one pixel
-   of light on a very long edge, and that is a different object from a 1 pt rim
-   on a pill.
-2. **A panel's frost has a job a control's does not.** The guide's G19 says the
-   panel is meant to destroy detail at 20 to 70 px, because a panel that
-   preserves structure is a panel whose blur is not working. Sigma 0.69 pt keeps
-   that structure. If the tight material is applied to a panel unchanged, G19
-   is contradicted by construction, and the report has to say which rule wins
-   rather than let both stand.
-3. **The capture's frost was measured over a photo at 3x.** Our panels sit over
-   a scene whose own detail is finer than a photo's, so the same sigma removes
-   more of it, not less.
+| material | detail through the face | line swing | reads as |
+| --- | --- | --- | --- |
+| `Current` | 0.54 | 18.0 | nothing: text behind a panel is erased |
+| `Mid4` | 4.12 | 45.9 | bands |
+| `Mid3` | 7.58 | 63.7 | bands, with more of the word shape left |
+| `Tight` | 21.27 | 126.4 | words |
+| sharp text outside the glass | 28.53 | 128.5 | - |
 
-## The work, in order
+Every margin and gutter is byte identical across all four, which is what makes
+the difference attributable to the glass.
 
-1. **Fix the gallery.** It does not compile at HEAD and it did not before this
-   session. The three deltas, from the compiler:
-   - `kit::compositor` moved: `Compositor`, `Damage` and `Cursor` are in
-     `desktop::compositor` now.
-   - `GlassBuffers` has `wide_a` and `wide_b` where the gallery passes `scratch`,
-     in two places, `desktop()` and `desktop_timing()`.
-   - `Glass::rebuild` takes five arguments now: `screen`, `shape`, `tint`,
-     `bevel`, `light`, where the gallery passes four.
-   Then `cargo run -p lubb-gallery --bin gallery --target x86_64-unknown-linux-gnu`
-   renders `gallery/desktop-<backdrop>.png` for each backdrop name.
-2. **The material as a value**, the way the backdrop now is: a `Material` enum in
-   the glass crate with the current numbers as one variant and the tight numbers
-   as the other, chosen at runtime, current as the default. Not a token edit,
-   because the frost's order and the downsample change with it.
-3. **The frames.** The same desktop both ways at 1280x800, plus one 4x crop of
-   the same corner in each, cropped to the same pixel rectangle so the rim and
-   the frost are compared directly rather than by eye across two images.
+## What ships
 
-## The trap this session already hit
+**`Mid4`, and it is our choice rather than a copy of Apple's number.** It is the
+value where text behind a panel reads as horizontal bands rather than as words,
+picked by eye on the full frame at 1:1 with the measurement recorded above. The
+other three stay behind `--material=` in the gallery for comparison.
+
+## The rim
+
+`Shape::rim` takes its width as an argument rather than reading `RIM_WIDTH`, and
+the glass keeps it in a static with a setter, so one frame can be rendered with a
+3 px rim and a 1 px one. One call site covers every surface: a panel and a window
+both come through `Glass::rebuild`.
+
+Mid4 both times, rim the only variable, across the main panel's left edge at row
+400 and the top edge at column 600:
+
+| | x=112 | x=113 | x=114 | x=115 (face) |
+| --- | --- | --- | --- | --- |
+| 3 px | 50.23 | 44.95 | 40.39 | 22.26 |
+| 1 px | 44.95 | 20.19 | 21.12 | 22.05 |
+
+| | y=24 | y=25 | y=26 |
+| --- | --- | --- | --- |
+| 3 px | 14.07 | 14.99 | 15.28 |
+| 1 px | 14.99 | 10.64 | 11.64 |
+
+31,429 pixels of 1,024,000 change, by up to 113 levels a channel.
+
+At 1 px the rim stops being a rim and becomes a single pixel, but the panel does
+not lose its boundary: that pixel sits 21 levels above the scene on the lit edge,
+and the face itself differs from the scene behind it. The top edge is weak at
+both widths, 14.99 against a scene of 11.43, because the light is behind that
+edge rather than on it; that is the light's geometry and not the width.
+
+**Three pixels is what the desktop ships.** The 3 px ramp is the only one that
+reads as a lit edge rather than as a drawn line: at 4x the 3 px corner has a
+gradient into the face and the 1 px corner is a bright pixel with a dark one
+behind it, which reads as a stroke.
+
+## The trap this session hit
 
 `cargo test --workspace` builds examples, and an example in `crates/glass` that
 compiles under `cargo build -p lubb-glass --example` fails under the workspace
-build with "cannot find function" against the crate it imports. Whatever the
-cause, it is reproducible, so keep host renderers out of `examples/` until it is
-understood; `tools/measure/backdrop_render.rs` is there for that reason.
+build with "cannot find function" against the crate it imports. It is
+reproducible, so keep host renderers out of `examples/` until it is understood;
+`tools/measure/backdrop_render.rs` is there for that reason.
+
+## Still open
+
+The unfrosted band has no counterpart: a panel's bevel samples the frosted copy,
+so the band is frosted by construction, and making it unfrosted is a second
+sample path rather than a number. Nothing in the material sets it.
