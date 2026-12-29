@@ -220,6 +220,32 @@ impl FrameAllocator {
         Some(frame)
     }
 
+    /// Allocates `count` frames that are physically consecutive, or nothing.
+    ///
+    /// The free list is a chain through the frames themselves, so a run can
+    /// only be found by taking frames and checking: the list is ordered by
+    /// address only because boot pushes it in order. Frames taken on the way
+    /// to a failure are not returned; a boot-time caller asks once, and a
+    /// silent partial run would be worse than a few leaked frames.
+    pub fn alloc_run(&mut self, count: usize) -> Option<Frame> {
+        if count == 0 {
+            return None;
+        }
+        let first = self.alloc()?;
+        let mut expected = first.addr() + crate::PAGE_SIZE;
+        for _ in 1..count {
+            let next = match self.alloc() {
+                Some(frame) => frame,
+                None => return None,
+            };
+            if next.addr() != expected {
+                return None;
+            }
+            expected += crate::PAGE_SIZE;
+        }
+        Some(first)
+    }
+
     /// Return a frame to the free list.
     ///
     /// # Safety

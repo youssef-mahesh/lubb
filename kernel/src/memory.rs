@@ -588,6 +588,18 @@ fn ensure_table_user(parent: usize, index: usize, offset: usize) -> Result<usize
     Ok(frame)
 }
 
+/// A run of physically consecutive frames, for something that will be read or
+/// written in a line - a surface, a buffer. Zeroed.
+pub fn user_frames_contiguous(count: usize) -> Result<usize, &'static str> {
+    let frames = unsafe { allocator() };
+    let first = frames.alloc_run(count).ok_or("memory: no consecutive run of frames")?;
+    let offset = unsafe { DIRECT_MAP };
+    for index in 0..count {
+        zero_frame(first.addr() + index * 4096, offset);
+    }
+    Ok(first.addr())
+}
+
 /// A fresh frame for a user page, zeroed.
 pub fn user_frame() -> Result<usize, &'static str> {
     let frame = alloc_frame()?;
