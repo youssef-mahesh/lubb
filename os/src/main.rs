@@ -824,9 +824,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // re-pointed at it, so interrupts stay closed across both.
     unsafe { ::core::arch::asm!("cli", options(nomem, nostack)) };
     kernel::arch::gdt::init(stack_top);
-    let user_code = 0x40_0000usize;
-    let user_stack = 0x41_0000usize;
-    if let Err(error) = kernel::syscall::init((user_code, 0x42_0000)) {
+    // High enough that the top-level entry is one the kernel leaves empty, so
+    // the tables these pages go in belong to this space and not to the kernel.
+    let user_code = 0x0000_0080_0000_0000usize;
+    let user_stack = 0x0000_0080_0010_0000usize;
+    let data_page = 0x0000_0080_0000_2000u64;
+    if let Err(error) = kernel::syscall::init((user_code, user_code + 0x2000)) {
         boot::debug_print(error);
         boot::debug_print("\n");
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
@@ -834,17 +837,17 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let mut code = [0u8; 4096];
     let mut at = 0usize;
     let message = b"hello from ring 3\n";
-    syscall_call(60, (user_code + 0x800) as u64, message.len() as u64, 0x40_2000, &mut code, &mut at);
-    syscall_call(60, 0x90_0000, 16, 0x40_2008, &mut code, &mut at);
-    syscall_call(60, 0xFFFF_8000_0000_0000, 16, 0x40_2010, &mut code, &mut at);
-    syscall_call(999, 0, 0, 0x40_2018, &mut code, &mut at);
+    syscall_call(60, (user_code + 0x800) as u64, message.len() as u64, data_page, &mut code, &mut at);
+    syscall_call(60, 0x90_0000, 16, data_page + 8, &mut code, &mut at);
+    syscall_call(60, 0xFFFF_8000_0000_0000, 16, data_page + 16, &mut code, &mut at);
+    syscall_call(999, 0, 0, data_page + 24, &mut code, &mut at);
     // The IPC primitive from ring 3, with a handle this thread does not hold:
     // it must come back as EBADF rather than ENOSYS, which is the proof that
     // the call reached the kernel's endpoint table and was refused there.
-    syscall_call(21, 1, 0x1234, 0x40_2028, &mut code, &mut at);
+    syscall_call(21, 1, 0x1234, data_page + 32, &mut code, &mut at);
     emit(&[0x48, 0xC7, 0xC1], &(3_000_000u32).to_le_bytes(), &mut code, &mut at);
     emit(&[0x48, 0xFF, 0xC9, 0x75, 0xFB], &[], &mut code, &mut at);
-    syscall_call(0, 0, 0, 0x40_2020, &mut code, &mut at);
+    syscall_call(0, 0, 0, data_page + 40, &mut code, &mut at);
     emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
     code[0x800..0x800 + message.len()].copy_from_slice(message);
 
@@ -852,11 +855,18 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let data_frame = kernel::memory::user_frame().expect("a frame for the data");
     let stack_frame = kernel::memory::user_frame().expect("a frame for the stack");
     kernel::memory::fill_frame(code_frame, &code);
+    // The program gets a space of its own: a root carrying the kernel's entries
+    // and nothing else, and its three pages mapped into that root rather than
+    // into the kernel's. The switch happens before the mapping, so the tables
+    // these pages go in are the space's, not the kernel's.
+    let space = kernel::memory::build_kernel_space().expect("a space for the program");
+    kernel::memory::switch_to_root(space);
+    kernel::memory::print_line("user: its own space is root ", space, "");
     if let Err(error) = kernel::memory::map_user_page(user_code, code_frame, false, true) {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
-    if let Err(error) = kernel::memory::map_user_page(0x40_2000, data_frame, true, false) {
+    if let Err(error) = kernel::memory::map_user_page(data_page as usize, data_frame, true, false) {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
@@ -864,10 +874,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
-    boot::debug_print("user: about to enter ring 3\n");
+    boot::debug_print("user: about to enter ring 3, in its own space\n");
     // SAFETY: both pages are mapped for ring 3 and the GDT and TSS are loaded.
     unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
-    boot::debug_print("user: returned to the kernel\n");
+    kernel::memory::restore_root();
+    boot::debug_print("user: returned to the kernel, back on its root\n");
     let results = kernel::memory::read_frame(data_frame, 0, 48);
     for (slot, chunk) in results.chunks(8).enumerate() {
         let mut value = 0u64;

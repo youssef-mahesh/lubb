@@ -624,6 +624,27 @@ pub fn build_second_space(virt: usize) -> Result<usize, &'static str> {
     Ok(root)
 }
 
+/// A fresh root that carries the kernel's own entries and nothing else: the
+/// starting point for a process's space, before the process's own pages are
+/// mapped into it. Mappings added afterwards go into tables this root owns,
+/// because an entry the kernel never had is absent here too.
+pub fn build_kernel_space() -> Result<usize, &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    let live = current_root().addr();
+    let frames = unsafe { allocator() };
+    let root = frames.alloc().ok_or("space: no frame for a root")?.addr();
+    zero_frame(root, offset);
+    // SAFETY: both roots are one frame and the direct map reaches both.
+    unsafe {
+        let source = (offset + live) as *const u64;
+        let target = (offset + root) as *mut u64;
+        for index in 0..512 {
+            target.add(index).write(source.add(index).read());
+        }
+    }
+    Ok(root)
+}
+
 /// Builds a second root the way a process's space is built: the kernel's own
 /// entries, copied, plus one page of the process's own at a user address the
 /// kernel does not map. Returns the root and the address.

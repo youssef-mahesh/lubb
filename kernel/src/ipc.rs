@@ -453,9 +453,17 @@ impl Memory for System {
             _ => 1,
         };
         if let Some(process) = self.ipc.process_of_mut(me) {
+            // A space is measured in pages, so the range is recorded from the
+            // page the object starts in. The address handed back is the object's
+            // own, which is not necessarily the page's: the kernel stack is not
+            // page aligned and never was.
+            let page = abi::space::PAGE as usize;
+            let aligned = base & !(page - 1);
+            let covered = (base - aligned) + pages * page;
+            let pages = covered.div_ceil(page);
             process
                 .space
-                .map(base as u64, pages, index, access)
+                .map(aligned as u64, pages, index, access)
                 .map_err(|_| IpcError::NoRoom)?;
         }
         Ok(base)
