@@ -89,6 +89,13 @@ impl Registers {
     /// A 64-bit register: an address, written in one go so the controller never
     /// sees half of one. Every 64-bit register this driver touches is 8-byte
     /// aligned, which the specification requires.
+    /// The window's own address, for the places that keep a pointer to a
+    /// register rather than an offset: a stored offset used as an address is a
+    /// write to the bottom of memory, which is what a page fault at 0x2004 is.
+    fn window(&self) -> usize {
+        self.base as usize
+    }
+
     fn write64(&self, offset: usize, value: u64) {
         // SAFETY: as above, and the offset is 8-byte aligned by construction.
         unsafe { core::ptr::write_volatile(self.base.add(offset) as *mut u64, value) }
@@ -867,8 +874,11 @@ fn configure_endpoint(registers: &Registers, doorbell_array: usize, rings: &mut 
         endpoint_cycle: 1,
         report,
         slot,
-        doorbell: doorbell_array + 4 * slot as usize,
-        erdp: runtime + ERDP,
+        // Both of these are kept as absolute addresses, into the window the
+        // kernel mapped: the offsets the capability registers report are
+        // offsets from the start of the block, not addresses.
+        doorbell: registers.window() + doorbell_array + 4 * slot as usize,
+        erdp: registers.window() + runtime + ERDP,
         held: 0,
     };
     // SAFETY: written once, before the interrupt handler runs, and read from
@@ -934,7 +944,20 @@ fn arm() {
 
 /// Called from the timer interrupt: takes any report the keyboard has sent,
 /// feeds it into the same key ring the 8042 feeds, and arms the next transfer.
+static CALLS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+
 pub fn poll() {
+    let calls = CALLS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    if calls == 1000 {
+        let (events, reports) = events();
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: poll running, events ")
+            .push_u64(events)
+            .push_str(", reports ")
+            .push_u64(reports)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
     // SAFETY: single core; the handler and the frame loop never run at once.
     let keyboard = unsafe { (*core::ptr::addr_of_mut!(KEYBOARD)).as_mut() };
     let Some(keyboard) = keyboard else {
@@ -957,6 +980,13 @@ pub fn poll() {
         keyboard.event_cycle ^= 1;
     }
     let kind = (control >> 10) & 0x3f;
+    let mut seen = abi::fmt::Buf::new();
+    seen.push_str("usb: event kind ")
+        .push_u64(kind as u64)
+        .push_str(", code ")
+        .push_u64(((status >> 24) & 0xff) as u64)
+        .push_str("\n");
+    line(seen.as_str().as_bytes());
     if kind == TRB_TRANSFER_EVENT {
         let code = (status >> 24) & 0xff;
         if code == 1 {
