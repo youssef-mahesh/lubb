@@ -135,6 +135,13 @@ fn run_image(bytes: &[u8]) {
         }
         kernel::memory::fill_frame(stats_frame, &bytes);
     }
+    // The same page, from the kernel's side: the interrupt rewrites the live
+    // slots through the direct map, and the program keeps its read-only view.
+    kernel::machine::publish(kernel::memory::direct(stats_frame) as usize);
+    // SAFETY: written once before any program runs, read by the updater.
+    unsafe {
+        kernel::machine::set_clock(CLOCK_TICKS_PER_MILLISECOND, CLOCK_ENTRY_TICKS);
+    }
     if let Err(error) = kernel::memory::map_user_page(0x0000_0000_7000_0000, stats_frame, false, false) {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }

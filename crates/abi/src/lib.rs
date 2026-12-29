@@ -10,6 +10,7 @@
 pub mod color;
 pub mod service;
 pub mod ipc;
+pub mod machine;
 pub mod memory;
 pub mod space;
 pub mod surface;

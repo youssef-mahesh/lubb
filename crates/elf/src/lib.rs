@@ -27,7 +27,12 @@ pub const MAX_SEGMENTS: usize = 8;
 /// kilobytes a program that prints a line needs, and a stack that is too small
 /// does not fail politely: it walks into the page below and the fault says a
 /// null pointer.
-pub const STACK_SIZE: u64 = 512 * 1024;
+/// A program that draws a desktop keeps its buffers, its glass, its windows and
+/// its frame loop's own state on this stack. It was 512 KiB until the loop
+/// arrived; the frame that draws needs four times that, and a stack that is too
+/// small fails as a panic or a fault somewhere unrelated rather than as
+/// anything that names the stack.
+pub const STACK_SIZE: u64 = 4 * 1024 * 1024;
 pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 
 /// Why an image was refused. Every variant is a thing a malformed file can do.

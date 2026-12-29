@@ -108,7 +108,13 @@ pub fn dispatch(vector: u8) {
     // taking its timer, which is what keeps every other thread alive.
     if vector == TIMER_VECTOR {
         let so_far = TOTAL.load(Ordering::Relaxed);
-        if so_far % 2_000 == 0 {
+        // The machine page is rewritten here rather than by any thread: while a
+        // program owns the frame loop, no kernel thread runs between its turns,
+        // and the interrupt is the only thing that is always true.
+        if so_far % 8 == 0 {
+            crate::machine::update();
+        }
+        if so_far % 20_000 == 0 {
             crate::memory::print_line("tick: interrupts so far ", so_far as usize, "");
         }
     }

@@ -18,6 +18,7 @@ pub mod fault;
 pub mod fpu;
 pub mod heap;
 pub mod ipc;
+pub mod machine;
 pub mod memory;
 pub mod syscall;
 pub mod thread;

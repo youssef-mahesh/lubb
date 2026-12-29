@@ -274,3 +274,33 @@ memory, boot and uptime figures are zero or unknown, because the clock, the
 counters and the input are not wired into it yet. The counters page it reads is
 a snapshot the loader wrote at load time, not a live view - that is one of the
 things the next step fixes.
+
+## The machine page: what the machine tells a program, and how
+
+A program in its own space has no clock it trusts, no counter it can read and
+no way to see the mouse. The machine page at 0x70000000 is how the kernel
+answers, and the direction of the sharing is the point: the kernel writes it
+through its own map, the program maps it read-only. A page both sides can write
+is not a channel between them, it is a race with no owner, and the day it goes
+wrong neither side can say who wrote the number.
+
+The slots are named once, in `abi::machine`, so the two sides cannot disagree
+about what is in slot 7. Two kinds of fact live there and they are not the same
+kind:
+
+- **Load-time facts**, written once before the program runs: the screen's
+  width, height, stride and channel order, and where the program's arena is.
+  They cannot change while the program runs, so a snapshot is the truth.
+- **Live facts**, rewritten from the timer interrupt: the interrupt counters,
+  the memory figures, the uptime, the time of day and the pointer's position
+  and buttons.
+
+The interrupt rewrites them rather than a thread, because while a program owns
+the frame loop no kernel thread runs between its turns: the interrupt is the
+only thing that is always true. The last slot is a heartbeat, so a program can
+tell a page that is being kept current from one the loader filled and left.
+
+Measured: the program's own log shows the count moving while it loops -
+`frame loop alive, turns 12600000, interrupts 16928` and then
+`turns 12800000, interrupts 17088`. Before the page was live, the same line
+read 3882 for every turn, which is what a snapshot looks like.
