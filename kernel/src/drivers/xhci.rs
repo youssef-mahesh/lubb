@@ -522,6 +522,21 @@ struct Device {
     buffer: usize,
 }
 
+/// Writes back and invalidates the cache lines covering a frame, so a device
+/// and the CPU agree about what is in memory.
+fn flush_lines(physical: usize, length: usize) {
+    let base = crate::memory::direct(physical) as usize;
+    let mut at = base;
+    while at < base + length {
+        // SAFETY: clflush only writes back and invalidates one line of a frame
+        // the kernel owns.
+        unsafe { ::core::arch::asm!("clflush [{}]", in(reg) at, options(nostack)) };
+        at += 64;
+    }
+    // SAFETY: a fence is not privileged and orders the flushes.
+    unsafe { ::core::arch::asm!("mfence", options(nostack)) };
+}
+
 fn write32(physical: usize, offset: usize, value: u32) {
     // SAFETY: the frame is the kernel's, zeroed, and the direct map reaches it.
     unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u32, value) }
@@ -624,6 +639,21 @@ fn describe_device(
             return;
         }
     };
+    // The buffer is the device's to write and the CPU's to read, so the CPU's
+    // cache has to be out of the way at both ends: its lines are flushed before
+    // the transfer, so nothing dirty can be written back over what the device
+    // puts there, and the bytes are read back through a window mapped with the
+    // cache off, so the read sees memory and not a stale line. This is why the
+    // first attempt read eighteen zeros: the transfer succeeded and the CPU was
+    // reading its own copy of the zeros it had just written.
+    flush_lines(buffer, 4096);
+    let window = match crate::memory::map_mmio(buffer, 1) {
+        Ok(window) => window,
+        Err(_) => {
+            line(b"xhci: DEFECT, the descriptor buffer could not be mapped\n");
+            return;
+        }
+    };
 
     // GET_DESCRIPTOR(device, 0, 18): a setup stage, a data stage the device
     // writes into, and a status stage that says the transfer is over.
@@ -640,10 +670,20 @@ fn describe_device(
             *cycle ^= 1;
         }
     };
-    let setup = 0x80u64 | (6 << 8) | (0x0100 << 16);
+    // The eight bytes of the setup packet live in the TRB's parameter: the
+    // first four in its low half, wIndex and wLength in its high half. Getting
+    // the high half wrong means wLength is zero, and a device asked for zero
+    // bytes sends zero bytes and the controller reports a successful transfer
+    // of nothing - which is exactly what the first attempt did.
+    // wIndex is the low half of the second dword and wLength its high half, so
+    // the length is shifted 48 bits into the parameter, not 32. At 32 it lands
+    // in wIndex and the device is asked for zero bytes, which it answers
+    // promptly and correctly with nothing.
+    let setup = 0x80u64 | (6 << 8) | (0x0100 << 16) | (18u64 << 48);
     push(setup, 8, TRB_SETUP_STAGE << 10 | (1 << 6), &mut index, &mut cycle);
     push(buffer as u64, 18, (TRB_DATA_STAGE << 10) | (1 << 16), &mut index, &mut cycle);
-    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5) | (1 << 16), &mut index, &mut cycle);
+    // A control IN transfer's status stage goes the other way: direction zero.
+    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5), &mut index, &mut cycle);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // Doorbell for this slot, endpoint one: endpoint zero is target one.
     registers.write(doorbell_array + 4 * slot as usize, 1);
@@ -657,7 +697,9 @@ fn describe_device(
                 let mut text = abi::fmt::Buf::new();
                 text.push_str("xhci: transfer event, code ")
                     .push_u64(code as u64)
-                    .push_str("\n");
+                    .push_str(", ")
+                    .push_u64((status & 0xffffff) as u64)
+                    .push_str(" bytes left\n");
                 line(text.as_str().as_bytes());
                 done = code == 1;
                 break;
@@ -672,8 +714,30 @@ fn describe_device(
     // The descriptor, read through the direct map: the device wrote it there.
     let mut bytes = [0u8; 18];
     for (offset, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: the window maps the buffer's frame with the cache off.
+        *byte = unsafe { core::ptr::read_volatile((window + offset) as *const u8) };
+    }
+    // Both readings, side by side: the uncached window the driver trusts, and
+    // the cached direct map, so a disagreement says which way the staleness
+    // runs instead of leaving it to guesswork.
+    let mut cached = [0u8; 18];
+    for (offset, byte) in cached.iter_mut().enumerate() {
         *byte = unsafe { core::ptr::read_volatile(crate::memory::direct(buffer + offset)) };
     }
+    let mut probe = abi::fmt::Buf::new();
+    probe
+        .push_str("usb: buffer ")
+        .push_hex(buffer as u64)
+        .push_str(" uncached ")
+        .push_hex(bytes[0] as u64)
+        .push_str(" ")
+        .push_hex(bytes[1] as u64)
+        .push_str(" cached ")
+        .push_hex(cached[0] as u64)
+        .push_str(" ")
+        .push_hex(cached[1] as u64)
+        .push_str("\n");
+    line(probe.as_str().as_bytes());
     let vendor = (bytes[9] as u64) << 8 | bytes[8] as u64;
     let product = (bytes[11] as u64) << 8 | bytes[10] as u64;
     let usb = (bytes[3] as u64) << 8 | bytes[2] as u64;
