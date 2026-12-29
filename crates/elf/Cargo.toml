@@ -1,0 +1,10 @@
+[package]
+name = "lubb-elf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reading an ELF image: the bytes a program arrives as."
+
+[lib]
+name = "elf"
+path = "src/lib.rs"
