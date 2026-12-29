@@ -31,6 +31,13 @@ const STS_HALTED: u32 = 1 << 0;
 /// PORTSC: a device is present, the port is enabled, its link state and speed.
 const PORT_CONNECTED: u32 = 1 << 0;
 const PORT_ENABLED: u32 = 1 << 1;
+/// PORTSC bit 4: reset the port. Bit 21: the reset finished (write one to
+/// clear).
+const PORT_RESET: u32 = 1 << 4;
+const PORT_CHANGE_RESET: u32 = 1 << 21;
+/// The bits of PORTSC a driver may write. The status bits are read only, and
+/// the change bits are write-one-to-clear, so they go back as zero.
+const PORT_WRITE_KEEP: u32 = (0x7ff << 16) | (1 << 9) | (0xf << 5) | PORT_RESET;
 
 /// A mapped register block. Every access is a volatile 32-bit access at the
 /// register's own width: a device register read at the wrong width does not
@@ -57,16 +64,28 @@ fn line(bytes: &[u8]) {
     debug_print(unsafe { core::str::from_utf8_unchecked(bytes) });
 }
 
-/// Resets the controller and walks its ports.
-pub fn probe(bar: u64) {
+/// What the controller turned out to have, for the boot block.
+pub struct Summary {
+    pub ports: u32,
+    pub devices: u32,
+    pub enabled: u32,
+}
+
+/// Resets the controller, walks its ports and enables the ones with a device.
+pub fn probe(bar: u64) -> Summary {
+    let nothing = Summary {
+        ports: 0,
+        devices: 0,
+        enabled: 0,
+    };
     if bar == 0 {
-        return;
+        return nothing;
     }
     let window = match crate::memory::map_mmio(bar as usize, 1) {
         Ok(window) => window,
         Err(_) => {
             line(b"xhci: DEFECT, the register block could not be mapped\n");
-            return;
+            return nothing;
         }
     };
     let registers = Registers {
@@ -151,6 +170,48 @@ pub fn probe(bar: u64) {
         }
     }
 
+    // Reset every port that has a device and is not enabled. This is what
+    // moves a port out of polling and into enabled, and it is the step before a
+    // slot can be addressed. The reset is done when the port says so - the
+    // change bit or the enabled bit - not when the write returns.
+    let mut enabled_ports = 0u32;
+    for index in 0..ports {
+        let offset = caplength + PORT_BASE + index * PORT_STRIDE;
+        let port = registers.read(offset);
+        if port & PORT_CONNECTED == 0 || port & PORT_ENABLED != 0 {
+            continue;
+        }
+        registers.write(offset, (port & PORT_WRITE_KEEP) | PORT_RESET);
+        let mut polls = 0u32;
+        let mut state = 0u32;
+        while polls < 200_000 {
+            state = registers.read(offset);
+            if state & PORT_CHANGE_RESET != 0 || state & PORT_ENABLED != 0 {
+                break;
+            }
+            polls += 1;
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("xhci: port ")
+            .push_u64(index as u64 + 1)
+            .push_str(" reset after ")
+            .push_u64(polls as u64)
+            .push_str(" polls, ");
+        if state & PORT_ENABLED != 0 {
+            text.push_str("enabled, speed ")
+                .push_u64(((state >> 10) & 0xf) as u64);
+        } else {
+            text.push_str("not enabled, portsc ")
+                .push_hex(state as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+        // Clear the change bit, or the next read thinks the port just changed.
+        if state & PORT_CHANGE_RESET != 0 {
+            registers.write(offset, (state & PORT_WRITE_KEEP) | PORT_CHANGE_RESET);
+        }
+    }
+
     let mut connected = 0u32;
     for index in 0..ports {
         // The port register sets live in the operational block, which begins
@@ -170,6 +231,7 @@ pub fn probe(bar: u64) {
             connected += 1;
             text.push_str("device");
             if port & PORT_ENABLED != 0 {
+                enabled_ports += 1;
                 text.push_str(", enabled");
             }
             text.push_str(", speed ")
@@ -189,4 +251,9 @@ pub fn probe(bar: u64) {
         .push_u64(ports as u64)
         .push_str(" ports have a device\n");
     line(text.as_str().as_bytes());
+    Summary {
+        ports: ports as u32,
+        devices: connected,
+        enabled: enabled_ports,
+    }
 }

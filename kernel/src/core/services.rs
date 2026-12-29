@@ -138,6 +138,11 @@ impl Services {
             // returns, and the length is its own.
             unsafe { core::str::from_utf8_unchecked(&line[..length]) },
         );
+        let mut usb = crate::drivers::xhci::Summary {
+            ports: 0,
+            devices: 0,
+            enabled: 0,
+        };
         if platform.xhci {
             let (line, length) = crate::platform::describe_xhci(&platform);
             crate::boot::debug_print(
@@ -151,8 +156,70 @@ impl Services {
             );
             // The controller, reset and walked: the first step that says
             // whether this machine presents a device at all.
-            crate::drivers::xhci::probe(platform.xhci_bar);
+            usb = crate::drivers::xhci::probe(platform.xhci_bar);
         }
+        // The block: what machine this is and what the system did with it, in
+        // one place, in order, short enough to read top to bottom. Everything
+        // above it is the working; this is the answer, and it is what a person
+        // sending us one line from a machine that failed will send.
+        // One line at a time: the formatter has a fixed buffer, and a block
+        // built as one string silently truncated at the end of that buffer -
+        // which is how a boot log came out reading "machine: usinput:".
+        let mut first = abi::fmt::Buf::new();
+        first
+            .push_str("machine: screen ")
+            .push_u64(platform.screen_width as u64)
+            .push_str("x")
+            .push_u64(platform.screen_height as u64)
+            .push_str(", stride ")
+            .push_u64(platform.screen_stride as u64)
+            .push_str(", ")
+            .push_u64(platform.bytes_per_pixel as u64)
+            .push_str(" bytes a pixel\n");
+        crate::boot::debug_print(first.as_str());
+        let mut controllers = abi::fmt::Buf::new();
+        controllers.push_str("machine: ");
+        if platform.ps2 {
+            controllers.push_str("ps2 ");
+        }
+        if platform.xhci {
+            controllers.push_str("xhci ");
+        }
+        if platform.ahci {
+            controllers.push_str("ahci ");
+        }
+        if platform.nvme {
+            controllers.push_str("nvme ");
+        }
+        if platform.bits() == 0 {
+            controllers.push_str("no controller");
+        }
+        controllers.push_str("\n");
+        crate::boot::debug_print(controllers.as_str());
+        let mut input = abi::fmt::Buf::new();
+        input.push_str("machine: input ");
+        if platform.ps2 {
+            input.push_str("ps2 keyboard and mouse");
+        } else if platform.xhci {
+            input.push_str("usb only, no HID driver yet");
+        } else {
+            input.push_str("none");
+        }
+        input.push_str("\n");
+        crate::boot::debug_print(input.as_str());
+        if platform.xhci {
+            let mut usb_line = abi::fmt::Buf::new();
+            usb_line
+                .push_str("machine: usb ")
+                .push_u64(usb.ports as u64)
+                .push_str(" ports, ")
+                .push_u64(usb.devices as u64)
+                .push_str(" devices, ")
+                .push_u64(usb.enabled as u64)
+                .push_str(" enabled\n");
+            crate::boot::debug_print(usb_line.as_str());
+        }
+
         // And which input path that adds up to: one line, so the first thing
         // a log says on a machine nobody has booted is whether it was read.
         let (line, length) = crate::platform::describe_input(&platform);
