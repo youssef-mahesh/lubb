@@ -996,6 +996,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // through; the display server below is what a present goes to. A
         // process that was not granted it has no way to name these pixels.
         let base = screen.base() as u64;
+        // SAFETY: written once here, read once by the stranger thread below.
+        unsafe { SCREEN_BASE = base as usize };
         let framebuffer = system
             .create_object(&[base], abi::memory::Access::ReadWrite)
             .expect("the framebuffer object");
@@ -1010,6 +1012,17 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             framebuffer as usize,
             "",
         );
+        // And the address space knows it: the map put a range in this process's
+        // table, so the address names the framebuffer object afterwards.
+        match system.space_lookup(mapped) {
+            Some((object, access)) => {
+                kernel::memory::print_line("display: the space names object ", object, "");
+                if !access.may_write() {
+                    boot::debug_print("display: DEFECT, the framebuffer is read-only\n");
+                }
+            }
+            None => boot::debug_print("display: DEFECT, the mapped address names nothing\n"),
+        }
     }
     system.sched.run_until_alone();
     boot::debug_print("ipc: done, back on the boot thread\n");
@@ -1705,8 +1718,20 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     } else {
         boot::debug_print("stranger: no handle maps, its table is empty\n");
     }
+    // Its own address space is empty too, so the screen's address names nothing
+    // in it even when the address is the right one.
+    // SAFETY: written before this thread could run.
+    let screen_address = unsafe { SCREEN_BASE };
+    match system.space_lookup(screen_address) {
+        Some(_) => boot::debug_print("stranger: DEFECT, the screen's address names something\n"),
+        None => boot::debug_print("stranger: the screen's address names nothing in its space\n"),
+    }
     system.sched.finish()
 }
+
+/// The framebuffer's address, written once before the threads that ask about
+/// it can run.
+static mut SCREEN_BASE: usize = 0;
 
 /// The two questions the clock endpoint answers.
 const CLOCK_MILLIS: u64 = 0;

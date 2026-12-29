@@ -145,4 +145,9 @@ pub trait Memory {
     /// that stage 3 does not have to rewrite, and a kernel that has to accept
     /// it is a kernel that already knows which space it is answering for.
     fn map_object(&mut self, handle: Handle, space: usize) -> Result<usize, IpcError>;
+
+    /// What this thread's address space has at `address`: the object behind it
+    /// and the right to it, or nothing. An address outside every mapping names
+    /// nothing, which is the answer a process that was granted nothing gets.
+    fn space_lookup(&self, address: usize) -> Option<(usize, Access)>;
 }

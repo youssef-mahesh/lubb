@@ -19,6 +19,7 @@
 
 use abi::ipc::{Endpoints, Handle, HandleTable, IpcError, Reply};
 use abi::memory::{Access, Memory, MemoryObject};
+use abi::space::AddressSpace;
 use abi::thread::MAX_THREADS;
 
 use crate::thread::Scheduler;
@@ -57,6 +58,10 @@ enum Object {
 #[derive(Clone, Copy)]
 struct Process {
     handles: HandleTable,
+    /// What this process can name by address. The mechanism is the ABI's; this
+    /// is the kernel keeping one per process, which is what the page tables
+    /// will become a copy of.
+    space: AddressSpace,
 }
 
 pub struct Ipc {
@@ -79,6 +84,7 @@ impl Ipc {
         let mut processes = [None; MAX_PROCESSES];
         processes[0] = Some(Process {
             handles: HandleTable::new(),
+            space: AddressSpace::new(0),
         });
         Ipc {
             objects: [const { None }; MAX_OBJECTS],
@@ -161,6 +167,7 @@ impl Ipc {
             .ok_or(IpcError::NoRoom)?;
         self.processes[process] = Some(Process {
             handles: HandleTable::new(),
+            space: AddressSpace::new(process),
         });
         self.thread_process[thread] = process;
         Ok(process)
@@ -430,14 +437,33 @@ impl Memory for System {
         // purpose: a map with no space in its signature is the thing stage 3
         // would have to unpick.
         let _ = space;
-        match self.ipc.objects[index] {
-            Some(Object::Memory { object, .. }) => object
+        let (base, access) = match self.ipc.objects[index] {
+            Some(Object::Memory { object, access }) => object
                 .frames()
                 .first()
-                .map(|frame| *frame as usize)
-                .ok_or(IpcError::BadHandle),
-            _ => Err(IpcError::WrongType),
+                .map(|frame| (*frame as usize, access))
+                .ok_or(IpcError::BadHandle)?,
+            _ => return Err(IpcError::WrongType),
+        };
+        // The map is recorded in the caller's own space, which is what makes
+        // the address nameable afterwards and what a second process does not
+        // have. One page per frame named; a run of frames is stage 3's job.
+        let pages = match self.ipc.objects[index] {
+            Some(Object::Memory { object, .. }) => object.len().max(1),
+            _ => 1,
+        };
+        if let Some(process) = self.ipc.process_of_mut(me) {
+            process
+                .space
+                .map(base as u64, pages, index, access)
+                .map_err(|_| IpcError::NoRoom)?;
         }
+        Ok(base)
+    }
+
+    fn space_lookup(&self, address: usize) -> Option<(usize, Access)> {
+        let me = self.sched.current();
+        self.ipc.process_of(me)?.space.lookup(address as u64)
     }
 
     fn object_access(&self, handle: Handle) -> Result<Access, IpcError> {
