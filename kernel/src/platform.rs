@@ -27,6 +27,10 @@ pub struct Platform {
     pub ahci: bool,
     /// Where its register block is, and which function answered.
     pub ahci_bar: u64,
+    /// The first ethernet function found, and what it says it is.
+    pub net_at: (u8, u8, u8),
+    pub net_bar: u64,
+    pub net_id: u32,
     /// How many bytes the AHCI register block decodes, from its own bar mask.
     pub ahci_bar_size: u64,
     pub ahci_at: (u8, u8, u8),
@@ -64,6 +68,9 @@ static mut FOUND: Platform = Platform {
     ahci: false,
     nvme: false,
     ahci_bar: 0,
+        net_at: (0, 0, 0),
+        net_bar: 0,
+        net_id: 0,
         ahci_bar_size: 0,
     ahci_at: (0, 0, 0),
     xhci_bar: 0,
@@ -297,6 +304,9 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
         ahci: false,
         nvme: false,
         ahci_bar: 0,
+        net_at: (0, 0, 0),
+        net_bar: 0,
+        net_id: 0,
         ahci_bar_size: 0,
         ahci_at: (0, 0, 0),
         xhci_bar: 0,
@@ -340,6 +350,59 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                         }
                     }
                     (0x01, 0x08, 0x02) => platform.nvme = true,
+                    (0x02, _, _) => {
+                        // Base class only: the vendor and device id decide which
+                        // driver it is, and the subclass and prog-if on a real
+                        // card are not what this test is about.
+                        let id = config_read(bus, device, function, 0);
+                        let bar = base_address(bus, device, function);
+                        let mut said = abi::fmt::Buf::new();
+                        said.push_str("net: ")
+                            .push_u64(bus as u64)
+                            .push_str(":")
+                            .push_u64(device as u64)
+                            .push_str(".")
+                            .push_u64(function as u64)
+                            .push_str(" vendor ")
+                            .push_hex((id & 0xffff) as u64)
+                            .push_str(" device ")
+                            .push_hex((id >> 16) as u64)
+                            .push_str(" class ")
+                            .push_hex(class as u64)
+                            .push_str(" bar0 ")
+                            .push_hex(bar)
+                            .push_str("\n");
+                        line(said.as_str().as_bytes());
+                        if id & 0xffff == 0x8086 && bar != 0 {
+                            if let Ok(window) = crate::memory::map_mmio(bar as usize, 1) {
+                                // SAFETY: the card's registers, cache off.
+                                let low = unsafe {
+                                    core::ptr::read_volatile((window + 0x5400) as *const u32)
+                                };
+                                let high = unsafe {
+                                    core::ptr::read_volatile((window + 0x5404) as *const u32)
+                                };
+                                let mut mac = abi::fmt::Buf::new();
+                                mac.push_str("net: address ");
+                                for index in 0..6 {
+                                    let byte = if index < 4 {
+                                        (low >> (index * 8)) as u8
+                                    } else {
+                                        (high >> ((index - 4) * 8)) as u8
+                                    };
+                                    mac.push_hex(byte as u64);
+                                    if index != 5 {
+                                        mac.push_str(":");
+                                    }
+                                }
+                                mac.push_str("\n");
+                                line(mac.as_str().as_bytes());
+                            }
+                        }
+                        platform.net_at = (bus, device, function);
+                        platform.net_id = id;
+                        platform.net_bar = bar;
+                    }
                     _ => {}
                 }
             }
