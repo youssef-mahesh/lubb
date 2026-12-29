@@ -207,7 +207,9 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     let screen_base = unsafe { SCREEN_BASE };
     let (present, _, physical) = kernel::memory::probe(screen_base);
     if present {
-        for page in 0..SURFACE_PAGES {
+        // SAFETY: written once, in kernel_main, before any program is loaded.
+        let screen_pages = unsafe { SCREEN_PAGES };
+        for page in 0..screen_pages {
             if let Err(error) = kernel::memory::map_user_device_page(
                 SCREEN_AT + page * elf::PAGE as usize,
                 physical + page * elf::PAGE as usize,
@@ -325,6 +327,8 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             screen.format.blue.shift as u64 | (screen.format.blue.max as u64) << 8,
             screen.format.bytes_per_pixel as u64,
         ];
+        SCREEN_PAGES =
+            (screen.stride() * screen.height as usize + elf::PAGE as usize - 1) / elf::PAGE as usize;
     }
     // The design size is the program's business now: it asks the machine page
     // for the screen it was given. The kernel only needs to know the pixels are
@@ -1179,6 +1183,11 @@ static mut SCREEN_BASE: usize = 0;
 /// and blue the wrong way round, and this machine's order is not the one
 /// anyone would guess. Written once, before any program runs.
 static mut SCREEN_FORMAT: [u64; 7] = [0; 7];
+/// How many pages of the screen a program gets. The design size until the
+/// firmware says otherwise: a real screen is usually larger than 1280x800,
+/// and a mapping that stops at the design size faults the moment the program
+/// draws the last row of a wider screen.
+static mut SCREEN_PAGES: usize = SURFACE_PAGES;
 
 /// The two questions the clock endpoint answers.
 const CLOCK_MILLIS: u64 = 0;

@@ -388,8 +388,13 @@ pub fn take_over(handover: &Handover) -> Result<(), &'static str> {
         .ok_or("memory: the framebuffer is not mapped where the bootloader said")?;
     let frame_flags = (fb_entry & ((1u64 << fb_bits) - 1)) | (fb_entry & NX);
     let framebuffer_phys = (fb_entry & PHYS_MASK & !((1u64 << fb_bits) - 1)) as usize;
+    // The bytes the framebuffer occupies, measured the way the hardware
+    // measures it: the pitch a row, not the width times four. A row on a real
+    // screen is often padded, and a map that stops at width * height * 4
+    // leaves the bottom of a padded screen outside it - the last rows fault
+    // and the desktop dies on the one machine it was written for.
     let framebuffer_end =
-        framebuffer_phys + handover.framebuffer.width * handover.framebuffer.height * 4;
+        framebuffer_phys + handover.framebuffer.stride() * handover.framebuffer.height;
     let direct_flags = leaf_flags(offset, old_root, offset + 0x10_0000);
     let direct_slot = (handover.direct_map_base as usize >> 39) & 511;
 
