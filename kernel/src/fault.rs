@@ -417,6 +417,16 @@ pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
     crate::memory::print_line("fault: address ", address as usize, "");
     crate::memory::print_line("fault: rip ", frame.rip as usize, "");
     crate::memory::print_line("fault: stage ", stage, "");
+    // The last breadcrumb the running program left in its own memory. A
+    // program that faults cannot say where it was, and this is the one thing
+    // that survives a fault: a word it wrote before the one it did not.
+    {
+        let arena = crate::memory::probe(0x0000_0000_6000_0000);
+        if arena.0 {
+            let crumb = crate::memory::read_word(arena.2);
+            crate::memory::print_line("fault: last breadcrumb ", crumb as usize, "");
+        }
+    }
 
     unsafe {
         let format = PixelFormat {

@@ -647,6 +647,13 @@ pub fn fill_frame(frame: usize, bytes: &[u8]) {
     };
 }
 
+/// One word from a physical frame, through the direct map: how the kernel
+/// reads something a program left behind without sharing a mapping with it.
+pub fn read_word(physical: usize) -> u64 {
+    // SAFETY: the direct map reaches every frame the allocator handed out.
+    unsafe { ::core::ptr::read_volatile(direct(physical) as *const u64) }
+}
+
 /// Reads bytes back out of a frame, for a result the kernel wants to inspect.
 pub fn read_frame(frame: usize, at: usize, len: usize) -> &'static [u8] {
     let offset = unsafe { DIRECT_MAP };
