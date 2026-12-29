@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/abi", "crates/elf", "crates/scene", "crates/memory", "crates/tokens", "crates/gfx", "crates/motion", "crates/glass", "crates/type", "crates/widgets", "kit", "desktop", "kernel", "os", "gallery", "prog/desktop"]
+# The kernel half: the machine, the contract and the image format. The drawing
+# crates are not here - they live in lubb-system, which builds the program this
+# kernel loads.
+members = ["crates/abi", "crates/elf", "crates/memory", "kernel", "os"]
 
 [workspace.package]
 version = "0.1.0"

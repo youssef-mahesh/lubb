@@ -11,36 +11,34 @@ cd "$(dirname "$0")"
 KERNEL=target/x86_64-unknown-none/release/lubb
 ISO_ROOT=build/iso_root
 ISO=build/kernel.iso
+PROGRAM=build/program.elf
 
-echo "==> building the program the kernel loads"
+echo "==> building the program the loader is proved on"
 (cd prog/hello && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/hello.lds -C link-arg=-zmax-page-size=0x1000" \
   cargo build --release --target x86_64-unknown-none)
 
-echo "==> building the desktop program"
-RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/prog/desktop/desktop.lds \
-  -C link-arg=-zmax-page-size=0x1000 -C strip=debuginfo \
-  -C target-feature=-soft-float,+sse,+sse2" \
-  cargo build --release --target x86_64-unknown-none -p lubb-prog-desktop
-
-# The kernel embeds `build/program.elf`, one fixed path, not this crate's target
-# directory: the program is a build output. Copying it here is what makes the
-# two halves separable - a kernel built from this tree boots whatever ELF sits
-# at that path, and a different program needs no edit in the kernel.
-PROGRAM=target/x86_64-unknown-none/release/desktop-program
+# The kernel embeds build/program.elf, one fixed path, and knows nothing about
+# where it came from: the program is a build output. lubb-system builds the
+# desktop into exactly this file; with no such file here, the hello program
+# stands in, which is enough to prove the loader and the frame the kernel
+# reaches. Dropping a different ELF at this path boots it with no edit.
 mkdir -p build
-cp "$PROGRAM" build/program.elf
-chmod 0644 build/program.elf
+if [ ! -f "$PROGRAM" ]; then
+    echo "==> no $PROGRAM: the hello program stands in for the desktop"
+    cp prog/hello/target/x86_64-unknown-none/release/hello "$PROGRAM"
+fi
 
 # What the kernel is about to embed, printed so a boot can be checked against
 # it. The kernel prints the same FNV-1a of the same bytes at startup; if the two
 # numbers differ, the frame under review is not the frame this build made.
-python3 - build/program.elf <<'HASHING'
+python3 - "$PROGRAM" <<'HASHING'
 import sys
 hash = 0xcbf29ce484222325
 for byte in open(sys.argv[1], "rb").read():
     hash = ((hash ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
 print("==> program image %d (fnv-1a 64), %d bytes" % (hash, len(open(sys.argv[1], "rb").read())))
 HASHING
+
 # cargo fingerprints the embedded image by its timestamp, and a program rebuilt
 # inside the same second can look unchanged to it - which is how a frame came
 # back looking like a failed fix when it was a stale image. Dropping the crate's

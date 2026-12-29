@@ -12,8 +12,3 @@ rustflags = [
     # compiler_builtins for every float operation.
     "-C", "target-feature=-soft-float,+sse,+sse2",
 ]
-
-# The gallery renders the kit on the build machine, so it needs the host target
-# instead of the kernel one:  cargo gallery
-[alias]
-gallery = "run -p lubb-gallery --bin gallery --target x86_64-unknown-linux-gnu"
