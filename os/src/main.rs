@@ -643,6 +643,21 @@ fn run_image(bytes: &[u8]) {
         }
     }
     kernel::memory::print_line("loader: arena pages ", ARENA_PAGES, "");
+    // A surface the size of the screen, and not the screen: a program that
+    // paints here changes nothing anyone can see, which is what a first frame
+    // from ring 3 should be.
+    const SURFACE_BASE: usize = 0x0000_0000_5800_0000;
+    const SURFACE_PAGES: usize = 1000; // 1280 x 800 x 4 bytes
+    for page in 0..SURFACE_PAGES {
+        let frame = kernel::memory::user_frame().expect("a frame for the surface");
+        if let Err(error) =
+            kernel::memory::map_user_page(SURFACE_BASE + page * elf::PAGE as usize, frame, true, false)
+        {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+    kernel::memory::print_line("loader: surface pages ", SURFACE_PAGES, "");
     // The stack, as many pages as the image's format says it gets. One page
     // was enough for a program that prints a line and not for one that paints:
     // it overflowed into the page below and the fault said so.
