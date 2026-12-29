@@ -122,6 +122,14 @@ struct Rings {
     /// bit it expects: one until the ring wraps.
     event_index: usize,
     event_cycle: u32,
+    /// Where the endpoint zero transfer ring has got to. The controller keeps
+    /// its own dequeue pointer into that ring and advances it as it consumes
+    /// TRBs, so the CPU has to keep writing at the next index rather than
+    /// starting again at the front: a TRB written behind the controller's
+    /// pointer is a TRB nobody reads, which is why the second transfer of this
+    /// driver sat there forever.
+    transfer_index: usize,
+    transfer_cycle: u32,
 }
 
 impl Rings {
@@ -134,6 +142,8 @@ impl Rings {
             command_index: 0,
             event_index: 0,
             event_cycle: 1,
+            transfer_index: 0,
+            transfer_cycle: 1,
         })
     }
 
@@ -618,78 +628,49 @@ fn address_device(
     None
 }
 
-/// Reads the device descriptor and prints what the device says it is.
-fn describe_device(
+/// One control transfer on endpoint zero: a setup stage, a data stage the
+/// device writes into, and a status stage that ends it. Returns true when the
+/// controller says the transfer completed.
+///
+/// `request` is the eight bytes of the setup packet, packed the way the TRB
+/// wants them: request type, request, value, index, length. Packing the length
+/// into the wrong half asks the device for nothing, and a device asked for
+/// nothing answers correctly and immediately with nothing.
+fn control_in(
     registers: &Registers,
-    caplength: usize,
     doorbell_array: usize,
     rings: &mut Rings,
     slot: u32,
-    port: u32,
-) {
-    // The device's own frames were forgotten into the controller's keeping;
-    // the transfer ring is the one this function needs, and it is rebuilt here
-    // from the context the controller was given.
-    let context = crate::memory::read_word(rings.contexts + 8) as usize;
-    let transfer = (crate::memory::read_word(context + 0x20 + 8) & !0xf) as usize;
-    let buffer = match crate::memory::user_frames_contiguous(1) {
-        Ok(buffer) => buffer,
-        Err(_) => {
-            line(b"xhci: DEFECT, no memory for the descriptor\n");
-            return;
-        }
-    };
-    // The buffer is the device's to write and the CPU's to read, so the CPU's
-    // cache has to be out of the way at both ends: its lines are flushed before
-    // the transfer, so nothing dirty can be written back over what the device
-    // puts there, and the bytes are read back through a window mapped with the
-    // cache off, so the read sees memory and not a stale line. This is why the
-    // first attempt read eighteen zeros: the transfer succeeded and the CPU was
-    // reading its own copy of the zeros it had just written.
+    transfer: usize,
+    buffer: usize,
+    length: usize,
+    request: u64,
+) -> bool {
     flush_lines(buffer, 4096);
-    let window = match crate::memory::map_mmio(buffer, 1) {
-        Ok(window) => window,
-        Err(_) => {
-            line(b"xhci: DEFECT, the descriptor buffer could not be mapped\n");
-            return;
-        }
-    };
-
-    // GET_DESCRIPTOR(device, 0, 18): a setup stage, a data stage the device
-    // writes into, and a status stage that says the transfer is over.
-    let mut index = 0usize;
-    let mut cycle = 1u32;
-    let mut push = |parameter: u64, status: u32, control: u32, index: &mut usize, cycle: &mut u32| {
-        let at = transfer + *index * TRB_BYTES;
+    let mut index = rings.transfer_index;
+    let mut cycle = rings.transfer_cycle;
+    let mut push = |parameter: u64, status: u32, control: u32| {
+        let at = transfer + index * TRB_BYTES;
         write64(at, 0, parameter);
         write32(at, 8, status);
-        write32(at, 12, control | *cycle);
-        *index += 1;
-        if *index == TRBS {
-            *index = 0;
-            *cycle ^= 1;
+        write32(at, 12, control | cycle);
+        index += 1;
+        if index == TRBS {
+            index = 0;
+            cycle ^= 1;
         }
     };
-    // The eight bytes of the setup packet live in the TRB's parameter: the
-    // first four in its low half, wIndex and wLength in its high half. Getting
-    // the high half wrong means wLength is zero, and a device asked for zero
-    // bytes sends zero bytes and the controller reports a successful transfer
-    // of nothing - which is exactly what the first attempt did.
-    // wIndex is the low half of the second dword and wLength its high half, so
-    // the length is shifted 48 bits into the parameter, not 32. At 32 it lands
-    // in wIndex and the device is asked for zero bytes, which it answers
-    // promptly and correctly with nothing.
-    let setup = 0x80u64 | (6 << 8) | (0x0100 << 16) | (18u64 << 48);
-    push(setup, 8, TRB_SETUP_STAGE << 10 | (1 << 6), &mut index, &mut cycle);
-    push(buffer as u64, 18, (TRB_DATA_STAGE << 10) | (1 << 16), &mut index, &mut cycle);
+    push(request, 8, (TRB_SETUP_STAGE << 10) | (1 << 6));
+    push(buffer as u64, length as u32, (TRB_DATA_STAGE << 10) | (1 << 16));
     // A control IN transfer's status stage goes the other way: direction zero.
-    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5), &mut index, &mut cycle);
+    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5));
+    rings.transfer_index = index;
+    rings.transfer_cycle = cycle;
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // Doorbell for this slot, endpoint one: endpoint zero is target one.
     registers.write(doorbell_array + 4 * slot as usize, 1);
 
     let mut polls = 0u32;
-    let mut done = false;
     while polls < 1_000_000 {
         if let Some((status, control)) = rings.pop_event() {
             if (control >> 10) & 0x3f == TRB_TRANSFER_EVENT {
@@ -701,43 +682,66 @@ fn describe_device(
                     .push_u64((status & 0xffffff) as u64)
                     .push_str(" bytes left\n");
                 line(text.as_str().as_bytes());
-                done = code == 1;
-                break;
+                return code == 1;
             }
         }
         polls += 1;
     }
-    if !done {
-        line(b"xhci: DEFECT, no descriptor came back\n");
+    false
+}
+
+/// Reads a block of bytes from the device into a frame, through a window the
+/// CPU cannot cache, and returns how many were read.
+fn read_into(buffer: usize, length: usize) -> usize {
+    match crate::memory::map_mmio(buffer, 1) {
+        Ok(window) => {
+            for offset in 0..length.min(4096) {
+                // SAFETY: the window maps the buffer's frame with the cache
+                // off, so this reads what the device put in memory.
+                let byte = unsafe { core::ptr::read_volatile((window + offset) as *const u8) };
+                // The buffer itself is written back through the direct map so
+                // the caller can walk it like any other slice of memory.
+                unsafe { core::ptr::write_volatile(crate::memory::direct(buffer + offset), byte) };
+            }
+            length.min(4096)
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Reads the device descriptor and the configuration, and prints what the
+/// device says it is.
+fn describe_device(
+    registers: &Registers,
+    caplength: usize,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    port: u32,
+) {
+    let _ = caplength;
+    let context = crate::memory::read_word(rings.contexts + 8) as usize;
+    let transfer = (crate::memory::read_word(context + 0x20 + 8) & !0xf) as usize;
+    let buffer = match crate::memory::user_frames_contiguous(1) {
+        Ok(buffer) => buffer,
+        Err(_) => {
+            line(b"xhci: DEFECT, no memory for the descriptor\n");
+            return;
+        }
+    };
+
+    // GET_DESCRIPTOR(device, 0, 18): request type 0x80, request 6, value 0x0100,
+    // index 0, length 18.
+    let request = 0x80u64 | (6 << 8) | (0x0100 << 16) | (18u64 << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, 18, request) {
+        line(b"xhci: DEFECT, the device descriptor did not come back\n");
         return;
     }
-    // The descriptor, read through the direct map: the device wrote it there.
+    read_into(buffer, 18);
     let mut bytes = [0u8; 18];
     for (offset, byte) in bytes.iter_mut().enumerate() {
-        // SAFETY: the window maps the buffer's frame with the cache off.
-        *byte = unsafe { core::ptr::read_volatile((window + offset) as *const u8) };
+        *byte = crate::memory::read_word(buffer + offset) as u8;
     }
-    // Both readings, side by side: the uncached window the driver trusts, and
-    // the cached direct map, so a disagreement says which way the staleness
-    // runs instead of leaving it to guesswork.
-    let mut cached = [0u8; 18];
-    for (offset, byte) in cached.iter_mut().enumerate() {
-        *byte = unsafe { core::ptr::read_volatile(crate::memory::direct(buffer + offset)) };
-    }
-    let mut probe = abi::fmt::Buf::new();
-    probe
-        .push_str("usb: buffer ")
-        .push_hex(buffer as u64)
-        .push_str(" uncached ")
-        .push_hex(bytes[0] as u64)
-        .push_str(" ")
-        .push_hex(bytes[1] as u64)
-        .push_str(" cached ")
-        .push_hex(cached[0] as u64)
-        .push_str(" ")
-        .push_hex(cached[1] as u64)
-        .push_str("\n");
-    line(probe.as_str().as_bytes());
     let vendor = (bytes[9] as u64) << 8 | bytes[8] as u64;
     let product = (bytes[11] as u64) << 8 | bytes[10] as u64;
     let usb = (bytes[3] as u64) << 8 | bytes[2] as u64;
@@ -757,5 +761,98 @@ fn describe_device(
         .push_str(", class ")
         .push_u64(bytes[4] as u64)
         .push_str("\n");
+    line(text.as_str().as_bytes());
+
+    read_configuration(registers, doorbell_array, rings, slot, transfer, buffer);
+}
+
+/// The configuration descriptor, in two transfers: the first nine bytes say how
+/// long the whole thing is, then the whole thing arrives in one go, interface
+/// and endpoint descriptors included. Reading it in pieces is how a driver ends
+/// up with an interface and no endpoints.
+fn read_configuration(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    transfer: usize,
+    buffer: usize,
+) {
+    let request = 0x80u64 | (6 << 8) | (0x0200 << 16) | (9u64 << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, 9, request) {
+        line(b"xhci: DEFECT, the configuration header did not come back\n");
+        return;
+    }
+    read_into(buffer, 9);
+    let total = (crate::memory::read_word(buffer + 2) as u8 as usize)
+        | ((crate::memory::read_word(buffer + 3) as u8 as usize) << 8);
+    if total == 0 || total > 256 {
+        line(b"xhci: DEFECT, the configuration length is not believable\n");
+        return;
+    }
+    let request = 0x80u64 | (6 << 8) | (0x0200 << 16) | ((total as u64) << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, total, request) {
+        line(b"xhci: DEFECT, the configuration did not come back\n");
+        return;
+    }
+    read_into(buffer, total);
+
+    // Walk the descriptors: each one starts with its length and its type.
+    let mut at = 0usize;
+    let mut interface_class = 0u64;
+    let mut interface_number = 0u64;
+    let mut endpoint = 0u64;
+    let mut endpoint_size = 0u64;
+    let mut endpoint_interval = 0u64;
+    let mut found_interface = false;
+    while at + 2 <= total {
+        let length = crate::memory::read_word(buffer + at) as u8 as usize;
+        let kind = crate::memory::read_word(buffer + at + 1) as u8;
+        if length < 2 {
+            break;
+        }
+        match kind {
+            4 if length >= 9 => {
+                interface_number = crate::memory::read_word(buffer + at + 2) as u8 as u64;
+                interface_class = crate::memory::read_word(buffer + at + 5) as u8 as u64;
+                found_interface = true;
+            }
+            5 if length >= 7 => {
+                let address = crate::memory::read_word(buffer + at + 2) as u8 as u64;
+                let attributes = crate::memory::read_word(buffer + at + 3) as u8 as u64;
+                if attributes & 0b11 == 0b11 && address & 0x80 != 0 && endpoint == 0 {
+                    endpoint = address;
+                    endpoint_size = (crate::memory::read_word(buffer + at + 4) as u8 as u64)
+                        | ((crate::memory::read_word(buffer + at + 5) as u8 as u64) << 8);
+                    endpoint_interval = crate::memory::read_word(buffer + at + 6) as u8 as u64;
+                }
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: configuration ")
+        .push_u64(total as u64)
+        .push_str(" bytes, ");
+    if found_interface {
+        text.push_str("interface ")
+            .push_u64(interface_number)
+            .push_str(" class ")
+            .push_u64(interface_class);
+    } else {
+        text.push_str("no interface");
+    }
+    if endpoint != 0 {
+        text.push_str(", interrupt in ")
+            .push_hex(endpoint)
+            .push_str(" ")
+            .push_u64(endpoint_size)
+            .push_str(" bytes every ")
+            .push_u64(endpoint_interval);
+    } else {
+        text.push_str(", no interrupt IN endpoint");
+    }
+    text.push_str("\n");
     line(text.as_str().as_bytes());
 }
