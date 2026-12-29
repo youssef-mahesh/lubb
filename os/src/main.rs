@@ -128,7 +128,7 @@ fn run_image(bytes: &[u8]) {
     const ARENA_BASE: usize = 0x0000_0000_6000_0000;
     // 16 MiB: the desktop's own buffers are four surfaces of 1280 x 800 and
     // the frames around the windows, and they all come out of here.
-    const ARENA_PAGES: usize = 8192;
+    const ARENA_PAGES: usize = 16384;
     for page in 0..ARENA_PAGES {
         let frame = kernel::memory::user_frame().expect("a frame for the arena");
         if let Err(error) =

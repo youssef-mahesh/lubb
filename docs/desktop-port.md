@@ -75,3 +75,51 @@ one pixel, and what `rebuild` does when the intersected area it copies is empty.
 the kernel paints, or the screen loses its windows for however many commits
 that takes. Nothing in this list changes the look; a commit that does is a
 mistake.
+
+## The construction runs, and what it cost
+
+The program now builds the whole desktop from its own memory: the backdrop
+scene, four panels of glass, the shadows under them, and a blit of every
+panel's finished layer to the screen. The kernel still paints its own desktop
+afterwards, so nothing the eye sees has changed yet.
+
+Getting there needed the fault named. The program's construction faulted at
+address 0 in `Wide::write`, inside `Glass::rebuild`, on the fourth panel - the
+bar. Two measurements found it:
+
+- Breadcrumbs written into the arena's first word, read by the fault handler
+  through the direct map, placed it at panel 3 immediately after
+  `compositor.backdrop()`.
+- A print of every buffer pointer the program holds, beside the same fields
+  from a fresh allocation, showed `scene::buffers` handing back a `panels`
+  array whose fourth element arrives with its first three words wrong:
+  `blur` = (50, 0) and `wide_a` = (0, 34400). The arena's memory for that
+  panel is exactly where it should be (its `wide_b`, `backdrop` and `layer`
+  are all sound and contiguous), and `scene::panel(&mut arena, BAR_RECT)`
+  called on its own returns a sound `GlassBuffers` for the same rect.
+
+So the defect is in carrying the array, not in the allocator, and it is not
+yet explained. The program now asks for each panel's buffers itself, one
+`scene::panel` call per panel, and that is sound at every panel. The array's
+copy is allocated and unused, which costs about 12 MB, so the loader's arena
+is 64 MiB and the program uses 36.5 MB of it.
+
+## The format the machine really has
+
+Printed beside the program's hand-built `PixelFormat`:
+
+| field | machine (Limine) | the program |
+| --- | --- | --- |
+| red shift / max | 16 / 255 | 0 / 255 |
+| green shift / max | 8 / 255 | 8 / 255 |
+| blue shift / max | 0 / 255 | 16 / 255 |
+| bytes per pixel | 4 | 4 |
+| width x height | 1280 x 800 | 1280 x 800 |
+| stride | 5120 | 5120 |
+
+The channels are reversed. `PixelFormat::is_rgb888` is true for the program's
+format and false for the machine's, so the two take different paths through
+every pixel, and a desktop the program paints with its hand-built format has
+red and blue exchanged against the one the kernel paints now. Before the
+kernel stops painting, the program has to be given the machine's format
+rather than guessing it.

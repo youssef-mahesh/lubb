@@ -223,7 +223,16 @@ fn reads_a_real_program_image() {
         Err(_) => return,
     };
     let image = read(&bytes).expect("the compiler's own output is a valid image");
-    assert_eq!(image.entry, 0x40_0000);
+    // The link address, not the first byte of text: the entry is wherever the
+    // compiler put `_start` in the first segment, which moved by thirty-two
+    // bytes when the image was last rebuilt. What must not move is where the
+    // image is linked to load.
+    assert_eq!(image.segments()[0].vaddr, 0x40_0000);
+    assert!(
+        image.entry >= image.segments()[0].vaddr
+            && image.entry < image.segments()[0].vaddr + image.segments()[0].memsz,
+        "the entry is inside the first segment"
+    );
     assert!(image.count >= 1);
     assert!(image.segments()[0].executable, "the first segment is text");
     assert!(image.pages() >= 2);

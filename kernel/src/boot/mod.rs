@@ -433,6 +433,22 @@ pub fn hand_over(entry_ticks: u64) -> Handover {
             halt()
         });
 
+    // The format the firmware really handed over, field by field: a program
+    // that hand-builds one has nothing to compare against unless this is
+    // printed, and a channel in the wrong place is a wrong picture that still
+    // draws.
+    crate::memory::print_line("display: real base ", framebuffer.base() as usize, "");
+    crate::memory::print_line("display: real stride ", framebuffer.stride(), "");
+    crate::memory::print_line("display: real width ", framebuffer.width, "");
+    crate::memory::print_line("display: real height ", framebuffer.height, "");
+    crate::memory::print_line("display: real red shift ", framebuffer.format.red.shift as usize, "");
+    crate::memory::print_line("display: real red max ", framebuffer.format.red.max as usize, "");
+    crate::memory::print_line("display: real green shift ", framebuffer.format.green.shift as usize, "");
+    crate::memory::print_line("display: real green max ", framebuffer.format.green.max as usize, "");
+    crate::memory::print_line("display: real blue shift ", framebuffer.format.blue.shift as usize, "");
+    crate::memory::print_line("display: real blue max ", framebuffer.format.blue.max as usize, "");
+    crate::memory::print_line("display: real bpp ", framebuffer.format.bytes_per_pixel, "");
+
     // The memory map: the frame allocator is built from this, so a missing map
     // is a boot failure rather than something to work around.
     let memory_map: &'static [*const MemmapEntry] = match MEMMAP_REQUEST.get() {
