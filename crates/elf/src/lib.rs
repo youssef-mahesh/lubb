@@ -27,6 +27,7 @@ pub const STACK_SIZE: u64 = 64 * 1024;
 pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 
 /// Why an image was refused. Every variant is a thing a malformed file can do.
+#[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// Fewer bytes than an ELF header.
@@ -58,6 +59,15 @@ pub enum Fault {
     BadEntry,
     /// The image and its stack overlap, or the stack is not where we put it.
     BadStack,
+}
+
+impl Fault {
+    /// A number for a log line. Stable enough to read off the serial port:
+    /// the variants keep their order, so a code in a log can be looked up in
+    /// this enum without a decoder.
+    pub fn code(self) -> u16 {
+        self as u16
+    }
 }
 
 /// One loadable piece of the image.

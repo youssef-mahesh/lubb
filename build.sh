@@ -12,6 +12,10 @@ KERNEL=target/x86_64-unknown-none/release/lubb
 ISO_ROOT=build/iso_root
 ISO=build/kernel.iso
 
+echo "==> building the program the kernel loads"
+(cd prog/hello && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/hello.lds -C link-arg=-zmax-page-size=0x1000" \
+  cargo build --release --target x86_64-unknown-none)
+
 echo "==> building the kernel"
 cargo build --release -p lubb-os --bin lubb
 

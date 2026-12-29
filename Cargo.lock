@@ -152,6 +152,7 @@ version = "0.1.0"
 dependencies = [
  "lubb-abi",
  "lubb-desktop",
+ "lubb-elf",
  "lubb-gfx",
  "lubb-glass",
  "lubb-kernel",

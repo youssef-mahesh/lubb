@@ -563,6 +563,14 @@ fn window_frame(
     }
 }
 
+/// The program the loader is being built for, built by cargo as its own ELF.
+/// It is embedded here so the machine reads the same bytes a file would give.
+static IMAGE: &[u8] = include_bytes!("../../prog/hello/target/x86_64-unknown-none/release/hello");
+
+/// Room to break a copy of the image's header in, to prove a bad one is
+/// refused. A loader that only ever sees good input is a loader untested.
+static mut BROKEN_IMAGE: [u8; 64] = [0; 64];
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // The floating point unit the compiler assumes: SSE2 is baseline x86-64, so
@@ -1292,6 +1300,36 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // The desktop comes up out of black. The fade starts before the first
     // frame reaches the screen, so the first thing anyone sees is black and
     // the desktop rises out of it.
+    // The loader's first half, on the machine. The image is a real ELF that
+    // cargo built as its own program, not something assembled here; it is read
+    // and checked, and then the same bytes with one field broken are handed to
+    // the same reader, so the refusal is proved rather than asserted.
+    {
+        match elf::read(IMAGE) {
+            Ok(image) => {
+                kernel::memory::print_line("loader: entry ", image.entry as usize, "");
+                kernel::memory::print_line("loader: segments ", image.count, "");
+                kernel::memory::print_line("loader: pages ", image.pages() as usize, "");
+                kernel::memory::print_line("loader: stack top ", image.stack_top as usize, "");
+            }
+            Err(fault) => {
+                kernel::memory::print_line("loader: DEFECT, refused the good image ", fault.code() as usize, "")
+            }
+        }
+        let broken = unsafe {
+            let bytes = &mut *core::ptr::addr_of_mut!(BROKEN_IMAGE);
+            bytes.copy_from_slice(&IMAGE[..64]);
+            bytes[0] = b'X';
+            &bytes[..]
+        };
+        match elf::read(broken) {
+            Ok(_) => kernel::memory::print_line("loader: DEFECT, accepted a broken image ", 0, ""),
+            Err(fault) => {
+                kernel::memory::print_line("loader: a broken image was refused, reason ", fault.code() as usize, "")
+            }
+        }
+    }
+
     let entry_start = boot::rdtsc();
     let entry_ms = desktop.theme.timing.entry_ms.max(1);
     compositor.set_entry(0);
