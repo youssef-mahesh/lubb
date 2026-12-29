@@ -61,6 +61,10 @@ const TRB_BYTES: usize = 16;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
+const TRB_LINK: u32 = 6;
+/// The Device Context Index of endpoint one, IN: two times the endpoint number
+/// plus one. This is the value a doorbell takes, not the slot number.
+const DCI_OF_ENDPOINT_ONE_IN: u32 = 3;
 const TRB_SETUP_STAGE: u32 = 2;
 const TRB_DATA_STAGE: u32 = 3;
 const TRB_STATUS_STAGE: u32 = 4;
@@ -934,6 +938,19 @@ fn configure_endpoint(
     // taken. One transfer waits at a time; when it completes, the report is
     // read, the key is fed into the same ring the 8042 feeds, and the next
     // transfer is armed.
+    // A transfer ring has to end with a link TRB pointing back at its start,
+    // with the toggle cycle bit set so the controller flips the cycle when it
+    // wraps. A bare ring of normal TRBs gives the controller nowhere to go
+    // after the last one.
+    write64(endpoint_ring + (TRBS - 1) * TRB_BYTES, 0, endpoint_ring as u64);
+    write32(endpoint_ring + (TRBS - 1) * TRB_BYTES, 8, 0);
+    write32(
+        endpoint_ring + (TRBS - 1) * TRB_BYTES,
+        12,
+        (TRB_LINK << 10) | (1 << 1) | 1,
+    );
+    flush_lines(endpoint_ring, 4096);
+
     let report = match crate::memory::user_frames_contiguous(1) {
         Ok(report) => report,
         Err(_) => return,
@@ -1012,12 +1029,16 @@ fn arm() {
     // controller fetches a TRB that is still all zeros.
     flush_lines(at, TRB_BYTES);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    // Endpoint one's doorbell target is two: the target is the device context
-    // index, and endpoint zero is index one.
+    // The doorbell's value is the Device Context Index, which is two times the
+    // endpoint number plus one for an IN endpoint: endpoint one IN is three,
+    // and two is endpoint one OUT. Rung on the wrong DCI the controller never
+    // looks at the endpoint at all, which is exactly the silence this produced
+    // while the control pipe on the same slot kept working.
+    let target = DCI_OF_ENDPOINT_ONE_IN;
     // SAFETY: a write to the doorbell array, which the driver mapped.
     unsafe {
         let doorbell = keyboard.doorbell as *mut u32;
-        core::ptr::write_volatile(doorbell, 2);
+        core::ptr::write_volatile(doorbell, target);
     }
     // Once, so the arm can be checked against what the controller holds: the
     // TRB as it went in, where the doorbell was rung, and which cycle bit the
