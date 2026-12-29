@@ -60,6 +60,7 @@ const TRB_BYTES: usize = 16;
 /// completion event that answers it.
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_SETUP_STAGE: u32 = 2;
 const TRB_DATA_STAGE: u32 = 3;
 const TRB_STATUS_STAGE: u32 = 4;
@@ -764,6 +765,56 @@ fn describe_device(
     line(text.as_str().as_bytes());
 
     read_configuration(registers, doorbell_array, rings, slot, transfer, buffer);
+    set_configuration(registers, doorbell_array, rings, slot, transfer);
+}
+
+/// SET_CONFIGURATION(1): a control transfer with no data stage, so the setup
+/// stage is followed straight by a status stage going the other way.
+fn set_configuration(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    transfer: usize,
+) {
+    // Request type 0, request 9, value 1 (the first configuration), no data.
+    let request = 0x00u64 | (9 << 8) | (1 << 16);
+    let mut index = rings.transfer_index;
+    let mut cycle = rings.transfer_cycle;
+    let mut push = |parameter: u64, status: u32, control: u32| {
+        let at = transfer + index * TRB_BYTES;
+        write64(at, 0, parameter);
+        write32(at, 8, status);
+        write32(at, 12, control | cycle);
+        index += 1;
+        if index == TRBS {
+            index = 0;
+            cycle ^= 1;
+        }
+    };
+    push(request, 8, (TRB_SETUP_STAGE << 10) | (1 << 6));
+    // No data stage, so the status stage is IN: direction bit set.
+    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5) | (1 << 16));
+    rings.transfer_index = index;
+    rings.transfer_cycle = cycle;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array + 4 * slot as usize, 1);
+
+    let mut polls = 0u32;
+    while polls < 1_000_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_TRANSFER_EVENT {
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: set configuration, code ")
+                    .push_u64(((status >> 24) & 0xff) as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                return;
+            }
+        }
+        polls += 1;
+    }
+    line(b"xhci: DEFECT, SET_CONFIGURATION was never answered\n");
 }
 
 /// The configuration descriptor, in two transfers: the first nine bytes say how
