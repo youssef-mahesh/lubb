@@ -627,6 +627,22 @@ fn run_image(bytes: &[u8]) {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }
+    // The program's memory: a region of its own, writable and not executable.
+    // A program that needs buffers - the desktop needs six sets of them -
+    // allocates them from here, which is the difference between a program that
+    // was handed memory and one that asks the machine for it.
+    const ARENA_BASE: usize = 0x0000_0000_6000_0000;
+    const ARENA_PAGES: usize = 64;
+    for page in 0..ARENA_PAGES {
+        let frame = kernel::memory::user_frame().expect("a frame for the arena");
+        if let Err(error) =
+            kernel::memory::map_user_page(ARENA_BASE + page * elf::PAGE as usize, frame, true, false)
+        {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+    kernel::memory::print_line("loader: arena pages ", ARENA_PAGES, "");
     let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
     if let Err(error) = kernel::memory::map_user_page(
         (image.stack_top - elf::PAGE) as usize,
