@@ -249,9 +249,11 @@ const SURFACE_PAGES: usize = 1000;
 /// The reserved run, written once at boot before the loader uses it.
 static mut SURFACE_RUN: usize = 0;
 
-/// The desktop's own image: the kit and the desktop, compiled as a program.
-static DESKTOP_IMAGE: &[u8] =
-    include_bytes!("../../target/x86_64-unknown-none/release/desktop-program");
+/// The program the kernel runs as the desktop: whatever `build.sh` copied to
+/// `build/program.elf`. It is a build output, not another crate's target
+/// directory, so the kernel depends on a path it owns and a different program
+/// dropped at that path boots with no edit here.
+static DESKTOP_IMAGE: &[u8] = include_bytes!("../../build/program.elf");
 
 /// Room to break a copy of the image's header in, to prove a bad one is
 /// refused. A loader that only ever sees good input is a loader untested.
