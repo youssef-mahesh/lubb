@@ -10,19 +10,27 @@
 
 use core::arch::asm;
 
-const COM1: u16 = 0x3f8;
-
-fn out(byte: u8) {
+/// The one call this program needs: DEBUG_WRITE, number 60, with the pointer
+/// in rdi and the length in rsi. Port I/O would need IOPL or a TSS bitmap; a
+/// program asks the kernel instead, which is the whole point of having a
+/// boundary.
+fn debug_write(text: &[u8]) {
     unsafe {
-        asm!("out dx, al", in("dx") COM1, in("al") byte, options(nomem, nostack, preserves_flags));
+        asm!(
+            "syscall",
+            in("rax") 60u64,
+            in("rdi") text.as_ptr() as u64,
+            in("rsi") text.len() as u64,
+            in("rdx") 0u64,
+            out("rcx") _,
+            out("r11") _,
+        );
     }
 }
 
 fn line(text: &[u8]) {
-    for &byte in text {
-        out(byte);
-    }
-    out(b'\n');
+    debug_write(text);
+    debug_write(b"\n");
 }
 
 #[no_mangle]
