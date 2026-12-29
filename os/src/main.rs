@@ -102,34 +102,45 @@ fn run_image(bytes: &[u8]) {
     let memory = kernel::memory::stats();
     // SAFETY: the format is written once at boot, before any program runs.
     let display = unsafe { SCREEN_FORMAT };
-    let counters: [u64; 16] = [
-        kernel::core::interrupts::total(),
-        kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
-        kernel::core::interrupts::poll_ticks() as u64,
-        kernel::core::interrupts::poll_worst() as u64,
-        memory.free as u64,
-        memory.used as u64,
-        memory.reserved as u64,
-        0,
-        // The display, so a program asks the machine what the screen is
-        // instead of assuming: width, height, stride, the three channels as
-        // shift and maximum, and the bytes a pixel.
-        display[0],
-        display[1],
-        display[2],
-        display[3],
-        display[4],
-        display[5],
-        display[6],
-        // And where the arena is. The program used to spell this address as a
-        // constant in its own source, and a constant is something the compiler
-        // may fold into every use of it: the fourth panel's buffers came back
-        // with a null pointer. The loader owns the address, so the loader says
-        // what it is.
-        0x0000_0000_6000_0000,
-    ];
+    // Written by name, not by position: a slot that shifts by one is a pointer
+    // reported as a tick count, and nothing says so.
+    let mut counters = [0u64; abi::machine::SLOTS];
+    counters[abi::machine::INTERRUPTS] = kernel::core::interrupts::total();
+    counters[abi::machine::TIMER_LINE] =
+        kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64;
+    counters[abi::machine::POLL_TICKS] = kernel::core::interrupts::poll_ticks() as u64;
+    counters[abi::machine::POLL_WORST] = kernel::core::interrupts::poll_worst() as u64;
+    counters[abi::machine::MEMORY_FREE] = memory.free as u64;
+    counters[abi::machine::MEMORY_USED] = memory.used as u64;
+    counters[abi::machine::MEMORY_RESERVED] = memory.reserved as u64;
+    // The display, so a program asks the machine what the screen is instead of
+    // assuming: width, height, stride, the three channels as shift and
+    // maximum, and the bytes a pixel.
+    counters[abi::machine::WIDTH] = display[0];
+    counters[abi::machine::HEIGHT] = display[1];
+    counters[abi::machine::STRIDE] = display[2];
+    counters[abi::machine::RED] = display[3];
+    counters[abi::machine::GREEN] = display[4];
+    counters[abi::machine::BLUE] = display[5];
+    counters[abi::machine::BYTES_PER_PIXEL] = display[6];
+    // And where the arena is. The program used to spell this address as a
+    // constant in its own source, and a constant is something the compiler may
+    // fold into every use of it: the fourth panel's buffers came back with a
+    // null pointer. The loader owns the address, so the loader says what it is.
+    counters[abi::machine::ARENA] = 0x0000_0000_6000_0000;
+    // What a program needs to time itself, and how long it took to get here.
+    // SAFETY: both are written once at boot, before any program runs.
+    let (ticks_per_millisecond, boot_millis) = unsafe {
+        (
+            CLOCK_TICKS_PER_MILLISECOND,
+            boot::rdtsc().saturating_sub(CLOCK_ENTRY_TICKS)
+                / CLOCK_TICKS_PER_MILLISECOND.max(1),
+        )
+    };
+    counters[abi::machine::TICKS_PER_MILLISECOND] = ticks_per_millisecond;
+    counters[abi::machine::BOOT_MILLIS] = boot_millis;
     {
-        let mut bytes = [0u8; 128];
+        let mut bytes = [0u8; abi::machine::SLOTS * 8];
         for (index, value) in counters.iter().enumerate() {
         bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
         }

@@ -304,3 +304,37 @@ Measured: the program's own log shows the count moving while it loops -
 `frame loop alive, turns 12600000, interrupts 16928` and then
 `turns 12800000, interrupts 17088`. Before the page was live, the same line
 read 3882 for every turn, which is what a snapshot looks like.
+
+## The desktop tells the truth
+
+The program now runs the desktop's own update loop, and every figure on the
+screen comes from the machine:
+
+- the clock and the time of day from the machine page's uptime and the CMOS,
+- the interrupt counters and the memory figures from the same page,
+- the pointer from the page, drawn as a cursor that follows the mouse,
+- the frame cost from the program's own time stamp counter reads.
+
+The frame is in `gallery/program-live-frame.png`: `Good evening, Youssef`,
+uptime 0:00:07, clock 18:35 UTC, ticks 6773, irqs 6776, boot 4089 ms, memory
+94435 free and 25180 used, and the cursor on screen.
+
+Two things this cost, both worth keeping in the notes:
+
+- **The page is read with a volatile load per slot, never through a slice.** A
+  `&[u64]` over memory the kernel rewrites from the timer interrupt is a
+  promise nobody else writes it, and the optimizer is entitled to keep a slot
+  in a register for the length of a loop. What that looked like was a panic in
+  `desktop.update` whose location moved when unrelated code moved - the same
+  signature as the panels array earlier the same day. Both were a wrong load
+  out of something the compiler had been told could not change.
+- **The counters are written by slot name, not by position.** They were a
+  positional array in the loader, and adding two slots shifted every one after
+  them: the pointer's x became a tick count. `abi::machine` names the slots and
+  the loader fills them by name.
+
+Still wrong on the frame, and next: `frames drawn` reads 0 and `rate` reads
+`-- fps`. The program sets `desktop.stats.frames` before the update and the
+line still shows zero, so either that line is painted from somewhere else or
+the damage that would repaint it is not being raised; the interval is a real
+0.00 ms because an idle frame with no damage is a few microseconds of work.

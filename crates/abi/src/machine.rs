@@ -61,6 +61,14 @@ pub const POINTER_BUTTONS: usize = 18;
 /// Time of day, hours in bits 16-23, minutes in 8-15, seconds in 0-7. Live.
 pub const WALL: usize = 19;
 
+/// How many time stamp counter ticks make a millisecond on this machine: what a
+/// program needs to turn its own timings into milliseconds. Load-time.
+pub const TICKS_PER_MILLISECOND: usize = 20;
+
+/// Milliseconds from power-on to the program's first frame, as far as the
+/// machine knows when it loads the program. Load-time.
+pub const BOOT_MILLIS: usize = 21;
+
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 
