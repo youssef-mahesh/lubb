@@ -28,6 +28,11 @@ pub struct Platform {
     /// An NVMe controller: class 0x01, subclass 0x08, programming interface
     /// 0x02.
     pub nvme: bool,
+    /// Where the xHCI controller's register block is, as a physical address
+    /// from its first base address register, and which bus/device/function it
+    /// answered at. Zero when there is no controller.
+    pub xhci_bar: u64,
+    pub xhci_at: (u8, u8, u8),
     /// The screen, as the firmware left it.
     pub screen_width: usize,
     pub screen_height: usize,
@@ -53,6 +58,8 @@ static mut FOUND: Platform = Platform {
     xhci: false,
     ahci: false,
     nvme: false,
+    xhci_bar: 0,
+    xhci_at: (0, 0, 0),
     screen_width: 0,
     screen_height: 0,
     screen_stride: 0,
@@ -86,6 +93,29 @@ fn config_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     }
 }
 
+/// The first base address register of a function, as an address.
+///
+/// A BAR's low four bits say what it is: bit 0 is 1 for I/O space, bits 2:1
+/// are the type, and 0b10 means a 64-bit address whose upper half lives in the
+/// next register. A 32-bit BAR is read as it is. Linux's pci_read_bases and
+/// SerenityOS's PCI::Address do the same decode, and getting it wrong is a
+/// driver that reads a register block at half an address.
+fn base_address(bus: u8, device: u8, function: u8) -> u64 {
+    let low = config_read(bus, device, function, 0x10);
+    if low & 0x1 != 0 {
+        // I/O space: not a memory block this driver can use.
+        return 0;
+    }
+    let kind = (low >> 1) & 0b11;
+    let low = (low & !0xf) as u64;
+    if kind == 0b10 {
+        let high = config_read(bus, device, function, 0x14) as u64;
+        (high << 32) | low
+    } else {
+        low
+    }
+}
+
 /// Walks the buses and records which controllers are there.
 pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
     let mut platform = Platform {
@@ -93,6 +123,8 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
         xhci: false,
         ahci: false,
         nvme: false,
+        xhci_bar: 0,
+        xhci_at: (0, 0, 0),
         screen_width: screen.0,
         screen_height: screen.1,
         screen_stride: screen.2,
@@ -116,7 +148,13 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                 let sub = (class >> 16) & 0xff;
                 let interface = (class >> 8) & 0xff;
                 match (base, sub, interface) {
-                    (0x0c, 0x03, 0x30) => platform.xhci = true,
+                    (0x0c, 0x03, 0x30) => {
+                        platform.xhci = true;
+                        if platform.xhci_at == (0, 0, 0) {
+                            platform.xhci_at = (bus, device, function);
+                            platform.xhci_bar = base_address(bus, device, function);
+                        }
+                    }
                     (0x01, 0x06, 0x01) => platform.ahci = true,
                     (0x01, 0x08, 0x02) => platform.nvme = true,
                     _ => {}
@@ -128,6 +166,30 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
     // SAFETY: written once, before any thread reads it.
     unsafe { FOUND = platform };
     platform
+}
+
+/// The USB controller's register block, said at boot: which function it is and
+/// where its registers start. A driver that cannot reach the block has nothing
+/// to say beyond this line, so the line comes first.
+pub fn describe_xhci(platform: &Platform) -> ([u8; 128], usize) {
+    let mut line = abi::fmt::Buf::new();
+    line.push_str("xhci: bus ")
+        .push_u64(platform.xhci_at.0 as u64)
+        .push_str(" device ")
+        .push_u64(platform.xhci_at.1 as u64)
+        .push_str(" function ")
+        .push_u64(platform.xhci_at.2 as u64)
+        .push_str(", registers at ")
+        .push_hex(platform.xhci_bar)
+        .push_str("\n");
+    let mut bytes = [0u8; 128];
+    let text = line.as_str().as_bytes();
+    let mut index = 0;
+    while index < text.len() && index < bytes.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    (bytes, index)
 }
 
 /// Which input path the system will take, said once at boot.

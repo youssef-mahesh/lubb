@@ -24,6 +24,23 @@ impl Buf {
         self
     }
 
+    /// A value as hexadecimal with a 0x in front, because addresses are read
+    /// in hex and a base address register printed in decimal is a number
+    /// nobody recognises.
+    pub fn push_hex(&mut self, value: u64) -> &mut Self {
+        self.push_str("0x");
+        let mut started = false;
+        for shift in (0..16).rev() {
+            let digit = ((value >> (shift * 4)) & 0xf) as u8;
+            if digit == 0 && !started && shift != 0 {
+                continue;
+            }
+            started = true;
+            self.push_byte(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });
+        }
+        self
+    }
+
     pub fn push_u64(&mut self, value: u64) -> &mut Self {
         if value == 0 {
             return self.push_str("0");
