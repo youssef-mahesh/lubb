@@ -103,6 +103,15 @@ pub fn dispatch(vector: u8) {
         let (width, height) = unsafe { (SCREEN_WIDTH, SCREEN_HEIGHT) };
         crate::drivers::ps2::handle_interrupt(width, height);
     }
+    // A heartbeat from interrupt context: while the desktop owns the frame
+    // loop in its own process, this is the proof that the machine is still
+    // taking its timer, which is what keeps every other thread alive.
+    if vector == TIMER_VECTOR {
+        let so_far = TOTAL.load(Ordering::Relaxed);
+        if so_far % 2_000 == 0 {
+            crate::memory::print_line("tick: interrupts so far ", so_far as usize, "");
+        }
+    }
     crate::arch::apic::eoi();
 }
 

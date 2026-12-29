@@ -240,3 +240,37 @@ frame, memory, boot and uptime figures are zero or unknown, because the clock,
 the counters and the input are not wired into the program yet. Every pixel of
 the drawing - the dunes, the four panels, their rims and shadows, the two
 windows and their text, the bar - matches the kernel's.
+
+## The frame loop is the program's
+
+The kernel paints nothing now. The program builds the desktop, composes one
+frame onto the screen and then owns the loop: it does not exit, so `run_image`
+never returns and the kernel's own desktop - its compositor, its frame loop,
+its per-frame present - never runs. What is on the screen is the program's
+frame and nothing paints over it.
+
+How the program gives the CPU back: every turn it makes the numbered YIELD
+call (number 1, the one call a thread with no handles can make), which hands
+the rest of its turn to the scheduler. It does not spin on the machine with
+interrupts off and it does not block. The proof that the machine is alive while
+it does this is a heartbeat printed from the timer interrupt in the kernel:
+
+```
+tick: interrupts so far 0X0000000000001F40     <- after the program's frame
+tick: interrupts so far 0X0000000000002710
+tick: interrupts so far 0X0000000000002EE0
+...
+tick: interrupts so far 0X00000000000055F0
+```
+
+and the program's own turn counter reaching 2,000,000 in the same run. The
+timer keeps firing, the kernel's threads keep being scheduled, and the desktop
+keeps the screen.
+
+The frame itself is in `gallery/program-loop-frame.png`. Against the frame the
+kernel paints, the drawing is the same and the figures are not: the program
+says "Hello, Youssef" rather than "Good afternoon, Youssef", and its frame,
+memory, boot and uptime figures are zero or unknown, because the clock, the
+counters and the input are not wired into it yet. The counters page it reads is
+a snapshot the loader wrote at load time, not a live view - that is one of the
+things the next step fixes.
