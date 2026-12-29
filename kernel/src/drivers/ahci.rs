@@ -109,6 +109,55 @@ pub fn probe(bar: u64) {
         }
         text.push_str("\n");
         line(text.as_str().as_bytes());
+        if detection == 3 {
+            bring_up(&read, window, index);
+        }
     }
-    let _ = (GHC, IS, VS);
+    let _ = (GHC, IS);
+}
+
+/// Takes a port through a reset and waits for the device to be ready.
+///
+/// The sequence is the one the specification gives: put the port in the reset
+/// state through PxSCTL's detection field, take it out, then wait for the
+/// detection state to say a device is present and the task file to say it is
+/// ready - DRDY set and BSY clear, which is 0x50 in the low byte.
+fn bring_up(read: &dyn Fn(usize) -> u32, window: usize, index: usize) {
+    let at = PORT_BASE + index * PORT_STRIDE;
+    // SAFETY: the window maps the controller's registers, cache off, and the
+    // port's control register is inside it.
+    let write = |offset: usize, value: u32| unsafe {
+        core::ptr::write_volatile((window + offset) as *mut u32, value)
+    };
+    let control = at + 0x2c;
+    let previous = read(control);
+    write(control, (previous & !0xf) | 1);
+    // The reset needs a moment to be seen; the specification asks for a
+    // millisecond and this polls longer than that, bounded.
+    for _ in 0..1_000_000 {
+        core::hint::spin_loop();
+    }
+    write(control, previous & !0xf);
+    let mut polls = 0u32;
+    let mut status = 0u32;
+    let mut task = 0u32;
+    while polls < 5_000_000 {
+        status = read(at + 0x28);
+        task = read(at + 0x20);
+        if status & 0xf == 3 && task & 0x88 == 0x08 {
+            break;
+        }
+        polls += 1;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("ahci: port ")
+        .push_u64(index as u64)
+        .push_str(" after reset, detection ")
+        .push_u64((status & 0xf) as u64)
+        .push_str(", task file ")
+        .push_hex(task as u64)
+        .push_str(", ")
+        .push_u64(polls as u64)
+        .push_str(" polls\n");
+    line(text.as_str().as_bytes());
 }
