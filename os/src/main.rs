@@ -1385,6 +1385,32 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 mapped += 1;
             }
         }
+        // The counters the desktop's panel shows, as a page the program maps
+        // read-only instead of a call it makes. A call would be a scheduler
+        // round trip per number per frame; a page is a load.
+        let stats_frame = kernel::memory::user_frame().expect("a frame for the counters");
+        let memory = kernel::memory::stats();
+        let counters: [u64; 8] = [
+            kernel::core::interrupts::total(),
+            kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
+            kernel::core::interrupts::poll_ticks() as u64,
+            kernel::core::interrupts::poll_worst() as u64,
+            memory.free as u64,
+            memory.used as u64,
+            memory.reserved as u64,
+            0,
+        ];
+        {
+            let mut bytes = [0u8; 64];
+            for (index, value) in counters.iter().enumerate() {
+                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            kernel::memory::fill_frame(stats_frame, &bytes);
+        }
+        if let Err(error) = kernel::memory::map_user_page(0x0000_0000_7000_0000, stats_frame, false, false) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
         let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
         if let Err(error) = kernel::memory::map_user_page(
             (image.stack_top - elf::PAGE) as usize,
@@ -1396,8 +1422,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }
         // The syscall entry checks that a pointer from ring 3 names something
-        // in the program's own space; this image's space is 0x400000 up.
-        if let Err(error) = kernel::syscall::init((image.base as usize, image.end as usize)) {
+        // in the program's own space. That space is the image and its stack,
+        // so the range registered is the whole of it, not just the image: a
+        // program that could only pass pointers into its text could not write
+        // a buffer it built.
+        if let Err(error) = kernel::syscall::init((image.base as usize, image.stack_top as usize)) {
             boot::debug_print(error);
             unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
         }

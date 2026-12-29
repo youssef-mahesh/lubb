@@ -42,9 +42,28 @@ fn exit() -> ! {
     }
 }
 
+/// Where the machine publishes its counters: one page, mapped read-only into
+/// this program's space. Reading it costs nothing, which is why the counters
+/// are a page and not a call.
+const STATS: *const u64 = 0x0000_0000_7000_0000usize as *const u64;
+
+fn hex(value: u64) {
+    let digits = b"0123456789ABCDEF";
+    let mut out = [0u8; 16];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let shift = (15 - index) * 4;
+        *slot = digits[((value >> shift) & 0xf) as usize];
+    }
+    debug_write(&out);
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     line(b"hello: a program from its own image");
+    debug_write(b"hello: before the page\n");
+    // SAFETY: the page is mapped read-only by the loader before this runs.
+    hex(unsafe { core::ptr::read_volatile(STATS) });
+    debug_write(b"\nhello: after the page\n");
     exit();
     loop {
         unsafe { asm!("hlt", options(nomem, nostack)) }
