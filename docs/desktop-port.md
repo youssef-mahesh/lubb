@@ -365,3 +365,16 @@ Two defects this exposed, both in the program's repaint path and neither fixed:
 Both are in the program's frame loop rather than in the desktop crate: the
 kernel's own loop painted the same panels through the same call without either
 symptom, which is where the next hour goes.
+
+## The rule that came out of two wrong conclusions
+
+**Touch a file after you edit it, and make every build prove which bytes it
+used.** Cargo fingerprints on modification time. Two separate failures came
+from that in one day: the program image inside the ISO was a build behind the
+source (the fix: `build.sh` prints the image's FNV-1a and the kernel prints the
+same hash of the bytes it embedded, so a frame can be tied to a build), and a
+source edit that kept its old mtime was never compiled at all (the fix: touch
+after editing). Both looked like a failed change. Neither was.
+
+A frame is evidence only when the hash printed at build and the hash printed at
+boot agree. Check that before believing anything a screenshot shows.
