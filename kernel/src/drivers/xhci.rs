@@ -117,9 +117,48 @@ pub fn probe(bar: u64) {
     // Slot enables wait for the device context array, which is the next step.
     registers.write(caplength + CONFIG, 0);
 
+    // The extended capabilities, walked: the supported-protocol entries say
+    // which port numbers are USB 2 and which are USB 3. Assuming the low
+    // numbers are USB 2 because they read zero is a guess, and this driver
+    // does not run on guesses about which port a keyboard is on.
+    let hccparams1 = registers.read(0x10);
+    if hccparams1 & (1 << 16) != 0 {
+        let mut offset = ((hccparams1 >> 16) & 0xffff) as usize * 4;
+        let mut guard = 0;
+        while offset != 0 && guard < 16 {
+            guard += 1;
+            let header = registers.read(offset);
+            let id = (header & 0xff) as u8;
+            let next = ((header >> 8) & 0xff) as usize * 4;
+            if id == 2 {
+                // A supported-protocol entry: the port numbers it covers and
+                // the protocol revision, 0x0200 for USB 2 and 0x0300 for USB 3.
+                let ports_at = registers.read(offset + 8);
+                let first = (ports_at & 0xff) as u64;
+                let count = ((ports_at >> 8) & 0xff) as u64;
+                let revision = registers.read(offset + 4) & 0xffff;
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("xhci: usb ")
+                    .push_u64((revision >> 8) as u64)
+                    .push_str(" on ports ")
+                    .push_u64(first)
+                    .push_str(" to ")
+                    .push_u64(first + count.saturating_sub(1))
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+            }
+            offset += next;
+        }
+    }
+
     let mut connected = 0u32;
     for index in 0..ports {
-        let offset = PORT_BASE + index * PORT_STRIDE;
+        // The port register sets live in the operational block, which begins
+        // at CAPLENGTH - not at the start of the mapping. Reading them from
+        // the start of the block returned other registers entirely, and a port
+        // walk that reports a device on port 5 while the emulator has three on
+        // ports 1 to 3 is a walk reading the wrong addresses.
+        let offset = caplength + PORT_BASE + index * PORT_STRIDE;
         let port = registers.read(offset);
         let mut text = abi::fmt::Buf::new();
         text.push_str("xhci: port ")
