@@ -148,3 +148,25 @@ damaged region in the display thread. Done carelessly that is a desktop that
 does not render, and done quickly it is a number nobody should trust. The next
 run does it with the measurement across enough boots to separate the cost from
 the noise, as asked.
+
+## The emulator factor, measured rather than quoted
+
+`crates/abi/tests/copy_speed.rs` times a 455,520-pixel blit on the host. Run
+today:
+
+    memcpy 0.144 ms (0.32 ns/px), u64 loop 1.164 ms (2.6 ns/px)
+
+The same present on the machine, from the frame profile, covers 134,887 px in
+about 6.7 ms:
+
+    49.7 ns/px against 0.32 ns/px = about 157x
+
+That is the number to carry instead of the "260x memory traffic" quoted from
+`NOTES.md`, and it is an upper bound on the copy: the emulator's present also
+paints layer blits, shadows and the cursor, so not all of its 6.7 ms is one
+memcpy. On real hardware the present should land near the host figure - 0.15 ms
+for the same area - which is the number that says this desktop has room to
+spare outside an emulator without KVM.
+
+Every frame number in this file is a QEMU TCG number with no KVM, and it must
+travel with that phrase attached.
