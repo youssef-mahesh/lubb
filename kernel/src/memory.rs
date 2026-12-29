@@ -624,6 +624,65 @@ pub fn build_second_space(virt: usize) -> Result<usize, &'static str> {
     Ok(root)
 }
 
+/// Builds a second root the way a process's space is built: the kernel's own
+/// entries, copied, plus one page of the process's own at a user address the
+/// kernel does not map. Returns the root and the address.
+///
+/// The copy is the part that makes it safe to run on: a space that did not
+/// carry the kernel's mappings would fault the moment the machine switched to
+/// it, because the code doing the switching would not be in it.
+pub fn build_second_space_with_page() -> Result<(usize, usize), &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    let live = current_root().addr();
+    let frames = unsafe { allocator() };
+    let root = frames.alloc().ok_or("space: no frame for a root")?.addr();
+    zero_frame(root, offset);
+    // The kernel's entries, so the machine can keep running on it.
+    // SAFETY: both roots are one frame and the direct map reaches both.
+    unsafe {
+        let source = (offset + live) as *const u64;
+        let target = (offset + root) as *mut u64;
+        for index in 0..512 {
+            target.add(index).write(source.add(index).read());
+        }
+    }
+    // A user address whose top-level entry the kernel leaves empty, so adding
+    // one here cannot take away a mapping the kernel is using.
+    let l4 = (1..256)
+        .find(|index| slot(live, offset, *index) & PRESENT == 0)
+        .ok_or("space: no free top-level entry")?;
+    let virt = l4 << 39;
+    let pdpt = frames.alloc().ok_or("space: no frame for a pdpt")?.addr();
+    let pd = frames.alloc().ok_or("space: no frame for a pd")?.addr();
+    let pt = frames.alloc().ok_or("space: no frame for a page table")?.addr();
+    let page = frames.alloc().ok_or("space: no frame for a page")?.addr();
+    for frame in [pdpt, pd, pt, page] {
+        zero_frame(frame, offset);
+    }
+    let link = PRESENT | WRITABLE | USER;
+    set_slot(root, offset, l4, pdpt as u64 | link);
+    set_slot(pdpt, offset, (virt >> 30) & 511, pd as u64 | link);
+    set_slot(pd, offset, (virt >> 21) & 511, pt as u64 | link);
+    set_slot(pt, offset, (virt >> 12) & 511, page as u64 | link);
+    Ok((root, virt))
+}
+
+/// Runs on `root` from here until `restore_root`.
+pub fn switch_to_root(root: usize) {
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    let previous = current_root().addr();
+    // SAFETY: written once here, read by `restore_root`.
+    unsafe { OLD_ROOT = previous };
+    let value = root as u64 | (cr3 & 0xFFF);
+    // SAFETY: the root carries the kernel's own entries, so every translation
+    // the machine is using survives the load.
+    unsafe {
+        ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags))
+    };
+}
+
 /// What a given root says about one address: the physical page behind it, or
 /// nothing. This walks the table it is handed, not the live one, which is how a
 /// space can be checked before anything runs on it.

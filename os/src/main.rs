@@ -1028,6 +1028,31 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             Some(_) => boot::debug_print("space: DEFECT, the kernel stack is in it too\n"),
             None => boot::debug_print("space: the kernel stack is not in it, as it should not be\n"),
         }
+
+        // The switch. A root that carries the kernel's own entries plus one
+        // page of its own: the machine runs on it, writes through the page only
+        // that space has, and comes back to the kernel's root, where the same
+        // address is not mapped at all.
+        let (second_root, second_page) =
+            kernel::memory::build_second_space_with_page().expect("a second space to run on");
+        kernel::memory::switch_to_root(second_root);
+        kernel::memory::print_line("space: running on the second root, its page at ", second_page, "");
+        // SAFETY: the page is mapped writable in the root the machine is on.
+        unsafe { *(second_page as *mut u64) = 0xA5A5_1234_5678_9ABC };
+        // SAFETY: as above, reading back what was just written.
+        let readback = unsafe { *(second_page as *const u64) };
+        if readback == 0xA5A5_1234_5678_9ABC {
+            boot::debug_print("space: read back through the second root, the write landed\n");
+        } else {
+            kernel::memory::print_line("space: DEFECT, read back ", readback as usize, "");
+        }
+        kernel::memory::restore_root();
+        let (present, _, _) = kernel::memory::probe(second_page);
+        if present {
+            boot::debug_print("space: DEFECT, that address is mapped in the kernel too\n");
+        } else {
+            boot::debug_print("space: back on the kernel's root, and that page is not here\n");
+        }
         match system.space_lookup(mapped) {
             Some((object, access)) => {
                 kernel::memory::print_line("display: the space names object ", object, "");
