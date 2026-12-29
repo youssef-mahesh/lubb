@@ -14,28 +14,19 @@
 
 use ::core::arch::asm;
 
-// The numbered ABI: twenty-one calls. The ones with no implementation below
-// return ENOSYS rather than pretending.
+// The numbered ABI: six calls, and no table of promises. The nineteen numbers
+// that used to sit here returned ENOSYS and were a promise that this kernel
+// would grow into them; they are gone, and everything they were for is a
+// capability invocation on a handle instead.
+//
+// EXIT and YIELD stay numbered because a thread that has just been created
+// holds nothing, so there is no handle for it to invoke. DEBUG_WRITE stays for
+// the same reason: it is how a program with no handles says anything at all.
 pub const EXIT: u64 = 0;
 pub const YIELD: u64 = 1;
-pub const THREAD_CREATE: u64 = 2;
-pub const PROCESS_SPAWN: u64 = 3;
-pub const WAIT: u64 = 4;
-pub const HANDLE_CLOSE: u64 = 5;
-pub const MEM_ALLOC: u64 = 10;
-pub const MEM_MAP: u64 = 11;
-pub const MEM_UNMAP: u64 = 12;
-pub const ENDPOINT_CREATE: u64 = 20;
 pub const IPC_CALL: u64 = 21;
 pub const IPC_RECV: u64 = 22;
 pub const IPC_REPLY: u64 = 23;
-pub const TIME_MONOTONIC: u64 = 30;
-pub const DISPLAY_CONNECT: u64 = 40;
-pub const DISPLAY_INFO: u64 = 41;
-pub const DISPLAY_BUFFER: u64 = 42;
-pub const DISPLAY_PRESENT: u64 = 43;
-pub const INPUT_OPEN: u64 = 50;
-pub const INPUT_READ: u64 = 51;
 pub const DEBUG_WRITE: u64 = 60;
 
 pub const EBADF: i64 = -9;
@@ -174,6 +165,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         EXIT => exit(a as i32),
+        YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),
         IPC_RECV => ipc_recv(c as usize),
         IPC_REPLY => ipc_reply(a as u64, b),
@@ -268,6 +260,18 @@ fn debug_write(pointer: usize, len: usize) -> i64 {
         crate::boot::debug_byte(b'\n');
     }
     len as i64
+}
+
+/// Gives up the rest of this thread's turn. Numbered rather than invoked
+/// because a thread with no handles could not invoke anything.
+fn yield_now() -> i64 {
+    match system() {
+        None => ENOSYS,
+        Some(system) => {
+            system.sched.switch_next();
+            0
+        }
+    }
 }
 
 fn exit(code: i32) -> i64 {

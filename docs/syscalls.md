@@ -166,3 +166,31 @@ operation.
 - `manual/parts/ipc.tex`, github.com/seL4/seL4.
 - `fuchsia.dev/fuchsia-src/reference/kernel_objects/channel`.
 - `redox-os/design`, `design/syscalls.toml`.
+
+## The interface, now that the table is gone
+
+Six numbers, and the rest of the interface is a handle.
+
+    EXIT          0    the thread stops; nothing to invoke with
+    YIELD         1    the thread gives up its turn; same reason
+    IPC_CALL     21    call the endpoint a handle names
+    IPC_RECV     22    wait for a call on an endpoint this thread serves
+    IPC_REPLY    23    answer the token a receive returned
+    DEBUG_WRITE  60    say something with no handles at all
+
+The nineteen numbers that returned ENOSYS are deleted, not implemented. That
+was the whole saving of the capability design: there is no compatibility debt
+to pay because none was ever created, and a program that called
+`DISPLAY_PRESENT` at 43 was calling a promise rather than an operation.
+
+What a program does instead: it is granted a handle, and it invokes. The clock
+proves it - `millis` and the wall clock come from a thread behind an endpoint -
+and the display proves it the harder way: the framebuffer is a memory object the
+compositor is granted, a present is one word saying a frame is up, and a thread
+in another process that tries every handle number the table could hold maps
+nothing at all.
+
+The three IPC numbers are still numbers because the primitive's own entry is the
+one thing a handle cannot name. They are the last of the table, and they go when
+the entry takes a handle and an invocation label instead - which is the next
+piece of this work, not this one.
