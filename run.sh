@@ -3,8 +3,8 @@
 #
 #   ./run.sh
 #
-# Uses the UEFI firmware from the `ovmf` package when it is installed, and
-# falls back to the legacy BIOS otherwise.
+# Needs the UEFI firmware from the `ovmf` package: there is no legacy-BIOS
+# fallback, because that path faults in the kernel's page-table self-check.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -25,9 +25,15 @@ for directory in /usr/share/OVMF /usr/share/ovmf /usr/share/edk2/x64 /usr/share/
 done
 
 if [ -z "$OVMF_DIR" ]; then
-    echo "UEFI firmware (OVMF) not found, booting with the legacy BIOS instead."
-    echo "For a real UEFI boot, install it first:  sudo apt install ovmf"
-    exec qemu-system-x86_64 -machine pc -m 512M -nic none -cdrom "$ISO"
+    # There used to be a legacy-BIOS fallback here. It boots, and then the
+    # kernel faults in its own page-table self-check: it takes over the tables
+    # the firmware left it, and the ones a legacy BIOS leaves do not have the
+    # shape that check requires. A fallback that boots into a fault is worse
+    # than no fallback, so this stops and says what to install.
+    echo "UEFI firmware (OVMF) not found, and there is no fallback." >&2
+    echo "The legacy-BIOS path faults in the kernel's page-table self-check." >&2
+    echo "Install the firmware:  sudo apt install ovmf" >&2
+    exit 1
 fi
 
 # The firmware is split in two: a read-only code half and a variable store that
