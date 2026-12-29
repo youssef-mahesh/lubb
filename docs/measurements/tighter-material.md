@@ -76,13 +76,15 @@ Mid4 both times, rim the only variable, across the main panel's left edge at row
 
 31,429 pixels of 1,024,000 change, by up to 113 levels a channel.
 
-**The rim's width is undecided.** Both widths are in front of him with the
-profiles above, and the code's default of 3 px is only the value it had before
-the width became a parameter: it is not a decision. The two readings on record
-are 3 px, because the ramp is the only one that reads as a lit edge rather than
-as a drawn line, and 1 px, because it is the capture's width and the edge keeps
-its boundary at that width. The 2 px middle was offered and has not been
-rendered.
+**The rim ships at one pixel.** He looked at the 1 px frame and said the look
+pleases him, so that is the value. Two and three are reachable through the
+gallery's `--rim=` and are kept for comparison; two was offered and was never
+rendered, so nothing here describes what it looks like.
+
+The two readings that were on record before he chose: 3 px, because the ramp is
+the only one that reads as a lit edge rather than as a drawn line, and 1 px,
+because it is the capture's width and the edge keeps its boundary at it. He took
+the second.
 
 At 1 px the rim stops being a rim and becomes a single pixel, but the panel does
 not lose its boundary: that pixel sits 21 levels above the scene on the lit edge,
@@ -102,4 +104,8 @@ reproducible, so keep host renderers out of `examples/` until it is understood;
 
 The unfrosted band has no counterpart: a panel's bevel samples the frosted copy,
 so the band is frosted by construction, and making it unfrosted is a second
-sample path rather than a number. Nothing in the material sets it.
+sample path rather than a number. Nothing in the material sets it, and it is not
+built. It waits until the material and the rim are settled, and they now are.
+
+This file is closed. The material is mid4 and the rim is 1 px; both are recorded
+above with the numbers they were chosen on.
