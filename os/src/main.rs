@@ -954,6 +954,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 "",
             ),
         }
+
+        // A memory object is named in the same table. The frames are two the
+        // kernel already owns - its syscall stack - because this object is here
+        // to prove the naming and the refusal, not to hand memory out yet.
+        use abi::memory::Memory;
+        let (stack_bottom, _) = kernel::syscall::kernel_stack_range();
+        let frames = [stack_bottom as u64, (stack_bottom + 4096) as u64];
+        let object = system
+            .create_object(&frames, abi::memory::Access::ReadWrite)
+            .expect("a memory object");
+        kernel::memory::print_line("memory: two frames behind handle ", object as usize, "");
+        match system.object_frames(object) {
+            Ok(count) => kernel::memory::print_line("memory: the holder counts frames ", count, ""),
+            Err(error) => kernel::memory::print_line(
+                "memory: DEFECT, the holder was refused ",
+                error_code(error),
+                "",
+            ),
+        }
     }
     system.sched.run_until_alone();
     boot::debug_print("ipc: done, back on the boot thread\n");
@@ -1599,6 +1618,17 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
         Ok(_) => boot::debug_print("stranger: DEFECT, it called another process's handle\n"),
         Err(error) => kernel::memory::print_line("stranger: refused ", error_code(error), ""),
     }
+    // The same guess against a memory object: the number is right in the other
+    // process and names nothing here.
+    use abi::memory::Memory;
+    match system.object_frames(2) {
+        Ok(count) => kernel::memory::print_line(
+            "stranger: DEFECT, it counted frames it does not hold: ",
+            count,
+            "",
+        ),
+        Err(error) => kernel::memory::print_line("stranger: object refused ", error_code(error), ""),
+    }
     system.sched.finish()
 }
 
@@ -1699,5 +1729,6 @@ fn error_code(error: abi::ipc::IpcError) -> usize {
         abi::ipc::IpcError::AlreadyAnswered => 4,
         abi::ipc::IpcError::NoRoom => 5,
         abi::ipc::IpcError::CrossProcess => 6,
+        abi::ipc::IpcError::WrongType => 7,
     }
 }

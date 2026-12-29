@@ -1,5 +1,6 @@
-//! Endpoints on top of the switch: a call blocks, a reply wakes, and a handle
-//! that was closed stops working.
+//! Endpoints and memory objects on top of the switch: a call blocks, a reply
+//! wakes, a handle that was closed stops working, and a handle names one object
+//! of one kind.
 //!
 //! Everything here is a local in `kernel_main` except the handle tables, which
 //! live inside `Ipc` and are therefore part of the same object.
@@ -11,13 +12,19 @@
 //! `thread_process` maps every thread to process 0 and `new_process` exists
 //! only so the boundary can be exercised before there is an address space to
 //! put behind it.
+//!
+//! One table names every kind of object, so the kind is part of the entry and
+//! dispatch is a match. A memory object handed to a call is refused by name
+//! rather than read as an endpoint index.
 
 use abi::ipc::{Endpoints, Handle, HandleTable, IpcError, Reply};
+use abi::memory::{Access, Memory, MemoryObject};
 use abi::thread::MAX_THREADS;
 
 use crate::thread::Scheduler;
 
-const MAX_ENDPOINTS: usize = 4;
+/// The most objects of any kind the kernel can name at once.
+const MAX_OBJECTS: usize = 8;
 const MAX_CALLS: usize = 4;
 /// The most processes the kernel can have at once. One is used. The number is
 /// here so the table has a shape instead of a special case.
@@ -39,6 +46,12 @@ struct Call {
     taken: bool,
 }
 
+/// What a handle can name. The table does not care which; the kernel does.
+enum Object {
+    Endpoint(Endpoint),
+    Memory { object: MemoryObject, access: Access },
+}
+
 /// What a process holds. A process is one handle table until there are address
 /// spaces to put in it.
 #[derive(Clone, Copy)]
@@ -47,7 +60,7 @@ struct Process {
 }
 
 pub struct Ipc {
-    endpoints: [Option<Endpoint>; MAX_ENDPOINTS],
+    objects: [Option<Object>; MAX_OBJECTS],
     calls: [Option<Call>; MAX_CALLS],
     processes: [Option<Process>; MAX_PROCESSES],
     /// The process each thread acts for. A thread the kernel has not placed is
@@ -68,7 +81,7 @@ impl Ipc {
             handles: HandleTable::new(),
         });
         Ipc {
-            endpoints: [const { None }; MAX_ENDPOINTS],
+            objects: [const { None }; MAX_OBJECTS],
             calls: [const { None }; MAX_CALLS],
             processes,
             thread_process: [0; MAX_THREADS],
@@ -86,21 +99,46 @@ impl Ipc {
         self.processes.get_mut(process)?.as_mut()
     }
 
-    /// The endpoint a handle names, if the thread's process holds it.
+    /// The object a handle names, if the thread's process holds it.
     fn resolve(&self, thread: usize, handle: Handle) -> Result<usize, IpcError> {
         let index = self
             .process_of(thread)
             .and_then(|process| process.handles.resolve(handle))
             .ok_or(IpcError::BadHandle)?;
         if self
-            .endpoints
+            .objects
             .get(index)
-            .map(|endpoint| endpoint.is_none())
+            .map(|object| object.is_none())
             .unwrap_or(true)
         {
             return Err(IpcError::BadHandle);
         }
         Ok(index)
+    }
+
+    /// The endpoint a handle names. A handle that names something else is not a
+    /// missing handle: it is the wrong kind, and saying so is the difference
+    /// between a program's bug and a program's guess.
+    fn resolve_endpoint(&self, thread: usize, handle: Handle) -> Result<usize, IpcError> {
+        let index = self.resolve(thread, handle)?;
+        match self.objects[index] {
+            Some(Object::Endpoint(_)) => Ok(index),
+            _ => Err(IpcError::WrongType),
+        }
+    }
+
+    fn endpoint(&self, index: usize) -> Option<&Endpoint> {
+        match self.objects.get(index)? {
+            Some(Object::Endpoint(endpoint)) => Some(endpoint),
+            _ => None,
+        }
+    }
+
+    fn endpoint_mut(&mut self, index: usize) -> Option<&mut Endpoint> {
+        match self.objects.get_mut(index)? {
+            Some(Object::Endpoint(endpoint)) => Some(endpoint),
+            _ => None,
+        }
     }
 
     /// The lowest handle this thread's process holds, for a thread that holds
@@ -128,30 +166,47 @@ impl Ipc {
         Ok(process)
     }
 
-    /// Which process a thread acts for. The kernel has no way to ask for this
-    /// yet; the boot path uses it to print what the table did.
-    pub fn process_of_thread(&self, thread: usize) -> Option<usize> {
-        self.thread_process.get(thread).copied()
+    /// A free object slot, and the handle that names it in `holder`'s process.
+    fn install(&mut self, holder: usize, object: Object) -> Result<Handle, IpcError> {
+        let index = (0..MAX_OBJECTS)
+            .find(|index| self.objects[*index].is_none())
+            .ok_or(IpcError::NoRoom)?;
+        let handle = self
+            .process_of_mut(holder)
+            .ok_or(IpcError::BadHandle)?
+            .handles
+            .insert(index)
+            .ok_or(IpcError::NoRoom)?;
+        self.objects[index] = Some(object);
+        Ok(handle)
     }
 
     fn create_for(&mut self, creator: usize, server: usize) -> Result<Handle, IpcError> {
         if server >= MAX_THREADS {
             return Err(IpcError::NoRoom);
         }
-        let index = (0..MAX_ENDPOINTS)
-            .find(|index| self.endpoints[*index].is_none())
-            .ok_or(IpcError::NoRoom)?;
-        let handle = self
-            .process_of_mut(creator)
-            .ok_or(IpcError::BadHandle)?
-            .handles
-            .insert(index)
-            .ok_or(IpcError::NoRoom)?;
-        self.endpoints[index] = Some(Endpoint {
-            server,
-            waiting: false,
-        });
-        Ok(handle)
+        self.install(
+            creator,
+            Object::Endpoint(Endpoint {
+                server,
+                waiting: false,
+            }),
+        )
+    }
+
+    fn create_object_for(
+        &mut self,
+        creator: usize,
+        frames: &[u64],
+        access: Access,
+    ) -> Result<Handle, IpcError> {
+        let mut object = MemoryObject::new();
+        for frame in frames {
+            if !object.add(*frame) {
+                return Err(IpcError::NoRoom);
+            }
+        }
+        self.install(creator, Object::Memory { object, access })
     }
 }
 
@@ -188,7 +243,7 @@ impl Endpoints for System {
         // The caller has to hold it before it can give it away, and that check
         // runs first so a thread cannot use a grant to probe another process's
         // table.
-        self.ipc.resolve(caller, handle)?;
+        self.ipc.resolve_endpoint(caller, handle)?;
         if slot >= MAX_THREADS {
             return Err(IpcError::NoRoom);
         }
@@ -207,14 +262,11 @@ impl Endpoints for System {
 
     fn call(&mut self, handle: Handle, request: u64) -> Result<u64, IpcError> {
         let caller = self.sched.current();
-        let endpoint = self.ipc.resolve(caller, handle)?;
+        let endpoint = self.ipc.resolve_endpoint(caller, handle)?;
         let slot = (0..MAX_CALLS)
             .find(|slot| self.ipc.calls[*slot].is_none())
             .ok_or(IpcError::NoRoom)?;
-        let server = self.ipc.endpoints[endpoint]
-            .as_ref()
-            .ok_or(IpcError::BadHandle)?
-            .server;
+        let server = self.ipc.endpoint(endpoint).ok_or(IpcError::BadHandle)?.server;
         self.ipc.calls[slot] = Some(Call {
             endpoint,
             caller,
@@ -225,7 +277,7 @@ impl Endpoints for System {
         });
         // The server may already be waiting for work; if it is, it is off the
         // run queue and needs putting back on it.
-        if let Some(endpoint_state) = self.ipc.endpoints[endpoint].as_mut() {
+        if let Some(endpoint_state) = self.ipc.endpoint_mut(endpoint) {
             if endpoint_state.waiting {
                 endpoint_state.waiting = false;
                 self.sched.wake(server);
@@ -250,8 +302,9 @@ impl Endpoints for System {
                     .map(|call| {
                         !call.answered
                             && !call.taken
-                            && self.ipc.endpoints[call.endpoint]
-                                .as_ref()
+                            && self
+                                .ipc
+                                .endpoint(call.endpoint)
                                 .map(|endpoint| endpoint.server == me)
                                 .unwrap_or(false)
                     })
@@ -265,8 +318,8 @@ impl Endpoints for System {
             // Nothing to serve: say so on every endpoint this thread serves, and
             // give up the CPU until a call arrives.
             let mut waiting = false;
-            for index in 0..MAX_ENDPOINTS {
-                if let Some(endpoint) = self.ipc.endpoints[index].as_mut() {
+            for index in 0..MAX_OBJECTS {
+                if let Some(endpoint) = self.ipc.endpoint_mut(index) {
                     if endpoint.server == me {
                         endpoint.waiting = true;
                         waiting = true;
@@ -283,9 +336,18 @@ impl Endpoints for System {
     fn reply(&mut self, token: Reply, reply: u64) -> Result<(), IpcError> {
         let me = self.sched.current();
         let slot = Self::slot_of(token).ok_or(IpcError::NoCall)?;
-        let call = self.ipc.calls[slot].as_mut().ok_or(IpcError::NoCall)?;
-        let server = self.ipc.endpoints[call.endpoint]
-            .as_ref()
+        // Read the endpoint before taking the call mutably: the borrow checker
+        // is right that looking it up afterwards would be two borrows at once.
+        let endpoint = self
+            .ipc
+            .calls
+            .get(slot)
+            .and_then(|call| call.as_ref())
+            .map(|call| call.endpoint)
+            .ok_or(IpcError::NoCall)?;
+        let server = self
+            .ipc
+            .endpoint(endpoint)
             .map(|endpoint| endpoint.server)
             .ok_or(IpcError::NoCall)?;
         // The token is not a capability on its own: only the server of the
@@ -293,6 +355,7 @@ impl Endpoints for System {
         if server != me {
             return Err(IpcError::NotServer);
         }
+        let call = self.ipc.calls[slot].as_mut().ok_or(IpcError::NoCall)?;
         if call.answered {
             return Err(IpcError::AlreadyAnswered);
         }
@@ -313,6 +376,59 @@ impl Endpoints for System {
             .and_then(|process| process.handles.remove(handle))
             .map(|_| ())
             .ok_or(IpcError::BadHandle)
+    }
+}
+
+impl Memory for System {
+    fn create_object(&mut self, frames: &[u64], access: Access) -> Result<Handle, IpcError> {
+        let creator = self.sched.current();
+        self.ipc.create_object_for(creator, frames, access)
+    }
+
+    fn grant_object(
+        &mut self,
+        handle: Handle,
+        thread: usize,
+        access: Access,
+    ) -> Result<Handle, IpcError> {
+        let caller = self.sched.current();
+        let index = self.ipc.resolve(caller, handle)?;
+        // A handle to an endpoint is not a memory object, and saying so beats
+        // reading the endpoint as frames.
+        match self.ipc.objects[index] {
+            Some(Object::Memory { access: held, .. }) => {
+                if !held.covers(access) {
+                    // The holder cannot give away a wider right than it has.
+                    return Err(IpcError::CrossProcess);
+                }
+            }
+            _ => return Err(IpcError::WrongType),
+        }
+        if thread >= MAX_THREADS {
+            return Err(IpcError::NoRoom);
+        }
+        if self.ipc.thread_process[thread] != self.ipc.thread_process[caller] {
+            return Err(IpcError::CrossProcess);
+        }
+        Ok(handle)
+    }
+
+    fn object_frames(&self, handle: Handle) -> Result<usize, IpcError> {
+        let me = self.sched.current();
+        let index = self.ipc.resolve(me, handle)?;
+        match self.ipc.objects[index] {
+            Some(Object::Memory { object, .. }) => Ok(object.len()),
+            _ => Err(IpcError::WrongType),
+        }
+    }
+
+    fn object_access(&self, handle: Handle) -> Result<Access, IpcError> {
+        let me = self.sched.current();
+        let index = self.ipc.resolve(me, handle)?;
+        match self.ipc.objects[index] {
+            Some(Object::Memory { access, .. }) => Ok(access),
+            _ => Err(IpcError::WrongType),
+        }
     }
 }
 

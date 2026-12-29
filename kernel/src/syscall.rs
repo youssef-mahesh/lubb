@@ -206,6 +206,7 @@ fn error(error: abi::ipc::IpcError) -> i64 {
         IpcError::NoRoom => EAGAIN,
         IpcError::NotServer | IpcError::NoCall | IpcError::AlreadyAnswered => EINVAL,
         IpcError::CrossProcess => EPERM,
+        IpcError::WrongType => EINVAL,
     }
 }
 

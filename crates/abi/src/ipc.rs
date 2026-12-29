@@ -112,6 +112,9 @@ pub enum IpcError {
     /// version does not do: a handle moves in a message, and there is no
     /// address space yet to copy one out of.
     CrossProcess,
+    /// The handle names an object of the wrong kind: a memory object handed to
+    /// a call, or an endpoint handed to a map.
+    WrongType,
 }
 
 /// The kernel's side of the ABI for endpoints. The syscall layer calls this.

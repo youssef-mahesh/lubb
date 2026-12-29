@@ -81,3 +81,31 @@ The parts that need no hardware, in `crates/memory/tests/` or a new
   settle it, and stage 2 will have to.
 - How a fault on an unmapped or read-only page reaches the process that caused
   it. There is no process to report to until stage 3.
+
+## Status, 29 Dec
+
+Built and pushed:
+
+- The object and the right, in the ABI, with six host tests (`d94ab58`). The
+  one that matters: a read-only grant asked to narrow to read-write gets
+  nothing back, so a holder cannot widen what it was given.
+- The registry, in the kernel. One table per process names every kind of
+  object, so a handle is either an endpoint or a memory object and dispatch is
+  a match: a memory object handed to `call` is `WrongType`, not read as an
+  endpoint index.
+- The boot line, which is the part that makes this the machine's rule and not
+  a library's:
+
+      memory: two frames behind handle 0X0000000000000002
+      memory: the holder counts frames 0X0000000000000002
+      stranger: object refused 0X0000000000000001
+
+  The boot thread creates an object over two frames the kernel owns and counts
+  them; a thread in a second process guesses the same number and is refused
+  with `BadHandle`, because the number is right in the other table and names
+  nothing in its own.
+
+Not built, and not pretended: the map, and with it the read-only write refusal
+as a fault. A map needs an address space to map into, which is stage 3 by the
+agreed order, so the refusal is a decision on the host rather than a fault on
+the machine.

@@ -6,6 +6,8 @@
 //! permission decision, which is the part that can be decided and tested
 //! without a machine. The mapping is stage 2, and it needs an address space.
 
+use crate::ipc::{Handle, IpcError};
+
 /// What a holder may do with the frames an object names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
@@ -111,4 +113,28 @@ impl Grant {
             None
         }
     }
+}
+
+/// The kernel's side of memory objects. The syscall layer and the boot path
+/// call this; `Ipc` implements it.
+///
+/// None of these map anything. They name frames and hand out the right to them,
+/// which is the part that needs no address space.
+pub trait Memory {
+    /// Names `frames` as an object and returns the handle that names it in the
+    /// caller's process.
+    fn create_object(&mut self, frames: &[u64], access: Access) -> Result<Handle, IpcError>;
+    /// Gives another thread the right to the object this handle names. Refused
+    /// across a process boundary until a message can carry the number.
+    fn grant_object(
+        &mut self,
+        handle: Handle,
+        thread: usize,
+        access: Access,
+    ) -> Result<Handle, IpcError>;
+    /// How many frames the object behind this handle has. Fails when the caller
+    /// does not hold the handle, which is the whole point of asking.
+    fn object_frames(&self, handle: Handle) -> Result<usize, IpcError>;
+    /// What the object behind this handle may be used for.
+    fn object_access(&self, handle: Handle) -> Result<Access, IpcError>;
 }
