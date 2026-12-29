@@ -100,7 +100,9 @@ fn run_image(bytes: &[u8]) {
     // round trip per number per frame; a page is a load.
     let stats_frame = kernel::memory::user_frame().expect("a frame for the counters");
     let memory = kernel::memory::stats();
-    let counters: [u64; 8] = [
+    // SAFETY: the format is written once at boot, before any program runs.
+    let display = unsafe { SCREEN_FORMAT };
+    let counters: [u64; 15] = [
         kernel::core::interrupts::total(),
         kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
         kernel::core::interrupts::poll_ticks() as u64,
@@ -109,9 +111,19 @@ fn run_image(bytes: &[u8]) {
         memory.used as u64,
         memory.reserved as u64,
         0,
+        // The display, so a program asks the machine what the screen is
+        // instead of assuming: width, height, stride, the three channels as
+        // shift and maximum, and the bytes a pixel.
+        display[0],
+        display[1],
+        display[2],
+        display[3],
+        display[4],
+        display[5],
+        display[6],
     ];
     {
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; 120];
         for (index, value) in counters.iter().enumerate() {
         bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -261,6 +273,18 @@ pub extern "C" fn _start() -> ! {
 fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let screen = &handover.framebuffer;
     fault::set_screen(screen);
+    // SAFETY: written once, before the programs that read it are loaded.
+    unsafe {
+        SCREEN_FORMAT = [
+            screen.width as u64,
+            screen.height as u64,
+            screen.stride() as u64,
+            screen.format.red.shift as u64 | (screen.format.red.max as u64) << 8,
+            screen.format.green.shift as u64 | (screen.format.green.max as u64) << 8,
+            screen.format.blue.shift as u64 | (screen.format.blue.max as u64) << 8,
+            screen.format.bytes_per_pixel as u64,
+        ];
+    }
     let layout = Layout::for_screen(screen.width as i32, screen.height as i32);
 
     // The buffers above are sized for the design layout. If the firmware hands
@@ -1568,6 +1592,12 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
 /// The framebuffer's address, written once before the threads that ask about
 /// it can run.
 static mut SCREEN_BASE: usize = 0;
+
+/// The display's real format, packed as the counters page carries it: a
+/// program that hand-builds a format from memory is a program that draws red
+/// and blue the wrong way round, and this machine's order is not the one
+/// anyone would guess. Written once, before any program runs.
+static mut SCREEN_FORMAT: [u64; 7] = [0; 7];
 
 /// The two questions the clock endpoint answers.
 const CLOCK_MILLIS: u64 = 0;
