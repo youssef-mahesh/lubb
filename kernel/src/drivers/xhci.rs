@@ -766,6 +766,256 @@ fn describe_device(
 
     read_configuration(registers, doorbell_array, rings, slot, transfer, buffer);
     set_configuration(registers, doorbell_array, rings, slot, transfer);
+    configure_endpoint(registers, doorbell_array, rings, slot);
+}
+
+/// Prints a context, one dword a line, so a context that the controller refuses
+/// can be compared with the specification's field map in the log instead of in
+/// somebody's head.
+fn dump(label: &[u8], physical: usize, dwords: usize) {
+    line(label);
+    for index in 0..dwords {
+        let value = crate::memory::read_word(physical + index * 4) as u32;
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("  [")
+            .push_u64(index as u64)
+            .push_str("] ")
+            .push_hex(value as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+}
+
+/// The interrupt IN endpoint: added to the device's context with a ring of its
+/// own, then armed with one transfer so the first key has somewhere to land.
+fn configure_endpoint(registers: &Registers, doorbell_array: usize, rings: &mut Rings, slot: u32) {
+    let input = match crate::memory::user_frames_contiguous(1) {
+        Ok(input) => input,
+        Err(_) => return,
+    };
+    let endpoint_ring = match crate::memory::user_frames_contiguous(1) {
+        Ok(ring) => ring,
+        Err(_) => return,
+    };
+    // Add the slot and endpoint one - and *not* endpoint zero. Bit 0 is the
+    // slot, bit n+1 is endpoint n, so 0b101 supplies the slot context and
+    // endpoint one's. Supplying endpoint zero as well (0b111) sends the
+    // controller an all-zero endpoint zero context, because this function only
+    // fills in the slot and endpoint one, and an all-zero control endpoint is
+    // not a valid context: completion code 5, TRB Error, twice in a row.
+    write32(input, 4, 0b101);
+    // The slot context has to say how many contexts the device now has.
+    write32(input, 32, (2 << 27) | (3 << 20));
+    write32(input, 36, 6 << 16);
+    // Endpoint one: interrupt IN, eight-byte packets, interval 7, three
+    // retries, dequeue pointer at the start of its ring with the cycle state
+    // set. Endpoint type 7 is interrupt IN; the interval lives in bits 16-23
+    // of the second dword.
+    write32(input, 96, 8 << 16);
+    write32(input, 100, (3 << 1) | (7 << 3) | (7 << 16));
+    write64(input, 104, (endpoint_ring as u64) | 1);
+    write32(input, 112, 8);
+
+    rings.push_command_for(input as u64, 0, TRB_CONFIGURE_ENDPOINT, slot);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array, 0);
+    let mut polls = 0u32;
+    let mut configured = false;
+    while polls < 500_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_COMMAND_COMPLETION {
+                let code = (status >> 24) & 0xff;
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: configure endpoint, code ")
+                    .push_u64(code as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                configured = code == 1;
+                if !configured {
+                    // A refused context is dumped field by field, so the log
+                    // can be compared with the specification instead of the
+                    // driver being shuffled until the controller relents.
+                    dump(b"usb: input context (control 0-7, slot 8-15, endpoint one 24-27):\n", input, 28);
+                    let context = crate::memory::read_word(rings.contexts + 8) as usize;
+                    dump(b"usb: device context (slot 0-7, ep0 8-15):\n", context, 16);
+                }
+                break;
+            }
+        }
+        polls += 1;
+    }
+    if !configured {
+        return;
+    }
+
+    // The endpoint is armed from here on: the keyboard belongs to the
+    // interrupt handler now, which is the same place the 8042's bytes are
+    // taken. One transfer waits at a time; when it completes, the report is
+    // read, the key is fed into the same ring the 8042 feeds, and the next
+    // transfer is armed.
+    let report = match crate::memory::user_frames_contiguous(1) {
+        Ok(report) => report,
+        Err(_) => return,
+    };
+    let runtime = (registers.read(RTSOFF) & !0x1f) as usize;
+    let keyboard = UsbKeyboard {
+        event: rings.event,
+        event_index: rings.event_index,
+        event_cycle: rings.event_cycle,
+        endpoint_ring,
+        endpoint_index: 0,
+        endpoint_cycle: 1,
+        report,
+        slot,
+        doorbell: doorbell_array + 4 * slot as usize,
+        erdp: runtime + ERDP,
+        held: 0,
+    };
+    // SAFETY: written once, before the interrupt handler runs, and read from
+    // the handler afterwards.
+    unsafe { KEYBOARD = Some(keyboard) };
+    arm();
+}
+
+/// The USB keyboard, once it exists: where its rings are and what it last sent.
+struct UsbKeyboard {
+    event: usize,
+    event_index: usize,
+    event_cycle: u32,
+    endpoint_ring: usize,
+    endpoint_index: usize,
+    endpoint_cycle: u32,
+    report: usize,
+    slot: u32,
+    doorbell: usize,
+    erdp: usize,
+    held: u8,
+}
+
+static mut KEYBOARD: Option<UsbKeyboard> = None;
+
+/// Events the USB keyboard's ring has delivered, and reports among them: two
+/// numbers that say whether the endpoint is quiet or the driver is.
+static EVENTS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+static REPORTS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+
+pub fn events() -> (u64, u64) {
+    (
+        EVENTS.load(::core::sync::atomic::Ordering::Relaxed),
+        REPORTS.load(::core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Puts one transfer in the endpoint's ring, waiting for the device to speak.
+fn arm() {
+    // SAFETY: the keyboard is set up before the interrupt handler can run.
+    let keyboard = unsafe { (*core::ptr::addr_of_mut!(KEYBOARD)).as_mut() };
+    let Some(keyboard) = keyboard else {
+        return;
+    };
+    let at = keyboard.endpoint_ring + keyboard.endpoint_index * TRB_BYTES;
+    write64(at, 0, keyboard.report as u64);
+    write32(at, 8, 8);
+    write32(at, 12, (1 << 10) | (1 << 5) | keyboard.endpoint_cycle);
+    keyboard.endpoint_index += 1;
+    if keyboard.endpoint_index == TRBS {
+        keyboard.endpoint_index = 0;
+        keyboard.endpoint_cycle ^= 1;
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // Endpoint one's doorbell target is two: the target is the device context
+    // index, and endpoint zero is index one.
+    // SAFETY: a write to the doorbell array, which the driver mapped.
+    unsafe {
+        let doorbell = keyboard.doorbell as *mut u32;
+        core::ptr::write_volatile(doorbell, 2);
+    }
+}
+
+/// Called from the timer interrupt: takes any report the keyboard has sent,
+/// feeds it into the same key ring the 8042 feeds, and arms the next transfer.
+pub fn poll() {
+    // SAFETY: single core; the handler and the frame loop never run at once.
+    let keyboard = unsafe { (*core::ptr::addr_of_mut!(KEYBOARD)).as_mut() };
+    let Some(keyboard) = keyboard else {
+        return;
+    };
+    let at = keyboard.event + keyboard.event_index * TRB_BYTES;
+    let (status, control) = unsafe {
+        (
+            core::ptr::read_volatile(crate::memory::direct(at + 8) as *const u32),
+            core::ptr::read_volatile(crate::memory::direct(at + 12) as *const u32),
+        )
+    };
+    if control & 1 != keyboard.event_cycle {
+        return;
+    }
+    EVENTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    keyboard.event_index += 1;
+    if keyboard.event_index == TRBS {
+        keyboard.event_index = 0;
+        keyboard.event_cycle ^= 1;
+    }
+    let kind = (control >> 10) & 0x3f;
+    if kind == TRB_TRANSFER_EVENT {
+        let code = (status >> 24) & 0xff;
+        if code == 1 {
+            // A boot-protocol keyboard report: modifiers, reserved, then up to
+            // six key codes. Byte two is the first key held.
+            let usage = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(keyboard.report + 2) as *const u8)
+            };
+            REPORTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: report modifiers ")
+                .push_hex(unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(keyboard.report) as *const u8)
+                } as u64)
+                .push_str(", key ")
+                .push_u64(usage as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            if usage != keyboard.held {
+                if let Some(scancode) = scancode_for(usage) {
+                    if usage != 0 {
+                        crate::drivers::keyboard::feed(scancode);
+                    } else {
+                        // Release: the break code, the make code with the top
+                        // bit set, which is what set one means by a release.
+                        crate::drivers::keyboard::feed(scancode | 0x80);
+                    }
+                }
+                keyboard.held = usage;
+            }
+        }
+        arm();
+    }
+    // Acknowledge the event by moving the dequeue pointer past it.
+    unsafe {
+        let next = (keyboard.event + keyboard.event_index * TRB_BYTES) as u64;
+        core::ptr::write_volatile(keyboard.erdp as *mut u64, next | (1 << 3));
+    }
+}
+
+/// The set-one scancode for a HID keyboard usage. Only the keys this driver has
+/// been shown to need: letters, the digits, space and return. A table that
+/// claims more than it has been tested with is a table that lies on hardware.
+fn scancode_for(usage: u8) -> Option<u8> {
+    match usage {
+        0x04..=0x1d => {
+            // a to z, in the order set one puts them.
+            const LETTERS: [u8; 26] = [
+                0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+            ];
+            Some(LETTERS[(usage - 0x04) as usize])
+        }
+        0x1e..=0x26 => Some(0x02 + (usage - 0x1e) * 2),
+        0x27 => Some(0x0b),
+        0x28 => Some(0x1c),
+        0x2c => Some(0x39),
+        _ => None,
+    }
 }
 
 /// SET_CONFIGURATION(1): a control transfer with no data stage, so the setup

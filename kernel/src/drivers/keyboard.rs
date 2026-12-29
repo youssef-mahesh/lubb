@@ -22,7 +22,17 @@ pub fn keyboard() -> &'static mut Keyboard {
 }
 
 /// Turns one scancode into an event and queues it.
+/// How many bytes this keyboard has been given, from either path: the 8042's
+/// interrupts and the USB driver both end up here, and this is what says they
+/// did.
+static BYTES: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+
+pub fn bytes() -> u64 {
+    BYTES.load(::core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn feed(byte: u8) {
+    BYTES.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
     if let Some(event) = keyboard().byte(byte) {
         crate::core::interrupts::push(event);
     }

@@ -59,6 +59,11 @@ pub fn update() {
     if page == 0 {
         return;
     }
+    // The USB keyboard, if there is one: its reports arrive as transfer events
+    // on its own ring and are taken here, on the same path the machine page is
+    // refreshed on, so both keyboards reach the same key ring from the same
+    // place.
+    crate::drivers::xhci::poll();
     let interrupts = crate::core::interrupts::total();
     let memory = crate::memory::stats();
     let device = crate::drivers::ps2::device();
