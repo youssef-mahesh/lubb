@@ -185,6 +185,7 @@ dependencies = [
  "lubb-desktop",
  "lubb-gfx",
  "lubb-glass",
+ "lubb-kit",
  "lubb-tokens",
 ]
 
