@@ -158,6 +158,29 @@ the scene crate, which is compiled with different flags than the kernel's copy
 way to test that is to build the program with the kernel's flags and see
 whether the corruption follows the flags.
 
+Three more experiments, each of which narrowed it:
+
+- `panels` moved to the front of `Buffers` instead of the back: the fourth
+  element is wrong the same way, so the corruption is not the tail of the
+  returned struct.
+- A `[u64; 6]` copy of the fourth element's slice words taken *inside*
+  `buffers`, the moment the array is built and before anything is returned,
+  is already wrong: the blur pointer reads 0 while its length reads 17200.
+  That rules out the return as well - the words are wrong before the function
+  hands anything back, and they are wrong in a way that changes when unrelated
+  code changes: with the probe in place the blur pointer was null and its
+  length right, without it the pair is (50, 0).
+- `#[inline(never)]` on `panel` changes nothing, so it is not the four calls
+  being merged into one another.
+
+That is the shape of a codegen or aliasing defect rather than a logic error:
+the same call in isolation is sound, the words are already wrong at the point
+of construction, and the values move when the code around them moves. The next
+experiment is to take `&'static mut` out of the arena path - have `Bump` hand
+back a raw pointer and a length and build the slice at the call site - and to
+reproduce the whole thing in a host unit test over the same `Bump`, where a
+miscompile can be told from a mistake.
+
 Until it is understood, the program asks for each panel's buffers itself
 (`scene::panel` per panel) and leaves the array's copy unused, which is why
 the loader's arena is 64 MiB.
