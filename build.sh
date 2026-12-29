@@ -16,6 +16,11 @@ echo "==> building the program the kernel loads"
 (cd prog/hello && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/hello.lds -C link-arg=-zmax-page-size=0x1000" \
   cargo build --release --target x86_64-unknown-none)
 
+echo "==> building the desktop program"
+RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/prog/desktop/desktop.lds \
+  -C link-arg=-zmax-page-size=0x1000 -C strip=debuginfo" \
+  cargo build --release --target x86_64-unknown-none -p lubb-prog-desktop
+
 echo "==> building the kernel"
 cargo build --release -p lubb-os --bin lubb
 

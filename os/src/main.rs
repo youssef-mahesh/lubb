@@ -563,9 +563,106 @@ fn window_frame(
     }
 }
 
+/// Loads one image and runs it: a fresh root, the segments where the file says
+/// and with the flags the file asks for, a stack at the image's stack top, the
+/// counters page, and the entry point in ring 3. The same function for every
+/// program, because a loader that has one path per program is not a loader.
+fn run_image(bytes: &[u8]) {
+    // The second half: map the image into a space of its own and enter it.
+    // Nothing here is assembled by hand - the segments, their flags and the
+    // entry all come from the file.
+    let image = match elf::read(bytes) {
+        Ok(image) => image,
+        Err(fault) => {
+        kernel::memory::print_line("loader: DEFECT, the good image did not read, ", fault.code() as usize, "");
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    };
+    let space = kernel::memory::build_kernel_space().expect("a space for the program");
+    kernel::memory::switch_to_root(space);
+    let mut mapped = 0usize;
+    for segment in image.segments() {
+        let pages = ((segment.memsz + elf::PAGE - 1) / elf::PAGE) as usize;
+        for page in 0..pages {
+        let frame = kernel::memory::user_frame().expect("a frame for the program");
+        let start = page * elf::PAGE as usize;
+        let within = segment.filesz.saturating_sub(start as u64).min(elf::PAGE) as usize;
+        if within > 0 {
+            let from = segment.offset as usize + start;
+            kernel::memory::fill_frame(frame, &bytes[from..from + within]);
+        }
+        let virt = segment.vaddr as usize + start;
+        if let Err(error) =
+            kernel::memory::map_user_page(virt, frame, segment.writable, segment.executable)
+        {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+        mapped += 1;
+        }
+    }
+    // The counters the desktop's panel shows, as a page the program maps
+    // read-only instead of a call it makes. A call would be a scheduler
+    // round trip per number per frame; a page is a load.
+    let stats_frame = kernel::memory::user_frame().expect("a frame for the counters");
+    let memory = kernel::memory::stats();
+    let counters: [u64; 8] = [
+        kernel::core::interrupts::total(),
+        kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
+        kernel::core::interrupts::poll_ticks() as u64,
+        kernel::core::interrupts::poll_worst() as u64,
+        memory.free as u64,
+        memory.used as u64,
+        memory.reserved as u64,
+        0,
+    ];
+    {
+        let mut bytes = [0u8; 64];
+        for (index, value) in counters.iter().enumerate() {
+        bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        kernel::memory::fill_frame(stats_frame, &bytes);
+    }
+    if let Err(error) = kernel::memory::map_user_page(0x0000_0000_7000_0000, stats_frame, false, false) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
+    if let Err(error) = kernel::memory::map_user_page(
+        (image.stack_top - elf::PAGE) as usize,
+        stack_page,
+        true,
+        false,
+    ) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    // The syscall entry checks that a pointer from ring 3 names something
+    // in the program's own space. That space is the image and its stack,
+    // so the range registered is the whole of it, not just the image: a
+    // program that could only pass pointers into its text could not write
+    // a buffer it built.
+    if let Err(error) = kernel::syscall::init((image.base as usize, image.stack_top as usize)) {
+        boot::debug_print(error);
+        unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+    }
+    kernel::memory::print_line("loader: mapped pages ", mapped, "");
+    kernel::memory::print_line("loader: its space is root ", space, "");
+    boot::debug_print("loader: about to enter the image, in ring 3\n");
+    // SAFETY: the image's text and its stack are mapped for ring 3 in this
+    // root, and the GDT and TSS are the ones the demo above already loaded.
+    unsafe { kernel::syscall::enter_user(image.entry as usize, (image.stack_top - 16) as usize) };
+    kernel::memory::restore_root();
+    boot::debug_print("loader: the image returned, back on the kernel's root\n");
+}
+
 /// The program the loader is being built for, built by cargo as its own ELF.
 /// It is embedded here so the machine reads the same bytes a file would give.
 static IMAGE: &[u8] = include_bytes!("../../prog/hello/target/x86_64-unknown-none/release/hello");
+
+/// The desktop's own image: the kit and the desktop, compiled as a program.
+static DESKTOP_IMAGE: &[u8] =
+    include_bytes!("../../target/x86_64-unknown-none/release/desktop-program");
 
 /// Room to break a copy of the image's header in, to prove a bad one is
 /// refused. A loader that only ever sees good input is a loader untested.
@@ -1352,92 +1449,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             }
         }
 
-        // The second half: map the image into a space of its own and enter it.
-        // Nothing here is assembled by hand - the segments, their flags and the
-        // entry all come from the file.
-        let image = match elf::read(IMAGE) {
-            Ok(image) => image,
-            Err(fault) => {
-                kernel::memory::print_line("loader: DEFECT, the good image did not read, ", fault.code() as usize, "");
-                unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-            }
-        };
-        let space = kernel::memory::build_kernel_space().expect("a space for the program");
-        kernel::memory::switch_to_root(space);
-        let mut mapped = 0usize;
-        for segment in image.segments() {
-            let pages = ((segment.memsz + elf::PAGE - 1) / elf::PAGE) as usize;
-            for page in 0..pages {
-                let frame = kernel::memory::user_frame().expect("a frame for the program");
-                let start = page * elf::PAGE as usize;
-                let within = segment.filesz.saturating_sub(start as u64).min(elf::PAGE) as usize;
-                if within > 0 {
-                    let from = segment.offset as usize + start;
-                    kernel::memory::fill_frame(frame, &IMAGE[from..from + within]);
-                }
-                let virt = segment.vaddr as usize + start;
-                if let Err(error) =
-                    kernel::memory::map_user_page(virt, frame, segment.writable, segment.executable)
-                {
-                    boot::debug_print(error);
-                    unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-                }
-                mapped += 1;
-            }
-        }
-        // The counters the desktop's panel shows, as a page the program maps
-        // read-only instead of a call it makes. A call would be a scheduler
-        // round trip per number per frame; a page is a load.
-        let stats_frame = kernel::memory::user_frame().expect("a frame for the counters");
-        let memory = kernel::memory::stats();
-        let counters: [u64; 8] = [
-            kernel::core::interrupts::total(),
-            kernel::core::interrupts::line(kernel::core::interrupts::TIMER_VECTOR) as u64,
-            kernel::core::interrupts::poll_ticks() as u64,
-            kernel::core::interrupts::poll_worst() as u64,
-            memory.free as u64,
-            memory.used as u64,
-            memory.reserved as u64,
-            0,
-        ];
-        {
-            let mut bytes = [0u8; 64];
-            for (index, value) in counters.iter().enumerate() {
-                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
-            }
-            kernel::memory::fill_frame(stats_frame, &bytes);
-        }
-        if let Err(error) = kernel::memory::map_user_page(0x0000_0000_7000_0000, stats_frame, false, false) {
-            boot::debug_print(error);
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-        let stack_page = kernel::memory::user_frame().expect("a frame for the stack");
-        if let Err(error) = kernel::memory::map_user_page(
-            (image.stack_top - elf::PAGE) as usize,
-            stack_page,
-            true,
-            false,
-        ) {
-            boot::debug_print(error);
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-        // The syscall entry checks that a pointer from ring 3 names something
-        // in the program's own space. That space is the image and its stack,
-        // so the range registered is the whole of it, not just the image: a
-        // program that could only pass pointers into its text could not write
-        // a buffer it built.
-        if let Err(error) = kernel::syscall::init((image.base as usize, image.stack_top as usize)) {
-            boot::debug_print(error);
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-        kernel::memory::print_line("loader: mapped pages ", mapped, "");
-        kernel::memory::print_line("loader: its space is root ", space, "");
-        boot::debug_print("loader: about to enter the image, in ring 3\n");
-        // SAFETY: the image's text and its stack are mapped for ring 3 in this
-        // root, and the GDT and TSS are the ones the demo above already loaded.
-        unsafe { kernel::syscall::enter_user(image.entry as usize, (image.stack_top - 16) as usize) };
-        kernel::memory::restore_root();
-        boot::debug_print("loader: the image returned, back on the kernel's root\n");
+        // Two images, loaded the same way: the small one that proves the
+        // loader, and the desktop's own.
+        run_image(IMAGE);
+        run_image(DESKTOP_IMAGE);
     }
 
     let entry_start = boot::rdtsc();
