@@ -1014,6 +1014,20 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         );
         // And the address space knows it: the map put a range in this process's
         // table, so the address names the framebuffer object afterwards.
+        // The machine's copy: a second root, built the way a real space will be
+        // built, mapping the framebuffer and nothing else. Walked rather than
+        // switched to, so a mistake here prints a line instead of stopping the
+        // machine.
+        let second = kernel::memory::build_second_space(mapped).expect("a second space");
+        kernel::memory::print_line("space: second root ", second, "");
+        match kernel::memory::leaf_phys(second, mapped) {
+            Some(phys) => kernel::memory::print_line("space: the screen is there, at ", phys, ""),
+            None => boot::debug_print("space: DEFECT, the screen is not in its own space\n"),
+        }
+        match kernel::memory::leaf_phys(second, kernel::syscall::kernel_stack_range().0) {
+            Some(_) => boot::debug_print("space: DEFECT, the kernel stack is in it too\n"),
+            None => boot::debug_print("space: the kernel stack is not in it, as it should not be\n"),
+        }
         match system.space_lookup(mapped) {
             Some((object, access)) => {
                 kernel::memory::print_line("display: the space names object ", object, "");

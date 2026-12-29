@@ -594,6 +594,45 @@ pub fn read_frame(frame: usize, at: usize, len: usize) -> &'static [u8] {
     unsafe { ::core::slice::from_raw_parts((offset + frame + at) as *const u8, len) }
 }
 
+/// Builds a root for a second address space that maps exactly one page - `virt`,
+/// backed by whatever the live tables put there - and nothing else.
+///
+/// A space is defined as much by what it does not name as by what it does, so
+/// the table is built empty and one entry is written into it. Everything else
+/// in it is absent, which is what a process that was granted nothing gets.
+pub fn build_second_space(virt: usize) -> Result<usize, &'static str> {
+    let offset = unsafe { DIRECT_MAP };
+    let (present, _, phys) = probe(virt);
+    if !present {
+        return Err("space: the address to map is not mapped in the live tables");
+    }
+    let frames = unsafe { allocator() };
+    let root = frames.alloc().ok_or("space: no frame for a root")?.addr();
+    let pdpt = frames.alloc().ok_or("space: no frame for a pdpt")?.addr();
+    let pd = frames.alloc().ok_or("space: no frame for a pd")?.addr();
+    let pt = frames.alloc().ok_or("space: no frame for a page table")?.addr();
+    for frame in [root, pdpt, pd, pt] {
+        zero_frame(frame, offset);
+    }
+    let link = PRESENT | WRITABLE;
+    // Every frame here was just allocated by this function and the direct map
+    // reaches it, which is what both helpers assume.
+    set_slot(root, offset, (virt >> 39) & 511, pdpt as u64 | link);
+    set_slot(pdpt, offset, (virt >> 30) & 511, pd as u64 | link);
+    set_slot(pd, offset, (virt >> 21) & 511, pt as u64 | link);
+    set_slot(pt, offset, (virt >> 12) & 511, phys as u64 | link | USER);
+    Ok(root)
+}
+
+/// What a given root says about one address: the physical page behind it, or
+/// nothing. This walks the table it is handed, not the live one, which is how a
+/// space can be checked before anything runs on it.
+pub fn leaf_phys(root: usize, virt: usize) -> Option<usize> {
+    let offset = unsafe { DIRECT_MAP };
+    live_leaf(offset, root, virt)
+        .map(|(entry, bits)| (entry & PHYS_MASK & !((1u64 << bits) - 1)) as usize)
+}
+
 /// What the live tables say about one address: present, reachable from ring 3,
 /// and the physical address behind it. For diagnosing a mapping.
 pub fn probe(virt: usize) -> (bool, bool, usize) {
