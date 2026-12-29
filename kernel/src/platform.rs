@@ -25,6 +25,9 @@ pub struct Platform {
     /// An AHCI controller: class 0x01, subclass 0x06, programming interface
     /// 0x01.
     pub ahci: bool,
+    /// Where its register block is, and which function answered.
+    pub ahci_bar: u64,
+    pub ahci_at: (u8, u8, u8),
     /// An NVMe controller: class 0x01, subclass 0x08, programming interface
     /// 0x02.
     pub nvme: bool,
@@ -58,6 +61,8 @@ static mut FOUND: Platform = Platform {
     xhci: false,
     ahci: false,
     nvme: false,
+    ahci_bar: 0,
+    ahci_at: (0, 0, 0),
     xhci_bar: 0,
     xhci_at: (0, 0, 0),
     screen_width: 0,
@@ -123,6 +128,8 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
         xhci: false,
         ahci: false,
         nvme: false,
+        ahci_bar: 0,
+        ahci_at: (0, 0, 0),
         xhci_bar: 0,
         xhci_at: (0, 0, 0),
         screen_width: screen.0,
@@ -155,7 +162,13 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                             platform.xhci_bar = base_address(bus, device, function);
                         }
                     }
-                    (0x01, 0x06, 0x01) => platform.ahci = true,
+                    (0x01, 0x06, 0x01) => {
+                        platform.ahci = true;
+                        if platform.ahci_at == (0, 0, 0) {
+                            platform.ahci_at = (bus, device, function);
+                            platform.ahci_bar = base_address(bus, device, function);
+                        }
+                    }
                     (0x01, 0x08, 0x02) => platform.nvme = true,
                     _ => {}
                 }
@@ -266,6 +279,36 @@ fn copy_line(line: &abi::fmt::Buf, bytes: &mut [u8; 160]) -> ([u8; 160], usize) 
         index += 1;
     }
     (*bytes, index)
+}
+
+/// Where the AHCI controller's registers are, and what its base address
+/// register actually said: an I/O-space BAR reads as zero through the address
+/// decode, and that is worth seeing rather than guessing at.
+pub fn describe_ahci(platform: &Platform) -> ([u8; 160], usize) {
+    let mut line = abi::fmt::Buf::new();
+    line.push_str("ahci: bus ")
+        .push_u64(platform.ahci_at.0 as u64)
+        .push_str(" device ")
+        .push_u64(platform.ahci_at.1 as u64)
+        .push_str(" function ")
+        .push_u64(platform.ahci_at.2 as u64)
+        .push_str(", registers at ")
+        .push_hex(platform.ahci_bar)
+        .push_str(", bar0 ")
+        .push_hex(config_read(platform.ahci_at.0, platform.ahci_at.1, platform.ahci_at.2, 0x10) as u64)
+        .push_str(", bar1 ")
+        .push_hex(config_read(platform.ahci_at.0, platform.ahci_at.1, platform.ahci_at.2, 0x14) as u64)
+        .push_str(", command ")
+        .push_hex(config_read(platform.ahci_at.0, platform.ahci_at.1, platform.ahci_at.2, 0x04) as u64)
+        .push_str("\n");
+    let mut bytes = [0u8; 160];
+    let text = line.as_str().as_bytes();
+    let mut index = 0;
+    while index < text.len() && index < bytes.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    (bytes, index)
 }
 
 /// Which input path the system will take, said once at boot.

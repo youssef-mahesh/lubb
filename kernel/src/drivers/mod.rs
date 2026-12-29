@@ -4,6 +4,7 @@
 //! firmware handed over. Each one implements a service trait from the ABI, so
 //! the frame loop never sees the hardware, only the trait.
 
+pub mod ahci;
 pub mod framebuffer;
 pub mod keyboard;
 pub mod ps2;

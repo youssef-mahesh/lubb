@@ -158,6 +158,14 @@ impl Services {
             // whether this machine presents a device at all.
             usb = crate::drivers::xhci::probe(platform.xhci_bar);
         }
+        if platform.ahci {
+            let (line, length) = crate::platform::describe_ahci(&platform);
+            crate::boot::debug_print(
+                // SAFETY: as above.
+                unsafe { core::str::from_utf8_unchecked(&line[..length]) },
+            );
+            crate::drivers::ahci::probe(platform.ahci_bar);
+        }
         // The block: what machine this is and what the system did with it, in
         // one place, in order, short enough to read top to bottom. Everything
         // above it is the working; this is the answer, and it is what a person
