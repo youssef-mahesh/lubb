@@ -47,7 +47,7 @@ p95 minus p5.
 Every margin and gutter is byte identical across all four, which is what makes
 the difference attributable to the glass.
 
-## What ships
+## The material the desktop ships
 
 **`Mid4`, and it is our choice rather than a copy of Apple's number.** It is the
 value where text behind a panel reads as horizontal bands rather than as words,
@@ -76,16 +76,19 @@ Mid4 both times, rim the only variable, across the main panel's left edge at row
 
 31,429 pixels of 1,024,000 change, by up to 113 levels a channel.
 
+**The rim's width is undecided.** Both widths are in front of him with the
+profiles above, and the code's default of 3 px is only the value it had before
+the width became a parameter: it is not a decision. The two readings on record
+are 3 px, because the ramp is the only one that reads as a lit edge rather than
+as a drawn line, and 1 px, because it is the capture's width and the edge keeps
+its boundary at that width. The 2 px middle was offered and has not been
+rendered.
+
 At 1 px the rim stops being a rim and becomes a single pixel, but the panel does
 not lose its boundary: that pixel sits 21 levels above the scene on the lit edge,
 and the face itself differs from the scene behind it. The top edge is weak at
 both widths, 14.99 against a scene of 11.43, because the light is behind that
 edge rather than on it; that is the light's geometry and not the width.
-
-**Three pixels is what the desktop ships.** The 3 px ramp is the only one that
-reads as a lit edge rather than as a drawn line: at 4x the 3 px corner has a
-gradient into the face and the 1 px corner is a bright pixel with a dark one
-behind it, which reads as a stroke.
 
 ## The trap this session hit
 
