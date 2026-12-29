@@ -89,3 +89,50 @@ object has no way to draw. The capability is the framebuffer, not a copy of it.
   into the framebuffer, the glass samples the framebuffer instead. Same pixels,
   same result, but it has to be checked rather than assumed, and the check is a
   frame diff.
+
+## Tearing, as a stated cost
+
+Drawing into the scanout buffer means a region is visible while it is being
+repainted. The window is the whole present: about 5.4 ms of a 16 ms frame, so
+roughly a third of a frame, and during a drag it is the window's old position,
+its new position and the shadow between them. A screenshot cannot show it
+because a screenshot is taken between frames.
+
+Fixing it needs a scanout address we control - a mode-setting driver, which is
+the DRM/KMS role and not a small piece of work - or the second buffer and copy
+that this change removed. It is a trade, made deliberately, not a defect that
+was missed.
+
+## The 1-2 level shift between the two builds: what it is not
+
+Hypothesis: the base is blended onto a framebuffer that still holds the
+previous frame, so every alpha composite pulls a level or two of the old frame
+in. **Killed.** Two frames from the same boot, six seconds apart: 1,566 of
+1,024,000 pixels differ, all of them inside the readouts (bounding box
+190,82-1232,341 - uptime, frame time, ticks, clock), and the backdrop corner is
+byte identical. A blend with the previous frame would accumulate; nothing
+accumulates.
+
+Where the shift between builds actually is, sampled every third pixel:
+
+    region              nonzero samples   max   mean
+    window (Ghimd)                    0     0   0.00
+    main panel face                3650    219   1.38
+    between panels                  743     11   2.84
+    top backdrop                   4070      4   2.64
+    left backdrop                  2500      9   4.35
+    dock strip                     5856     32   4.60
+    bottom bar                     8532    145   4.77
+
+The window is byte identical because a window's pixels come from its own
+canvas. Everything that differs is exactly what the base layer writes into the
+target: the backplate copy and the glass over it. So the mechanism is in the
+base pass's write, not in a blend with the previous frame.
+
+The likely cause, to be confirmed: the old path converted twice (backplate ->
+heap canvas of `u32` words -> framebuffer of the firmware's format) and the new
+path converts once. A conversion done through an intermediate is not the same
+arithmetic as a conversion done directly, and a level or two is exactly what
+that difference looks like. It is testable: compare the backplate's format with
+the framebuffer's, and check whether `copy_rect` takes its same-format fast path
+in both cases or only one.
