@@ -169,7 +169,7 @@ impl Services {
                 // SAFETY: as above.
                 unsafe { core::str::from_utf8_unchecked(&config[..length]) },
             );
-            crate::drivers::ahci::probe(platform.ahci_bar);
+            crate::drivers::ahci::probe(platform.ahci_bar, platform.ahci_bar_size);
         }
         // The block: what machine this is and what the system did with it, in
         // one place, in order, short enough to read top to bottom. Everything

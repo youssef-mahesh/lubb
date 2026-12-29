@@ -51,14 +51,38 @@ fn line(text: &[u8]) {
 }
 
 /// Maps the controller's registers and says what it is.
-pub fn probe(bar: u64) {
+pub fn probe(bar: u64, size: u64) {
     if bar == 0 {
         line(b"ahci: no register block\n");
         return;
     }
-    // Four pages: the generic registers are in the first and the port register
-    // sets run to 0x1100 for 32 ports.
-    let window = match crate::memory::map_mmio(bar as usize, 4) {
+    // The window is the size the controller's own bar mask says it decodes, not
+    // a number this driver picked: the generic registers are in the first page
+    // and the port register sets run to 0x1100 for 32 ports, so a controller
+    // that decodes more than this driver is willing to map is a controller to
+    // refuse rather than to touch past the end of a window.
+    let cap = 16 * 1024u64;
+    if size > cap {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: DEFECT, the register block decodes ")
+            .push_u64(size)
+            .push_str(" bytes, more than this driver maps\n");
+        line(text.as_str().as_bytes());
+        return;
+    }
+    let pages = if size == 0 {
+        4
+    } else {
+        ((size as usize + 4095) / 4096).max(1)
+    };
+    let mut said = abi::fmt::Buf::new();
+    said.push_str("ahci: register block ")
+        .push_u64(size)
+        .push_str(" bytes, ")
+        .push_u64(pages as u64)
+        .push_str(" pages mapped\n");
+    line(said.as_str().as_bytes());
+    let window = match crate::memory::map_mmio(bar as usize, pages) {
         Ok(window) => window,
         Err(_) => {
             line(b"ahci: DEFECT, the register block could not be mapped\n");

@@ -27,6 +27,8 @@ pub struct Platform {
     pub ahci: bool,
     /// Where its register block is, and which function answered.
     pub ahci_bar: u64,
+    /// How many bytes the AHCI register block decodes, from its own bar mask.
+    pub ahci_bar_size: u64,
     pub ahci_at: (u8, u8, u8),
     /// An NVMe controller: class 0x01, subclass 0x08, programming interface
     /// 0x02.
@@ -62,6 +64,7 @@ static mut FOUND: Platform = Platform {
     ahci: false,
     nvme: false,
     ahci_bar: 0,
+        ahci_bar_size: 0,
     ahci_at: (0, 0, 0),
     xhci_bar: 0,
     xhci_at: (0, 0, 0),
@@ -101,6 +104,27 @@ fn config_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
 fn line(text: &[u8]) {
     // SAFETY: every caller passes ASCII it built itself.
     crate::boot::debug_print(unsafe { core::str::from_utf8_unchecked(text) });
+}
+
+/// One bar's size in bytes, from its own mask: the same probe the audit runs,
+/// for the callers that need the number rather than the line. Zero for a bar
+/// that decodes nothing or that is I/O space.
+fn bar_size(bus: u8, device: u8, function: u8, index: usize) -> u64 {
+    let offset = (0x10 + index * 4) as u8;
+    let original = config_read(bus, device, function, offset);
+    if original & 1 != 0 {
+        return 0;
+    }
+    let command = config_read(bus, device, function, 0x04);
+    config_write(bus, device, function, 0x04, command & !0x3);
+    config_write(bus, device, function, offset, 0xffff_ffff);
+    let mask = config_read(bus, device, function, offset);
+    config_write(bus, device, function, offset, original);
+    config_write(bus, device, function, 0x04, command);
+    if mask & 0xffff_fff0 == 0 {
+        return 0;
+    }
+    (!(mask & 0xffff_fff0)).wrapping_add(1) as u64
 }
 
 /// Writes one 32-bit word of PCI configuration space.
@@ -273,6 +297,7 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
         ahci: false,
         nvme: false,
         ahci_bar: 0,
+        ahci_bar_size: 0,
         ahci_at: (0, 0, 0),
         xhci_bar: 0,
         xhci_at: (0, 0, 0),
@@ -311,6 +336,7 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                         if platform.ahci_at == (0, 0, 0) {
                             platform.ahci_at = (bus, device, function);
                             platform.ahci_bar = ahci_base(bus, device, function);
+                            platform.ahci_bar_size = bar_size(bus, device, function, 5);
                         }
                     }
                     (0x01, 0x08, 0x02) => platform.nvme = true,
