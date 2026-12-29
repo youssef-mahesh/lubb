@@ -1,0 +1,126 @@
+# Booting Lubb from a USB stick
+
+This is the shortest path from this repository to the desktop appearing on a
+real machine. It is one file, one program to write it, and one setting in the
+firmware.
+
+**Read the last section before you boot it.** The desktop appears and its clock
+ticks, and nothing responds to the keyboard or the mouse yet, because there is
+no USB driver. That is expected, not a crash.
+
+## What you need
+
+- A USB stick with nothing on it that you want to keep. Writing the image
+  erases the whole stick, not just the space the image uses.
+- The image: `build/lubb-usb.img`, 64 MiB.
+- A machine that boots in UEFI mode. This image has no legacy-BIOS path: the
+  legacy path faults in the kernel's page-table self-check, so it was removed
+  rather than left to fail.
+
+## Building the image
+
+From this repository, with the toolchain the README describes:
+
+    ./build.sh                 # the kernel
+    ./tools/make-usb-image.sh  # build/lubb-usb.img
+
+`make-usb-image.sh` needs `mtools` (`mcopy`), `dosfstools` (`mkfs.vfat`) and
+`sfdisk` as well as the Rust toolchain. On Debian or Ubuntu:
+
+    sudo apt install mtools dosfstools fdisk
+
+The image is a 64 MiB disk with a GPT and one EFI System Partition, FAT32,
+holding three files:
+
+    /EFI/BOOT/BOOTX64.EFI   the bootloader (Limine)
+    /limine.conf            what it boots and at what resolution
+    /kernel                 the kernel
+
+It is a raw image of a whole disk, which is why it is written to the stick
+byte for byte rather than copied onto it.
+
+## Writing it on Windows, with Rufus
+
+1. Download Rufus from <https://rufus.ie>. Take the portable version if you do
+   not want to install anything; it is a single `.exe`.
+2. Plug the stick in and start Rufus.
+3. **Device**: pick the stick. Check the drive letter and the size against
+   what Windows shows for it. This is the step that erases the wrong thing if
+   it is rushed.
+4. **Boot selection**: press `SELECT` and choose `lubb-usb.img`. Rufus may ask
+   whether to open it in ISO mode or DD mode - if the question appears, choose
+   **DD image**. (A raw disk image written in ISO mode produces a stick that
+   does not boot. Newer Rufus detects this image as DD and does not ask.)
+5. **Partition scheme**: GPT. **Target system**: UEFI (non-CSM). Both are what
+   the image already is.
+6. Press `START`, confirm the warning about erasing the device, and wait for
+   `READY`.
+
+### The same thing with balenaEtcher
+
+1. Download Etcher from <https://etcher.balena.io>.
+2. `Flash from file` -> `lubb-usb.img` -> `Select target` -> the stick ->
+   `Flash!`. Etcher writes raw images correctly with no mode to choose.
+
+## The firmware setting
+
+The image is unsigned, so the firmware will refuse it while Secure Boot is on.
+Two settings, both usually under `Security` or `Boot` in the firmware setup:
+
+- **Secure Boot: Disabled.**
+- **CSM / Legacy / "Other OS": Disabled**, so the machine boots in pure UEFI
+  mode. This image has no BIOS path.
+
+How to get into the firmware setup depends on the machine: `F2`, `Del` or `F10`
+at power-on for the setup, and `F12`, `F11` or `F8` for a one-time boot menu.
+The one-time boot menu is usually enough: it lets you pick the stick without
+changing anything permanent, and you only need the setup to turn Secure Boot
+off.
+
+## What you should see
+
+1. The firmware's own logo, then a second or two of black.
+2. The desktop, with the four glass panels, the greeting, and the numbers in
+   the right-hand panel.
+3. The numbers in that panel move: frames counted, the frame interval, the
+   uptime ticking. That is the whole test - if the frames are counting, the
+   kernel is running and the frame loop is alive.
+
+On this project's emulator the desktop is up about 6.6 seconds after power-on,
+of which about 3.9 s is firmware and bootloader and 2.7 s is the program. A
+real machine will be different, in both directions: its firmware is usually
+faster than an emulator's, and its memory and caches are real.
+
+## What will not respond, and why
+
+- **The keyboard does nothing.** UEFI gives the machine a framebuffer and then
+  gives it nothing else. After `ExitBootServices` there is no keyboard unless
+  something drives the USB controller and speaks HID, and nothing here does
+  yet.
+- **The mouse does nothing, and the cursor does not move.** The pointer in the
+  panel is the PS/2 mouse's, which the kernel reads at the legacy ports; a USB
+  mouse is not there.
+- **Nothing can be clicked or typed.** The command bar at the bottom of the
+  screen is drawn, not connected.
+- **The clock is UTC**, because the CMOS real-time clock is read as UTC and
+  nothing converts it.
+- **The storage panel says mock volume.** There is no filesystem yet.
+
+So: watch it come up, watch the numbers move, and then power it off. Nothing
+you press will change anything, and that is the current state of the project
+rather than a fault in your stick.
+
+## If the desktop does not appear
+
+- **The firmware boots straight into Windows instead.** Use the one-time boot
+  menu and pick the stick by name. If it is not listed, Secure Boot is still
+  on, or the stick was written in ISO mode rather than DD.
+- **A black screen with a cursor, or the firmware's shell.** The bootloader was
+  found and the kernel was not, or the firmware refused the loader. Check that
+  the stick has `/EFI/BOOT/BOOTX64.EFI`, `/limine.conf` and `/kernel` at its
+  root - any file manager can open the FAT32 partition and look.
+- **The desktop appears in the corner of a bigger screen.** That is on purpose:
+  the layout is 1280x800 and it is drawn at the top left of whatever the
+  screen is, using the screen's real row pitch. A screen smaller than 1280x800
+  stops the program with a line saying what it found, rather than drawing past
+  the end of the framebuffer.

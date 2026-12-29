@@ -28,10 +28,16 @@ Nothing outside the standard toolchain is downloaded: the tree has three
 libraries in it (`crates/abi`, `crates/elf`, `crates/memory`) and no crates.io
 dependencies.
 
+To boot it on a real machine from a USB stick, see
+**[docs/boot-usb.md](docs/boot-usb.md)**: the image, how to write it on
+Windows, the one firmware setting that matters, and what does and does not
+respond once it is up.
+
 ## How to build it
 
-    ./build.sh        # builds the loader's test program, the kernel, build/kernel.iso
-    ./run.sh          # boots build/kernel.iso in QEMU
+    ./build.sh                 # builds the loader's test program, the kernel, build/kernel.iso
+    ./run.sh                   # boots build/kernel.iso in QEMU
+    ./tools/make-usb-image.sh  # builds build/lubb-usb.img, for a USB stick
 
 `build.sh` needs `build/program.elf`, the program the kernel embeds and runs.
 The kernel embeds that one fixed path and does not know where it came from:

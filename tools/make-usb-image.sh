@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Builds one raw disk image that a USB stick can be written with.
+#
+#   ./tools/make-usb-image.sh
+#
+# Needs: rustup (nightly, x86_64-unknown-none), mtools (mcopy), dosfstools
+# (mkfs.vfat), util-linux (sfdisk), and ./build.sh to have run - it takes the
+# kernel binary that build.sh produced.
+#
+# Produces build/lubb-usb.img: a GPT disk with one EFI System Partition,
+# FAT32, holding the bootloader, its configuration and the kernel. UEFI only:
+# there is no legacy-BIOS path, because that one faults in the kernel's
+# page-table self-check.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+KERNEL=target/x86_64-unknown-none/release/lubb
+IMAGE=build/lubb-usb.img
+ESP=build/esp.fat
+
+# 64 MiB: the kernel is half a megabyte and the bootloader four hundred
+# kilobytes, so this is room to spare. A small image is a fast download and a
+# quick write, and the leftover space is not doing anything.
+SIZE_SECTORS=131072          # 64 MiB at 512 bytes a sector
+PART_START=2048              # 1 MiB in, where a first GPT partition belongs
+PART_SECTORS=$((SIZE_SECTORS - PART_START - 2048))   # keep the backup GPT room
+
+if [ ! -f "$KERNEL" ]; then
+    echo "there is no $KERNEL yet: run ./build.sh first" >&2
+    exit 1
+fi
+
+for tool in mcopy mkfs.vfat sfdisk dd; do
+    if ! command -v "$tool" > /dev/null; then
+        echo "$tool is not installed; the image cannot be built without it" >&2
+        exit 1
+    fi
+done
+
+echo "==> the disk"
+rm -f "$IMAGE"
+dd if=/dev/zero of="$IMAGE" bs=512 count="$SIZE_SECTORS" status=none
+
+# One partition, of the type a UEFI firmware looks for. The GPT is written
+# before anything is copied, so a machine that reads it sees the partition
+# table and the filesystem the firmware will actually open.
+sfdisk --quiet "$IMAGE" <<PARTITION
+label: gpt
+start=$PART_START, size=$PART_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+PARTITION
+
+echo "==> the filesystem"
+# The filesystem is made in its own file and then dropped into place: mkfs
+# and mtools both want to own the whole file, and a partition is an offset
+# into one.
+rm -f "$ESP"
+dd if=/dev/zero of="$ESP" bs=512 count="$PART_SECTORS" status=none
+mkfs.vfat -F 32 -n LUBB "$ESP" > /dev/null
+
+echo "==> the files"
+mmd -i "$ESP" ::/EFI ::/EFI/BOOT
+mcopy -i "$ESP" limine/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$ESP" limine.conf ::/limine.conf
+mcopy -i "$ESP" "$KERNEL" ::/kernel
+
+# The files that must be there, listed from the image itself rather than from
+# what the script believes it did.
+echo "==> in the image"
+mdir -i "$ESP" ::/ ::/EFI/BOOT
+
+dd if="$ESP" of="$IMAGE" bs=512 seek="$PART_START" conv=notrunc status=none
+rm -f "$ESP"
+
+echo "==> done: $IMAGE ($(du -h "$IMAGE" | cut -f1))"
+echo "    write it to a USB stick with Rufus (Windows, 'DD image' mode) or"
+echo "    Etcher, then boot the machine with UEFI and no legacy/CSM."
