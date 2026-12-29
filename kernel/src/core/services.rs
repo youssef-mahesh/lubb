@@ -144,6 +144,11 @@ impl Services {
                 // SAFETY: as above.
                 unsafe { core::str::from_utf8_unchecked(&line[..length]) },
             );
+            let (line, length) = crate::platform::describe_xhci_capabilities(&platform);
+            crate::boot::debug_print(
+                // SAFETY: as above.
+                unsafe { core::str::from_utf8_unchecked(&line[..length]) },
+            );
         }
         // And which input path that adds up to: one line, so the first thing
         // a log says on a machine nobody has booted is whether it was read.

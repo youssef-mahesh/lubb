@@ -192,6 +192,82 @@ pub fn describe_xhci(platform: &Platform) -> ([u8; 128], usize) {
     (bytes, index)
 }
 
+/// The controller's capability registers, read through a window the kernel
+/// maps for itself.
+///
+/// Device registers are not RAM: not in the direct map, must not be cached,
+/// must not be executed. `memory::map_mmio` maps them present, writable,
+/// cache-disabled, write-through and no-execute, into the kernel's own page
+/// tables - the program never sees this address, which is the same capability
+/// rule the screen follows. A line is printed whether the mapping worked or
+/// not, because a driver that cannot reach the block has nothing to say beyond
+/// that.
+pub fn describe_xhci_capabilities(platform: &Platform) -> ([u8; 160], usize) {
+    let mut line = abi::fmt::Buf::new();
+    let mut bytes = [0u8; 160];
+    if platform.xhci_bar == 0 {
+        line.push_str("xhci: no register block to map\n");
+        return copy_line(&line, &mut bytes);
+    }
+    let window = match crate::memory::map_mmio(platform.xhci_bar as usize, 1) {
+        Ok(window) => window,
+        Err(_) => {
+            line.push_str("xhci: DEFECT, the register block could not be mapped\n");
+            return copy_line(&line, &mut bytes);
+        }
+    };
+    // SAFETY: the window maps the controller's own registers, one page, cache
+    // off. The capability registers live in the first 0x18 bytes, inside it.
+    // The first register is CAPLENGTH in its low byte and HCIVERSION in its
+    // high half, so one 32-bit read gets both and there is no half-word access
+    // to get wrong: a 16-bit read of the upper half came back zero on this
+    // controller, which is exactly the kind of quiet mistake a log line catches.
+    let (caplength, version, params1, params2, params3) = unsafe {
+        let base = window as *const u8;
+        let first = core::ptr::read_volatile(base as *const u32) as u64;
+        (
+            first & 0xff,
+            (first >> 16) & 0xffff,
+            core::ptr::read_volatile(base.add(4) as *const u32) as u64,
+            core::ptr::read_volatile(base.add(8) as *const u32) as u64,
+            core::ptr::read_volatile(base.add(0x0c) as *const u32) as u64,
+        )
+    };
+    let slots = params1 & 0xff;
+    let interrupts = (params1 >> 8) & 0x7ff;
+    let ports = (params1 >> 24) & 0xff;
+    line.push_str("xhci: version ")
+        .push_u64(version >> 8)
+        .push_str(".")
+        .push_u64(version & 0xff)
+        .push_str(", caplength ")
+        .push_hex(caplength)
+        .push_str(", slots ")
+        .push_u64(slots)
+        .push_str(", interrupts ")
+        .push_u64(interrupts)
+        .push_str(", ports ")
+        .push_u64(ports)
+        .push_str(", scratchpads ")
+        .push_u64(((params2 >> 21) & 0x1f) << 5 | ((params2 >> 27) & 0x1f))
+        .push_str(", isochronous ")
+        .push_u64(params3 & 0xff)
+        .push_str("\n");
+    copy_line(&line, &mut bytes)
+}
+
+/// Copies a formatted line into a fixed buffer: the printer wants a slice and a
+/// length, not a builder.
+fn copy_line(line: &abi::fmt::Buf, bytes: &mut [u8; 160]) -> ([u8; 160], usize) {
+    let text = line.as_str().as_bytes();
+    let mut index = 0;
+    while index < text.len() && index < bytes.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    (*bytes, index)
+}
+
 /// Which input path the system will take, said once at boot.
 ///
 /// The platform layer is the only place that knows this, and a person reading
