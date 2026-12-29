@@ -9,6 +9,12 @@ description = "Lubb: the kernel. Boot, the framebuffer, PS/2, the clock, the fra
 name = "kernel"
 path = "src/lib.rs"
 
+[features]
+# The whole-file read through the FAT chain: a check, not a boot step. It costs
+# fifty seconds of sector commands, so the default build does not run it.
+# `cargo build --features deep-check`.
+deep-check = []
+
 [dependencies]
 abi = { package = "lubb-abi", path = "../crates/abi" }
 memory = { package = "lubb-memory", path = "../crates/memory" }

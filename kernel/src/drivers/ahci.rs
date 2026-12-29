@@ -626,73 +626,78 @@ pub fn read_disk(window: usize, index: usize) {
 
     // The kernel file, all of it, through the chain: 2.6 MB is five thousand
     // sectors, so this walks the FAT rather than assuming the file is
-    // contiguous, and the hash it prints can be compared against the same
-    // file on the host. FNV-1a, because it is one multiply and one xor and
-    // the host can compute it in a line of Python.
-    if kernel_cluster >= 2 && kernel_size > 0 {
-        let mut hash = 0xcbf29ce484222325u64;
-        let mut cluster = kernel_cluster;
-        let mut remaining = kernel_size;
-        let mut walked = 0u64;
-        let mut bytes = 0u64;
-        let mut defect = false;
-        let mut fat_cached = u64::MAX;
-        while remaining > 0 {
-            let fat_sector = 2080 + ((cluster as u64 * 4) / 512);
-            let fat_offset = ((cluster as u64 * 4) % 512) as usize;
-            // The FAT sector is read every time: the window is the same window
-            // the file sector lands in, so a cached copy does not survive.
-            if !read_lba(&command, 5, fat_sector) {
-                defect = true;
-                break;
+    // contiguous, and the hash it prints can be compared against the same file
+    // on the host. It is behind the deep-check feature because it costs about
+    // fifty seconds of sector commands - 10214 of them, one poll each through
+    // uncached MMIO - and a boot should not pay for a check it does not need.
+    #[cfg(feature = "deep-check")]
+    {
+        if kernel_cluster >= 2 && kernel_size > 0 {
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut cluster = kernel_cluster;
+            let mut remaining = kernel_size;
+            let mut walked = 0u64;
+            let mut bytes = 0u64;
+            let mut defect = false;
+            let mut fat_cached = u64::MAX;
+            while remaining > 0 {
+                let fat_sector = 2080 + ((cluster as u64 * 4) / 512);
+                let fat_offset = ((cluster as u64 * 4) % 512) as usize;
+                // The FAT sector is read every time: the window is the same window
+                // the file sector lands in, so a cached copy does not survive.
+                if !read_lba(&command, 5, fat_sector) {
+                    defect = true;
+                    break;
+                }
+                let _ = fat_cached;
+                let mut next = 0u32;
+                for offset in 0..4 {
+                    let byte = unsafe {
+                        core::ptr::read_volatile((window_data + fat_offset + offset) as *const u8)
+                    };
+                    next |= (byte as u32) << (offset * 8);
+                }
+                next &= 0x0fff_ffff;
+                let lba = 2048 + 1986 + (cluster as u64 - 2);
+                if !read_lba(&command, 5, lba) {
+                    defect = true;
+                    break;
+                }
+                let take = if remaining < 512 { remaining as usize } else { 512 };
+                for offset in 0..take {
+                    let byte = unsafe {
+                        core::ptr::read_volatile((window_data + offset) as *const u8)
+                    };
+                    hash ^= byte as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                bytes += take as u64;
+                remaining -= take as u64;
+                walked += 1;
+                if next >= 0x0fff_fff8 {
+                    break;
+                }
+                cluster = next;
             }
-            let _ = fat_cached;
-            let mut next = 0u32;
-            for offset in 0..4 {
-                let byte = unsafe {
-                    core::ptr::read_volatile((window_data + fat_offset + offset) as *const u8)
-                };
-                next |= (byte as u32) << (offset * 8);
+            let mut text = abi::fmt::Buf::new();
+            if defect {
+                text.push_str("fat: DEFECT, the chain broke after ")
+                    .push_u64(walked)
+                    .push_str(" clusters\n");
+            } else {
+                text.push_str("fat: kernel ")
+                    .push_u64(bytes)
+                    .push_str(" bytes in ")
+                    .push_u64(walked)
+                    .push_str(" clusters, hash ")
+                    .push_hex(hash)
+                    .push_str("\n");
             }
-            next &= 0x0fff_ffff;
-            let lba = 2048 + 1986 + (cluster as u64 - 2);
-            if !read_lba(&command, 5, lba) {
-                defect = true;
-                break;
-            }
-            let take = if remaining < 512 { remaining as usize } else { 512 };
-            for offset in 0..take {
-                let byte = unsafe {
-                    core::ptr::read_volatile((window_data + offset) as *const u8)
-                };
-                hash ^= byte as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            bytes += take as u64;
-            remaining -= take as u64;
-            walked += 1;
-            if next >= 0x0fff_fff8 {
-                break;
-            }
-            cluster = next;
-        }
-        let mut text = abi::fmt::Buf::new();
-        if defect {
-            text.push_str("fat: DEFECT, the chain broke after ")
-                .push_u64(walked)
-                .push_str(" clusters\n");
+            line(text.as_str().as_bytes());
         } else {
-            text.push_str("fat: kernel ")
-                .push_u64(bytes)
-                .push_str(" bytes in ")
-                .push_u64(walked)
-                .push_str(" clusters, hash ")
-                .push_hex(hash)
-                .push_str("\n");
+            line(b"fat: DEFECT, the directory did not name the kernel\n");
         }
-        line(text.as_str().as_bytes());
-    } else {
-        line(b"fat: DEFECT, the directory did not name the kernel\n");
+
     }
 
     // The same read at LBA 1, which on a GPT disk is the header and starts
