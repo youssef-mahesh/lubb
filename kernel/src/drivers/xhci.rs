@@ -59,7 +59,12 @@ const TRB_BYTES: usize = 16;
 /// TRB types this driver uses: a command that asks for a device slot, and the
 /// completion event that answers it.
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_SETUP_STAGE: u32 = 2;
+const TRB_DATA_STAGE: u32 = 3;
+const TRB_STATUS_STAGE: u32 = 4;
 const TRB_COMMAND_COMPLETION: u32 = 33;
+const TRB_TRANSFER_EVENT: u32 = 32;
 
 /// A mapped register block. Every access is a volatile 32-bit access at the
 /// register's own width: a device register read at the wrong width does not
@@ -130,6 +135,26 @@ impl Rings {
             event_index: 0,
             event_cycle: 1,
         })
+    }
+
+    /// Writes a command TRB into the command ring, for `slot` (zero for a
+    /// command about the controller rather than a device).
+    fn push_command_for(&mut self, parameter: u64, status: u32, kind: u32, slot: u32) -> usize {
+        let at = self.command + self.command_index * TRB_BYTES;
+        let cycle = if (self.command_index / TRBS) % 2 == 0 { 1 } else { 0 };
+        // SAFETY: the frame is the kernel's, zeroed, and the direct map reaches
+        // it. The writes are volatile and ordered before the doorbell.
+        unsafe {
+            let base = crate::memory::direct(at);
+            core::ptr::write_volatile(base as *mut u64, parameter);
+            core::ptr::write_volatile(base.add(8) as *mut u32, status);
+            core::ptr::write_volatile(
+                base.add(12) as *mut u32,
+                (kind << 10) | (slot << 24) | cycle,
+            );
+        }
+        self.command_index += 1;
+        at
     }
 
     /// Writes a TRB into the command ring and returns its physical address.
@@ -427,8 +452,10 @@ pub fn probe(bar: u64) -> Summary {
             .push_hex(rings.command as u64)
             .push_str(", event ring ")
             .push_hex(rings.event as u64);
+        let mut granted = 0u32;
         match completion {
             Some((status, control)) => {
+                granted = ((control >> 24) & 0xff) as u32;
                 text.push_str(", slot ")
                     .push_u64(((control >> 24) & 0xff) as u64)
                     .push_str(" after ")
@@ -449,6 +476,18 @@ pub fn probe(bar: u64) -> Summary {
         // interrupt was handled.
         let next = rings.event + rings.event_index * TRB_BYTES;
         registers.write64(runtime + ERDP, (next as u64) | (1 << 3));
+
+        // The rings above are the controller's rings - it is reading them. A
+        // second set of frames would be a second set of rings nobody reads,
+        // which is what the first version of this did: it built new ones for
+        // the device work and waited half a million polls for an event from a
+        // ring the controller had never been told about.
+        if let Some((port, speed)) = first_hid_port(&registers, caplength, ports as u32) {
+            match address_device(&registers, caplength, doorbell_array, &mut rings, port, speed, granted) {
+                Some(slot) => describe_device(&registers, caplength, doorbell_array, &mut rings, slot, port),
+                None => line(b"xhci: DEFECT, the device would not take an address\n"),
+            }
+        }
     } else {
         line(b"xhci: DEFECT, no memory for the rings\n");
     }
@@ -458,4 +497,201 @@ pub fn probe(bar: u64) -> Summary {
         devices: connected,
         enabled: enabled_ports,
     }
+}
+
+/// The first enabled port that is not the mass storage: on this machine the
+/// keyboard and the mouse are the high-speed devices, and the stick is the
+/// SuperSpeed one.
+fn first_hid_port(registers: &Registers, caplength: usize, ports: u32) -> Option<(u32, u32)> {
+    for index in 0..ports {
+        let port = registers.read(caplength + PORT_BASE + index as usize * PORT_STRIDE);
+        let speed = (port >> 10) & 0xf;
+        if port & PORT_CONNECTED != 0 && port & PORT_ENABLED != 0 && speed == 3 {
+            return Some((index + 1, speed));
+        }
+    }
+    None
+}
+
+/// The frames a device needs: its context, the input context that describes
+/// it, and the transfer ring its endpoint zero will use.
+struct Device {
+    context: usize,
+    input: usize,
+    transfer: usize,
+    buffer: usize,
+}
+
+fn write32(physical: usize, offset: usize, value: u32) {
+    // SAFETY: the frame is the kernel's, zeroed, and the direct map reaches it.
+    unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u32, value) }
+}
+
+fn write64(physical: usize, offset: usize, value: u64) {
+    // SAFETY: as above; every offset used here is 8-byte aligned.
+    unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u64, value) }
+}
+
+/// Addresses the device on `port`, and returns the slot it was given.
+fn address_device(
+    registers: &Registers,
+    caplength: usize,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    port: u32,
+    speed: u32,
+    slot: u32,
+) -> Option<u32> {
+    let device = Device {
+        context: crate::memory::user_frames_contiguous(1).ok()?,
+        input: crate::memory::user_frames_contiguous(1).ok()?,
+        transfer: crate::memory::user_frames_contiguous(1).ok()?,
+        buffer: crate::memory::user_frames_contiguous(1).ok()?,
+    };
+    // The slot's context pointer goes into the array the controller already
+    // has; the array entry is one 64-bit address per slot.
+    write64(rings.contexts, 8, device.context as u64);
+
+    // The input context: what to add (slot and endpoint zero), then the slot
+    // context and the endpoint context themselves.
+    write32(device.input, 4, 0b11);
+    // Slot context: one context entry, this speed, this root hub port.
+    write32(device.input, 32, (1 << 27) | (speed << 20));
+    write32(device.input, 36, port << 16);
+    // Endpoint zero: control, 64-byte packets, three retries, dequeue pointer
+    // at the start of the transfer ring with the cycle state set.
+    write32(device.input, 64, 64 << 16);
+    write32(device.input, 68, (3 << 1) | (4 << 3));
+    write64(device.input, 72, (device.transfer as u64) | 1);
+    write32(device.input, 80, 8);
+
+    // The slot the controller gave us goes in the command's slot field: an
+    // Address Device with slot zero is a command about no device, and the
+    // controller answers TRB Error, which is what this did first.
+    // The slot goes in its own field of the command: `kind` is shifted into
+    // the type field, so folding the slot into `kind` produced a control word
+    // that was neither the type nor the slot, and the controller answered TRB
+    // Error for the second time in this file for exactly that reason.
+    rings.push_command_for(device.input as u64, 0, TRB_ADDRESS_DEVICE, slot);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array, 0);
+    let mut polls = 0u32;
+    while polls < 500_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_COMMAND_COMPLETION {
+                let code = (status >> 24) & 0xff;
+                let slot = (control >> 24) & 0xff;
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("xhci: address device on port ")
+                    .push_u64(port as u64)
+                    .push_str(", slot ")
+                    .push_u64(slot as u64)
+                    .push_str(", code ")
+                    .push_u64(code as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                if code == 1 {
+                    // Keep the frames alive: the controller is using them.
+                    core::mem::forget(device);
+                    return Some(slot);
+                }
+                return None;
+            }
+        }
+        polls += 1;
+    }
+    None
+}
+
+/// Reads the device descriptor and prints what the device says it is.
+fn describe_device(
+    registers: &Registers,
+    caplength: usize,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    port: u32,
+) {
+    // The device's own frames were forgotten into the controller's keeping;
+    // the transfer ring is the one this function needs, and it is rebuilt here
+    // from the context the controller was given.
+    let context = crate::memory::read_word(rings.contexts + 8) as usize;
+    let transfer = (crate::memory::read_word(context + 0x20 + 8) & !0xf) as usize;
+    let buffer = match crate::memory::user_frames_contiguous(1) {
+        Ok(buffer) => buffer,
+        Err(_) => {
+            line(b"xhci: DEFECT, no memory for the descriptor\n");
+            return;
+        }
+    };
+
+    // GET_DESCRIPTOR(device, 0, 18): a setup stage, a data stage the device
+    // writes into, and a status stage that says the transfer is over.
+    let mut index = 0usize;
+    let mut cycle = 1u32;
+    let mut push = |parameter: u64, status: u32, control: u32, index: &mut usize, cycle: &mut u32| {
+        let at = transfer + *index * TRB_BYTES;
+        write64(at, 0, parameter);
+        write32(at, 8, status);
+        write32(at, 12, control | *cycle);
+        *index += 1;
+        if *index == TRBS {
+            *index = 0;
+            *cycle ^= 1;
+        }
+    };
+    let setup = 0x80u64 | (6 << 8) | (0x0100 << 16);
+    push(setup, 8, TRB_SETUP_STAGE << 10 | (1 << 6), &mut index, &mut cycle);
+    push(buffer as u64, 18, (TRB_DATA_STAGE << 10) | (1 << 16), &mut index, &mut cycle);
+    push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5) | (1 << 16), &mut index, &mut cycle);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // Doorbell for this slot, endpoint one: endpoint zero is target one.
+    registers.write(doorbell_array + 4 * slot as usize, 1);
+
+    let mut polls = 0u32;
+    let mut done = false;
+    while polls < 1_000_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_TRANSFER_EVENT {
+                let code = (status >> 24) & 0xff;
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("xhci: transfer event, code ")
+                    .push_u64(code as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                done = code == 1;
+                break;
+            }
+        }
+        polls += 1;
+    }
+    if !done {
+        line(b"xhci: DEFECT, no descriptor came back\n");
+        return;
+    }
+    // The descriptor, read through the direct map: the device wrote it there.
+    let mut bytes = [0u8; 18];
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        *byte = unsafe { core::ptr::read_volatile(crate::memory::direct(buffer + offset)) };
+    }
+    let vendor = (bytes[9] as u64) << 8 | bytes[8] as u64;
+    let product = (bytes[11] as u64) << 8 | bytes[10] as u64;
+    let usb = (bytes[3] as u64) << 8 | bytes[2] as u64;
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: port ")
+        .push_u64(port as u64)
+        .push_str(" slot ")
+        .push_u64(slot as u64)
+        .push_str(" vendor ")
+        .push_hex(vendor)
+        .push_str(" product ")
+        .push_hex(product)
+        .push_str(" usb ")
+        .push_u64(usb >> 8)
+        .push_str(".")
+        .push_u64(usb & 0xff)
+        .push_str(", class ")
+        .push_u64(bytes[4] as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
 }
