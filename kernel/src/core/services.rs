@@ -164,6 +164,11 @@ impl Services {
                 // SAFETY: as above.
                 unsafe { core::str::from_utf8_unchecked(&line[..length]) },
             );
+            let (config, length) = crate::platform::describe_config(&platform);
+            crate::boot::debug_print(
+                // SAFETY: as above.
+                unsafe { core::str::from_utf8_unchecked(&config[..length]) },
+            );
             crate::drivers::ahci::probe(platform.ahci_bar);
         }
         // The block: what machine this is and what the system did with it, in

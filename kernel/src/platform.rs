@@ -105,16 +105,42 @@ fn config_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
 /// next register. A 32-bit BAR is read as it is. Linux's pci_read_bases and
 /// SerenityOS's PCI::Address do the same decode, and getting it wrong is a
 /// driver that reads a register block at half an address.
+/// The AHCI register block is BAR5, not BAR0: the specification puts ABAR in
+/// the fifth base address register, and this controller is a real example -
+/// BAR0 through BAR3 read zero and BAR5 reads 0xc1010000. A driver that looks
+/// only at BAR0 concludes the firmware never assigned the controller an
+/// address, which is exactly what this driver concluded until the whole
+/// configuration space was printed.
+fn ahci_base(bus: u8, device: u8, function: u8) -> u64 {
+    let bar5 = base_address_at(bus, device, function, 5);
+    if bar5 != 0 {
+        return bar5;
+    }
+    // Some implementations put it in the first memory BAR instead.
+    for index in 0..5 {
+        let bar = base_address_at(bus, device, function, index);
+        if bar != 0 {
+            return bar;
+        }
+    }
+    0
+}
+
 fn base_address(bus: u8, device: u8, function: u8) -> u64 {
-    let low = config_read(bus, device, function, 0x10);
+    base_address_at(bus, device, function, 0)
+}
+
+fn base_address_at(bus: u8, device: u8, function: u8, index: u8) -> u64 {
+    let offset = 0x10 + index * 4;
+    let low = config_read(bus, device, function, offset);
     if low & 0x1 != 0 {
         // I/O space: not a memory block this driver can use.
         return 0;
     }
     let kind = (low >> 1) & 0b11;
     let low = (low & !0xf) as u64;
-    if kind == 0b10 {
-        let high = config_read(bus, device, function, 0x14) as u64;
+    if kind == 0b10 && index < 5 {
+        let high = config_read(bus, device, function, offset + 4) as u64;
         (high << 32) | low
     } else {
         low
@@ -166,7 +192,7 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                         platform.ahci = true;
                         if platform.ahci_at == (0, 0, 0) {
                             platform.ahci_at = (bus, device, function);
-                            platform.ahci_bar = base_address(bus, device, function);
+                            platform.ahci_bar = ahci_base(bus, device, function);
                         }
                     }
                     (0x01, 0x08, 0x02) => platform.nvme = true,
@@ -279,6 +305,31 @@ fn copy_line(line: &abi::fmt::Buf, bytes: &mut [u8; 160]) -> ([u8; 160], usize) 
         index += 1;
     }
     (*bytes, index)
+}
+
+/// Every dword of a function's PCI configuration space, so a device whose
+/// registers read zero can be looked at whole instead of one field at a time.
+pub fn describe_config(platform: &Platform) -> ([u8; 512], usize) {
+    let mut bytes = [0u8; 512];
+    let mut index = 0;
+    let (bus, device, function) = platform.ahci_at;
+    for offset in (0..64u8).step_by(4) {
+        let value = config_read(bus, device, function, offset);
+        let mut line = abi::fmt::Buf::new();
+        line.push_str("ahci: config ")
+            .push_hex(offset as u64)
+            .push_str(" ")
+            .push_hex(value as u64)
+            .push_str("\n");
+        let text = line.as_str().as_bytes();
+        for byte in text {
+            if index < bytes.len() {
+                bytes[index] = *byte;
+                index += 1;
+            }
+        }
+    }
+    (bytes, index)
 }
 
 /// Where the AHCI controller's registers are, and what its base address

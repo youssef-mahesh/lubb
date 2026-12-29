@@ -44,16 +44,37 @@ pub fn probe(bar: u64) {
     let read = |offset: usize| -> u32 {
         unsafe { core::ptr::read_volatile((window + offset) as *const u32) }
     };
+    // The generic registers, raw, before any of them is interpreted: a
+    // capability register that reads like nonsense is either the wrong address
+    // or the wrong offset, and the numbers say which.
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: generic cap ")
+            .push_hex(read(CAP) as u64)
+            .push_str(", ghc ")
+            .push_hex(read(GHC) as u64)
+            .push_str(", is ")
+            .push_hex(read(IS) as u64)
+            .push_str(", pi ")
+            .push_hex(read(PI) as u64)
+            .push_str(", vs ")
+            .push_hex(read(VS) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    // The version is in VS, not in CAP: CAP's low bits are the port count, and
+    // reading a version out of them produced "version 31.5" from a controller
+    // that is 1.0. NCS counts from zero, so the slot count is one more.
     let cap = read(CAP);
-    let version = cap & 0xffff;
-    let slots = (cap >> 8) & 0x1f;
+    let version = read(VS);
+    let slots = ((cap >> 8) & 0x1f) + 1;
     let ports_implemented = read(PI);
     let ports = ports_implemented.count_ones();
     let mut text = abi::fmt::Buf::new();
     text.push_str("ahci: version ")
-        .push_u64((version >> 8) as u64)
+        .push_u64((version >> 16) as u64)
         .push_str(".")
-        .push_u64((version & 0xff) as u64)
+        .push_u64((version & 0xffff) as u64)
         .push_str(", ")
         .push_u64(slots as u64)
         .push_str(" command slots, ")
@@ -68,16 +89,25 @@ pub fn probe(bar: u64) {
             continue;
         }
         let at = PORT_BASE + index * PORT_STRIDE;
-        let signature = read(at + PORT_SIG);
+        // PxSSTS: bits 0-3 are the device detection state, and three means a
+        // device is present and talking. The signature is only meaningful when
+        // it does, which is why it is printed beside the state and not instead
+        // of it.
         let status = read(at + 0x28);
+        let detection = status & 0xf;
+        let signature = read(at + PORT_SIG) & 0xffff;
         let mut text = abi::fmt::Buf::new();
         text.push_str("ahci: port ")
             .push_u64(index as u64)
-            .push_str(" signature ")
-            .push_hex(signature as u64)
-            .push_str(", status ")
-            .push_hex(status as u64)
-            .push_str("\\n");
+            .push_str(" ");
+        if detection == 3 {
+            text.push_str("device, signature ")
+                .push_hex(signature as u64);
+        } else {
+            text.push_str("no device, detection ")
+                .push_u64(detection as u64);
+        }
+        text.push_str("\n");
         line(text.as_str().as_bytes());
     }
     let _ = (GHC, IS, VS);
