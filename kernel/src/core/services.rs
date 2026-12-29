@@ -149,6 +149,9 @@ impl Services {
                 // SAFETY: as above.
                 unsafe { core::str::from_utf8_unchecked(&line[..length]) },
             );
+            // The controller, reset and walked: the first step that says
+            // whether this machine presents a device at all.
+            crate::drivers::xhci::probe(platform.xhci_bar);
         }
         // And which input path that adds up to: one line, so the first thing
         // a log says on a machine nobody has booted is whether it was read.
