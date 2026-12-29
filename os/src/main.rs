@@ -1066,7 +1066,11 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let canvas = unsafe {
         Surface::from_buffer(canvas.words.as_mut_ptr(), canvas.width, canvas.height, format)
     };
-    let mut compositor = Compositor::new(backplate, canvas);
+    // The desktop's canvas is the framebuffer itself: the base layer is
+    // composed where it is scanned out, so a frame costs no copy for it. The
+    // separate canvas is still allocated and unused until the tearing question
+    // is answered - see docs/display-copy.md.
+    let mut compositor = Compositor::new(backplate, screen.view());
 
     fault::stage(4);
     // 1. The background and the lights in it.

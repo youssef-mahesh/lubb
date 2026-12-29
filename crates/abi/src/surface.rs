@@ -194,6 +194,14 @@ impl Surface {
         }
     }
 
+    /// Whether two surfaces are the same pixels. `present` uses it to skip a
+    /// copy from a surface onto itself, which is what happens once the desktop
+    /// draws straight into the framebuffer: copying a buffer onto itself is not
+    /// a copy, and `copy_nonoverlapping` on one buffer is undefined.
+    pub fn shares_memory_with(&self, other: &Surface) -> bool {
+        self.base == other.base
+    }
+
     pub fn new(
         base: *mut u8,
         width: usize,
