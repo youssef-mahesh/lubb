@@ -279,6 +279,38 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
     task & TFD_ERROR == 0 && task & TFD_BUSY == 0
 }
 
+/// Reads one sector at an LBA into the command's data frame.
+///
+/// The address is split across the FIS the way ATA wants it: low, mid and high
+/// in bytes four, five and six, the expanded low, mid and high in eight, nine
+/// and ten, and the count in twelve and thirteen as sectors minus one. The
+/// count is one everywhere here, and for the EXT commands one means one: zero
+/// would mean sixty-five thousand.
+fn read_lba(command: &Command, slot: usize, lba: u64) -> bool {
+    let mut fis = [0u8; 20];
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0x25;
+    fis[3] = 0;
+    fis[4] = (lba & 0xff) as u8;
+    fis[5] = ((lba >> 8) & 0xff) as u8;
+    fis[6] = ((lba >> 16) & 0xff) as u8;
+    fis[7] = 0x40;
+    fis[8] = ((lba >> 24) & 0xff) as u8;
+    fis[9] = ((lba >> 32) & 0xff) as u8;
+    fis[10] = ((lba >> 40) & 0xff) as u8;
+    fis[11] = 0;
+    fis[12] = 1;
+    fis[13] = 0;
+    // A pattern first, so "nothing arrived" is a different result from "zeros
+    // arrived".
+    for offset in 0..512 {
+        unsafe { core::ptr::write_volatile(crate::memory::direct(command.data + offset), 0xccu8) };
+    }
+    crate::memory::flush_lines(command.data, 512);
+    run(command, slot, &fis)
+}
+
 /// Identifies the device on a port and prints its model, then reads sector zero
 /// and prints what came back.
 pub fn read_disk(window: usize, index: usize) {
@@ -463,6 +495,164 @@ pub fn read_disk(window: usize, index: usize) {
     text.push_str("\n");
     line(text.as_str().as_bytes());
 
+    // The filesystem on the first partition: its boot sector, checked before
+    // anything in it is trusted. 0x55aa in the last two bytes is what every FAT
+    // boot sector ends with, and the BPB's own arithmetic is what says whether
+    // the numbers inside it describe a filesystem at all.
+    if read_lba(&command, 4, 2048) {
+        let byte = |offset: usize| -> u8 {
+            unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) }
+        };
+        let word = |offset: usize| -> u32 {
+            (byte(offset) as u32) | ((byte(offset + 1) as u32) << 8)
+        };
+        let dword = |offset: usize| -> u32 {
+            word(offset) | (word(offset + 2) << 16)
+        };
+        let signature = word(510);
+        let per_sector = word(11);
+        let per_cluster = byte(13) as u32;
+        let reserved = word(14);
+        let fats = byte(16) as u32;
+        let root_entries = word(17);
+        let total = if word(19) != 0 { word(19) } else { dword(32) };
+        let fat_size = if word(22) != 0 { word(22) } else { dword(36) };
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("fat: signature ")
+            .push_hex(signature as u64)
+            .push_str(", ")
+            .push_u64(per_sector as u64)
+            .push_str(" bytes a sector, ")
+            .push_u64(per_cluster as u64)
+            .push_str(" sectors a cluster, ")
+            .push_u64(reserved as u64)
+            .push_str(" reserved, ")
+            .push_u64(fats as u64)
+            .push_str(" fats of ")
+            .push_u64(fat_size as u64)
+            .push_str(", root entries ")
+            .push_u64(root_entries as u64)
+            .push_str(", total ")
+            .push_u64(total as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        let mut text = abi::fmt::Buf::new();
+        let clusters = (total.saturating_sub(reserved + fats * fat_size)) / per_cluster.max(1);
+        text.push_str("fat: cluster count ")
+            .push_u64(clusters as u64)
+            .push_str(", which makes it fat")
+            .push_u64(if clusters < 4085 { 12 } else if clusters < 65525 { 16 } else { 32 })
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    } else {
+        line(b"fat: DEFECT, the partition's boot sector did not come back\n");
+    }
+
+    // The root directory of the FAT32 volume: cluster two, which begins at the
+    // sector after the reserved area and the two FATs. The entries are
+    // thirty-two bytes each, the name is eight characters and three, and a
+    // first byte of zero ends the directory.
+    if read_lba(&command, 5, 2048 + 1986) {
+        for entry in 0..8usize {
+            let base = entry * 32;
+            let first = unsafe {
+                core::ptr::read_volatile((window_data + base) as *const u8)
+            };
+            if first == 0x00 {
+                break;
+            }
+            if first == 0xe5 {
+                continue;
+            }
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("fat: entry ");
+            for offset in 0..8 {
+                let byte = unsafe {
+                    core::ptr::read_volatile((window_data + base + offset) as *const u8)
+                };
+                if byte >= 0x20 && byte < 0x7f {
+                    text.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
+                }
+            }
+            text.push_str(".");
+            for offset in 8..11 {
+                let byte = unsafe {
+                    core::ptr::read_volatile((window_data + base + offset) as *const u8)
+                };
+                if byte >= 0x20 && byte < 0x7f {
+                    text.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
+                }
+            }
+            let mut size = 0u64;
+            for offset in 0..4 {
+                let byte = unsafe {
+                    core::ptr::read_volatile((window_data + base + 28 + offset) as *const u8)
+                };
+                size |= (byte as u64) << (offset * 8);
+            }
+            let attribute = unsafe {
+                core::ptr::read_volatile((window_data + base + 11) as *const u8)
+            };
+            text.push_str(" attribute ")
+                .push_hex(attribute as u64)
+                .push_str(" size ")
+                .push_u64(size)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+    } else {
+        line(b"fat: DEFECT, the root directory did not come back\n");
+    }
+
+    // One file, read back through its own chain: LIMINE~1.CON sits at cluster
+    // 805 with 155 bytes, so it begins at sector 1986 + 805 - 2 past the
+    // partition, and the host says those bytes sum to 12661.
+    if read_lba(&command, 5, 4837) {
+        let mut sum = 0u64;
+        let mut head = abi::fmt::Buf::new();
+        head.push_str("fat: file bytes ");
+        for offset in 0..155usize {
+            let byte = unsafe {
+                core::ptr::read_volatile((window_data + offset) as *const u8)
+            };
+            sum += byte as u64;
+            if offset < 12 {
+                if byte >= 0x20 && byte < 0x7f {
+                    head.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
+                } else {
+                    head.push_str(".");
+                }
+            }
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("fat: 155 bytes of cluster 805 sum to ")
+            .push_u64(sum)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        head.push_str("\n");
+        line(head.as_str().as_bytes());
+    } else {
+        line(b"fat: DEFECT, the file cluster did not come back\n");
+    }
+
+    // The FAT entry for that cluster, which should be the end-of-chain marker:
+    // the first FAT begins at sector 32 of the partition, and cluster 805 is
+    // entry 805 of four bytes.
+    if read_lba(&command, 5, 2086) {
+        let mut next = 0u32;
+        for offset in 0..4 {
+            let byte = unsafe {
+                core::ptr::read_volatile((window_data + 148 + offset) as *const u8)
+            };
+            next |= (byte as u32) << (offset * 8);
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("fat: next cluster after 805 is ")
+            .push_hex(next as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+
     // The same read at LBA 1, which on a GPT disk is the header and starts
     // with the eight characters "EFI PART". Two different sectors with
     // different contents is the proof that the LBA in the FIS is the address
@@ -533,6 +723,64 @@ pub fn read_disk(window: usize, index: usize) {
         }
         computed ^= 0xffff_ffff;
     }
+    // The partition entry array, at the LBA the header named: 128 bytes an
+    // entry, the type GUID first, then the first and last LBA of the partition.
+    // Only the entries that are in use are printed - a zeroed type GUID is an
+    // unused entry, and a table is mostly unused entries.
+    if stored == computed {
+        let mut entries = [0u8; 20];
+        entries[0] = 0x27;
+        entries[1] = 0x80;
+        entries[2] = 0x25;
+        entries[4] = 2; // LBA low: the entry array, per the header
+        entries[7] = 0x40;
+        entries[12] = 1;
+        for offset in 0..512 {
+            unsafe { core::ptr::write_volatile(crate::memory::direct(data + offset), 0xccu8) };
+        }
+        crate::memory::flush_lines(data, 512);
+        if run(&command, 3, &entries) {
+            // Four entries fit in a sector; that is enough to find the ESP on
+            // this image and to prove the walk.
+            for entry in 0..4usize {
+                let base = entry * 128;
+                let mut used = false;
+                for offset in 0..16 {
+                    let byte = unsafe {
+                        core::ptr::read_volatile((window_data + base + offset) as *const u8)
+                    };
+                    if byte != 0 {
+                        used = true;
+                    }
+                }
+                if !used {
+                    continue;
+                }
+                let mut first = 0u64;
+                let mut last = 0u64;
+                for offset in 0..8 {
+                    let low = unsafe {
+                        core::ptr::read_volatile((window_data + base + 32 + offset) as *const u8)
+                    };
+                    let high = unsafe {
+                        core::ptr::read_volatile((window_data + base + 40 + offset) as *const u8)
+                    };
+                    first |= (low as u64) << (offset * 8);
+                    last |= (high as u64) << (offset * 8);
+                }
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("ahci: partition ")
+                    .push_u64(entry as u64)
+                    .push_str(" from ")
+                    .push_u64(first)
+                    .push_str(" to ")
+                    .push_u64(last)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+            }
+        }
+    }
+
     let mut text = abi::fmt::Buf::new();
     text.push_str("ahci: gpt header ")
         .push_u64(header_size as u64)
