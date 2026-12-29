@@ -221,7 +221,9 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
     write32(command.table, prdt, (command.data as u32) & !1);
     write32(command.table, prdt + 4, (command.data >> 32) as u32);
     write32(command.table, prdt + 8, 0);
-    write32(command.table, prdt + 12, 511);
+    // The byte count is length minus one, and the last entry carries the
+    // interrupt-on-completion bit: bit 31 of the description word.
+    write32(command.table, prdt + 12, 511 | (1 << 31));
 
     // The command header: the FIS length in dwords, one PRDT entry, and the
     // table's address in 128-byte units - the field is not in bytes.
@@ -400,8 +402,19 @@ pub fn read_disk(window: usize, index: usize) {
     read_fis[9] = 0;
     read_fis[10] = 0;
     read_fis[11] = 0;
-    read_fis[12] = 0;
+    // One sector. For the EXT commands the count is a sixteen-bit value and
+    // zero means 65536 sectors, not one - unlike the older commands where zero
+    // means 256. Asking for 65536 sectors from a 64 MiB image is a request the
+    // device refuses without transferring anything.
+    read_fis[12] = 1;
     read_fis[13] = 0;
+    // Filled with a pattern before the read, so "nothing arrived" and "a
+    // sector of zeros arrived" cannot be confused: 0xcc left in place is proof
+    // the controller wrote nothing.
+    for offset in 0..512 {
+        unsafe { core::ptr::write_volatile(crate::memory::direct(data + offset), 0xccu8) };
+    }
+    crate::memory::flush_lines(data, 512);
     if !run(&command, 1, &read_fis) {
         line(b"ahci: DEFECT, the read failed\n");
         return;
@@ -428,4 +441,25 @@ pub fn read_disk(window: usize, index: usize) {
         text.push_str("\n");
         line(text.as_str().as_bytes());
     }
+    // The last eight bytes of the sector: a disk with a partition table has
+    // 0x55 0xaa in the final two, and zeros in the first sixty-four bytes are
+    // exactly what a GPT protective MBR looks like - so the tail is what says
+    // the sector that arrived is the sector that is on the disk.
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("ahci: sector 0 tail ");
+    for offset in 504..512 {
+        let byte = unsafe { core::ptr::read_volatile((window_data + offset) as *const u8) };
+        let digit = |value: u8| -> u8 {
+            if value < 10 {
+                b'0' + value
+            } else {
+                b'a' + value - 10
+            }
+        };
+        text.push_str(unsafe {
+            core::str::from_utf8_unchecked(&[digit(byte >> 4), digit(byte & 0xf)])
+        });
+    }
+    text.push_str("\n");
+    line(text.as_str().as_bytes());
 }
