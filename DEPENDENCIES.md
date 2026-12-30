@@ -111,7 +111,12 @@ that keeps them there.
 ```bash
 python3 - <<'PY'   # every [[package]] in Cargo.lock and its dependencies
 PY
-cargo tree --edges normal,build | grep -vE '^lubb|^ring'   # empty: no registry crate
+# the os's normal graph, at e8595ab: six lines, all lubb-*, and ring
+cargo tree -p lubb-os --edges normal --prefix none
+# lubb-abi, lubb-elf, lubb-kernel, lubb-memory, lubb-os, ring
+# the whole workspace, normal and build: no registry crate either
+cargo tree --workspace --edges normal,build --prefix none | grep -vE '^(lubb|ring)'
+# (no output)
 ls limine/ assets/fonts/                                   # what is vendored, and its licence file
 grep -rniE 'copied from|taken from|adapted from|port of|based on|derived from' kernel os crates
 grep -rniE '\blinux\b|\bserenity\b|\bseL4\b|\bfuchsia\b|\bzircon\b|\bredox\b|\bxv6\b|osdev' kernel os crates
