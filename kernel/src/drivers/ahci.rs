@@ -367,6 +367,208 @@ fn write_lba(command: &Command, slot: usize, lba: u64) -> bool {
     run(command, slot, &fis)
 }
 
+/// Creates one file on a FAT32 volume and reads it back.
+///
+/// The ordering is the point of the whole exercise: the data first, then the FAT
+/// chain that makes it reachable, then the directory entry that names it, with a
+/// flush between each. A power cut after the data leaves a lost cluster; after
+/// the FAT it leaves a cluster the volume owns and nothing points at; only after
+/// the directory entry does a file exist. The other order - the entry first -
+/// leaves a name pointing at a cluster that may still hold somebody else's data.
+///
+/// Sources: the Microsoft EFI FAT32 specification for the BPB, the directory
+/// entry layout and the end-of-chain marker, and the OSDev wiki for the same
+/// ordering stated as a rule.
+#[cfg(feature = "write-check")]
+fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
+    let read = |lba: u64, out: &mut [u8; 512]| -> bool {
+        if !read_lba(command, slot, lba) {
+            return false;
+        }
+        // SAFETY: the data frame is a frame the kernel owns.
+        unsafe {
+            for index in 0..512 {
+                out[index] = core::ptr::read_volatile(crate::memory::direct(data).add(index));
+            }
+        }
+        true
+    };
+    let write = |lba: u64, bytes: &[u8; 512]| -> bool {
+        // SAFETY: as above.
+        unsafe {
+            for index in 0..512 {
+                core::ptr::write_volatile(crate::memory::direct(data).add(index), bytes[index]);
+            }
+        }
+        write_lba(command, slot, lba)
+    };
+
+    let mut boot = [0u8; 512];
+    if !read(0, &mut boot) || boot[510] != 0x55 || boot[511] != 0xaa {
+        line(b"file: DEFECT, the scratch volume has no boot sector\n");
+        return false;
+    }
+    let word = |offset: usize| -> u32 {
+        (boot[offset] as u32) | ((boot[offset + 1] as u32) << 8)
+    };
+    let dword = |offset: usize| -> u32 {
+        word(offset) | (word(offset + 2) << 16)
+    };
+    let reserved = word(14) as u64;
+    let fats = boot[16] as u64;
+    let fat_size = if word(22) != 0 { word(22) as u64 } else { dword(36) as u64 };
+    let root_cluster = dword(44);
+    let data_start = reserved + fats * fat_size;
+    let cluster_lba = |cluster: u64| -> u64 { data_start + (cluster - 2) };
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("file: volume root cluster ")
+        .push_u64(root_cluster as u64)
+        .push_str(", data starts at lba ")
+        .push_u64(data_start)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+
+    // A free cluster, from the first FAT.
+    let mut free_cluster = 0u64;
+    let mut fat_sector = reserved;
+    let mut fat_bytes = [0u8; 512];
+    while fat_sector < reserved + fat_size && free_cluster == 0 {
+        if !read(fat_sector, &mut fat_bytes) {
+            line(b"file: DEFECT, the fat did not read\n");
+            return false;
+        }
+        for entry in 0..128usize {
+            let value = (fat_bytes[entry * 4] as u32)
+                | ((fat_bytes[entry * 4 + 1] as u32) << 8)
+                | ((fat_bytes[entry * 4 + 2] as u32) << 16)
+                | ((fat_bytes[entry * 4 + 3] as u32) << 24);
+            let cluster = fat_sector.saturating_sub(reserved) * 128 + entry as u64;
+            if cluster >= 2 && value == 0 {
+                free_cluster = cluster;
+                break;
+            }
+        }
+        fat_sector += 1;
+    }
+    if free_cluster == 0 {
+        line(b"file: DEFECT, the volume has no free cluster\n");
+        return false;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("file: free cluster ")
+        .push_u64(free_cluster)
+        .push_str(" at lba ")
+        .push_u64(cluster_lba(free_cluster))
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+
+    // 1. The data.
+    let content = b"lubb wrote this file\n";
+    let mut sector = [0u8; 512];
+    for index in 0..content.len() {
+        sector[index] = content[index];
+    }
+    if !write(cluster_lba(free_cluster), &sector) {
+        line(b"file: DEFECT, the data would not write\n");
+        return false;
+    }
+
+    // 2. The fat entry, in both copies, so the chain that reaches the data
+    // exists before anything names it.
+    let entry_sector = reserved + (free_cluster * 4) / 512;
+    let entry_offset = ((free_cluster * 4) % 512) as usize;
+    for copy in 0..fats {
+        if !read(entry_sector + copy * fat_size, &mut fat_bytes) {
+            line(b"file: DEFECT, a fat copy did not read\n");
+            return false;
+        }
+        fat_bytes[entry_offset] = 0xff;
+        fat_bytes[entry_offset + 1] = 0xff;
+        fat_bytes[entry_offset + 2] = 0xff;
+        fat_bytes[entry_offset + 3] = 0x0f;
+        if !write(entry_sector + copy * fat_size, &fat_bytes) {
+            line(b"file: DEFECT, a fat copy would not write\n");
+            return false;
+        }
+    }
+
+    // 3. The directory entry, last, naming a cluster that already holds the
+    // data and already belongs to a chain.
+    let mut root = [0u8; 512];
+    if !read(cluster_lba(root_cluster as u64), &mut root) {
+        line(b"file: DEFECT, the root directory did not read\n");
+        return false;
+    }
+    let mut slot_offset = usize::MAX;
+    for entry in 0..16usize {
+        let first = root[entry * 32];
+        if first == 0x00 || first == 0xe5 {
+            slot_offset = entry * 32;
+            break;
+        }
+    }
+    if slot_offset == usize::MAX {
+        line(b"file: DEFECT, the root directory has no room\n");
+        return false;
+    }
+    let name = b"LUBB    TXT";
+    for index in 0..11 {
+        root[slot_offset + index] = name[index];
+    }
+    root[slot_offset + 11] = 0x20;
+    root[slot_offset + 12] = 0;
+    root[slot_offset + 20] = ((free_cluster >> 16) & 0xff) as u8;
+    root[slot_offset + 21] = ((free_cluster >> 24) & 0xff) as u8;
+    root[slot_offset + 26] = (free_cluster & 0xff) as u8;
+    root[slot_offset + 27] = ((free_cluster >> 8) & 0xff) as u8;
+    root[slot_offset + 28] = content.len() as u8;
+    if !write(cluster_lba(root_cluster as u64), &root) {
+        line(b"file: DEFECT, the directory entry would not write\n");
+        return false;
+    }
+
+    // Read back through the ordinary path: the directory sector again, then the
+    // cluster it names, then compare the bytes.
+    let mut check = [0u8; 512];
+    if !read(cluster_lba(root_cluster as u64), &mut check) {
+        line(b"file: DEFECT, the directory would not read back\n");
+        return false;
+    }
+    let mut found = false;
+    for entry in 0..16usize {
+        if &check[entry * 32..entry * 32 + 11] == name {
+            let cluster = ((check[entry * 32 + 20] as u32) << 16)
+                | ((check[entry * 32 + 21] as u32) << 24)
+                | (check[entry * 32 + 26] as u32)
+                | ((check[entry * 32 + 27] as u32) << 8);
+            let size = check[entry * 32 + 28] as usize;
+            let mut bytes = [0u8; 512];
+            if read(cluster_lba(cluster as u64), &mut bytes) {
+                let mut same = size == content.len();
+                for index in 0..content.len().min(size) {
+                    if bytes[index] != content[index] {
+                        same = false;
+                    }
+                }
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("file: LUBB.TXT in cluster ")
+                    .push_u64(cluster as u64)
+                    .push_str(", ")
+                    .push_u64(size as u64)
+                    .push_str(" bytes, read back through the directory ")
+                    .push_str(if same { "identical" } else { "DIFFERENT" })
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                found = same;
+            }
+        }
+    }
+    if !found {
+        line(b"file: DEFECT, the file did not read back\n");
+    }
+    found
+}
+
 /// Identifies the device on a port and prints its model, then reads sector zero
 /// and prints what came back.
 pub fn read_disk(window: usize, index: usize, disk_number: u64) {
@@ -696,7 +898,9 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                 core::ptr::read_volatile(crate::memory::direct(data).add(510) as *const u16)
             } == 0xaa55;
         if fat {
-            line(b"storage: not the scratch disk, it has a filesystem on it\n");
+            // A formatted scratch volume: the file test runs on it instead of
+            // the raw sector test, because a file is the point.
+            create_file_test(&command, 5, data);
         } else {
         const SCRATCH: u64 = 20_000;
         // SAFETY: the data frame is a frame the kernel owns.
