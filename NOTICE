@@ -1,0 +1,80 @@
+# Notices for third-party material in this repository
+
+Lubb is MIT-licensed; the text is in `LICENSE`. This file records the notices
+that other licences require to travel with this source tree. It exists because
+one of them does not travel with the binaries it is usually attached to: the
+bootloader's protocol definitions are copied into the kernel's source.
+
+Nothing here changes the licence of this project or of any file in it.
+
+---
+
+## 1. Limine: the vendored bootloader
+
+`limine/` contains the Limine bootloader: `BOOTX64.EFI`, `limine`,
+`limine-bios.sys`, `limine-bios-cd.bin` and `limine-uefi-cd.bin`, vendored so
+that nothing is fetched at build time. Its licence is BSD-2-Clause and its
+unmodified text is at `limine/LICENSE`. Redistributing those files, in source or
+in a bootable image, carries the obligations below.
+
+## 2. Limine: the protocol definitions copied into the kernel
+
+`kernel/src/boot/mod.rs` states at the top of the file that its struct layouts
+and magic numbers are copied from Limine's
+`limine-protocol/include/limine.h`, version 12. Those definitions are Limine's
+code under the same licence, and they are distributed in this repository's
+source, so the copyright notice, the conditions and the disclaimer follow them
+here:
+
+> Copyright (C) 2019-2026 Mintsuki and contributors.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are met:
+>
+> 1. Redistributions of source code must retain the above copyright notice, this
+>    list of conditions and the following disclaimer.
+>
+> 2. Redistributions in binary form must reproduce the above copyright notice,
+>    this list of conditions and the following disclaimer in the documentation
+>    and/or other materials provided with the distribution.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+> AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+> IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+> DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+> FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+> DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+> SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+> CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+> OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+**This obligation does not depend on how the bootloader is obtained.** It applies
+while `limine/` holds a vendored copy, and it applies if that directory is later
+replaced by a git submodule, a package dependency, or a build step that
+downloads Limine. The copied definitions are in this tree either way, and the
+notice has to be too. Removing this file is only correct if the definitions in
+`kernel/src/boot/mod.rs` are rewritten from the protocol specification rather
+than copied, and that is a change with its own review.
+
+## 3. IBM Plex: the typefaces
+
+`assets/fonts/` contains five IBM Plex files (Sans Regular, Medium, SemiBold;
+Mono Regular, Medium), used by the fault screen and copied into the USB image as
+`PLEX.TTF` for the desktop. They are licensed under the SIL Open Font License
+1.1, "Copyright © 2017 IBM Corp. with Reserved Font Name Plex". The unmodified
+licence text is at `assets/fonts/OFL.txt` and must stay with the fonts. The
+reserved name means a modified version of these fonts may not be distributed
+under the name "Plex".
+
+## 4. Nothing else
+
+The kernel's Rust sources, the build scripts, the tools and the documentation in
+this repository are this project's own work under `LICENSE`. There are no
+crates.io dependencies: `Cargo.lock` lists six packages and every one is
+`lubb-*`. The complete inventory, with the review behind that statement, is in
+`DEPENDENCIES.md`.
+
+If a future change brings in a crate, a copied file, or a vendored binary, this
+file and `DEPENDENCIES.md` change in the same commit. The checklist for deciding
+whether it may come in at all is in `LICENSE-POLICY.md` §5.
