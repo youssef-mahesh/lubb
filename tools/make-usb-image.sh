@@ -87,6 +87,10 @@ done
 printf 'fs0:\\EFI\\BOOT\\BOOTX64.EFI\r\n' > build/startup.nsh
 mcopy -i "$ESP" build/startup.nsh ::/startup.nsh
 
+# Raw sectors outside the filesystem, for the block-device test: they are what a
+# read of the device itself is compared against, and no FAT32 code can reach them.
+python3 tools/make-raw-region.py --image "$IMAGE" --lba 130000 --sectors 8
+
 # The files that must be there, listed from the image itself rather than from
 # what the script believes it did.
 echo "==> in the image"

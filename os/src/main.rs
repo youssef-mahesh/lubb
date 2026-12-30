@@ -721,6 +721,67 @@ fn fixture_tests() {
     }
 }
 
+
+/// A sector read straight off the device, hashed, and printed. This is the block
+/// device, not the filesystem: the sectors it reads are outside the filesystem,
+/// so nothing above can have produced them.
+fn sector_read(lba: u64, label: &str) {
+    let mut sector = [0u8; 512];
+    let ok = kernel::drivers::xhci::disk_sector(lba, &mut sector);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("sector: ")
+        .push_str(label)
+        .push_str(" lba ")
+        .push_u64(lba)
+        .push_str(" read ")
+        .push_u64(if ok { 1 } else { 0 });
+    if ok {
+        text.push_str(" hash ").push_hex(fnv1a(&sector));
+    }
+    text.push_str("\n");
+    boot::debug_print(text.as_str());
+}
+
+/// The raw block-device cases: eight sectors of a pattern that changes every
+/// sector, the same eight read consecutively into one buffer, the image's last
+/// sector, and two reads that are out of range and must be refused rather than
+/// answered with something.
+fn raw_sector_tests() {
+    if !kernel::drivers::xhci::disk_present() {
+        boot::debug_print("sector: no USB disk, the raw sector cases did not run\n");
+        return;
+    }
+    let first = 130000u64;
+    for index in 0..8u64 {
+        sector_read(first + index, "one");
+    }
+    // Consecutive: the same eight sectors, read in order into one buffer.
+    let mut together = [0u8; 8 * 512];
+    let mut read = 0u64;
+    for index in 0..8usize {
+        let mut sector = [0u8; 512];
+        if kernel::drivers::xhci::disk_sector(first + index as u64, &mut sector) {
+            together[index * 512..(index + 1) * 512].copy_from_slice(&sector);
+            read += 1;
+        }
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("sector: consecutive lba ")
+        .push_u64(first)
+        .push_str(" read ")
+        .push_u64(read)
+        .push_str(" hash ")
+        .push_hex(if read == 8 { fnv1a(&together) } else { 0 })
+        .push_str("\n");
+    boot::debug_print(text.as_str());
+    // The boundary: the last sector of the device.
+    let sectors = kernel::drivers::xhci::disk_sectors();
+    sector_read(sectors.saturating_sub(1), "last");
+    // And two that are not there.
+    sector_read(sectors, "past_end");
+    sector_read(0xffff_ffff, "far");
+}
+
 fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let screen = &handover.framebuffer;
     fault::set_screen(screen);
@@ -1470,6 +1531,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             file_program(round > 0);
         }
         fixture_tests();
+        raw_sector_tests();
         // A window, from a program that is not the desktop, started as a
         // process: its own space, its own thread, and a root the scheduler
         // loads when it switches to it. It runs when the desktop below first
