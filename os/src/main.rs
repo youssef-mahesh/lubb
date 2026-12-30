@@ -302,7 +302,12 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     boot::debug_print("loader: about to enter the image, in ring 3\n");
     // SAFETY: the image's text and its stack are mapped for ring 3 in this
     // root, and the GDT and TSS are the ones the demo above already loaded.
-    unsafe { kernel::syscall::enter_user(image.entry as usize, (image.stack_top - 16) as usize) };
+    unsafe {
+        kernel::syscall::enter_user(
+            image.entry as usize,
+            kernel::syscall::user_stack_pointer(image.stack_top as usize),
+        )
+    };
     kernel::memory::restore_root();
     boot::debug_print("loader: the image returned, back on the kernel's root\n");
 }

@@ -201,6 +201,23 @@ fn has_syscall() -> bool {
     leaf.edx & (1 << 11) != 0
 }
 
+/// The stack pointer to hand a program when it enters ring 3.
+///
+/// A function compiled for the C calling convention expects, at its first
+/// instruction, a stack that is eight bytes below a sixteen-byte boundary -
+/// because a call pushed a return address onto an aligned stack. Handing a
+/// program a sixteen-byte-aligned pointer instead puts every frame it builds
+/// eight bytes off, and the compiler is entitled to store to those frames with
+/// an instruction that faults when they are misaligned. That is not a theory:
+/// it is a General Protection fault at a `movdqa`, on a runner's compiler and
+/// not on this machine's.
+///
+/// So the rule lives in one place, and both callers ask for it rather than
+/// subtracting sixteen and hoping.
+pub fn user_stack_pointer(top: usize) -> usize {
+    (top & !0xF) - 8
+}
+
 /// The kernel stack the entry stub and the TSS both use, as (bottom, top).
 pub fn kernel_stack_range() -> (usize, usize) {
     // SAFETY: only the address is taken, and the stack outlives every use.
