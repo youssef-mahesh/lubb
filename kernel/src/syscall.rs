@@ -36,6 +36,7 @@ pub const FILE_OPEN: u64 = 30;
 pub const FILE_READ: u64 = 31;
 pub const FILE_CLOSE: u64 = 32;
 pub const FILE_LIST: u64 = 33;
+pub const FILE_SEEK: u64 = 34;
 
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
@@ -195,6 +196,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         FILE_READ => file_read(a as i64, b as usize, c as usize),
         FILE_CLOSE => crate::files::close(a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
+        FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
         EXIT => exit(a as i32),
         YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),

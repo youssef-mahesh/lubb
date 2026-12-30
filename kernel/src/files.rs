@@ -222,6 +222,37 @@ pub fn close(descriptor: i64) -> i64 {
     }
 }
 
+/// Moves the descriptor's position. SEEK_SET is 0, SEEK_CUR is 1, SEEK_END is
+/// 2: the numbers Linux's lseek(2) uses, so a program written against that
+/// contract asks for the offset it means. A position outside the file is
+/// refused rather than clamped - a silent clamp turns a program's bug into a
+/// short read that looks like the end of the file. Seeking to exactly the size
+/// is allowed, and the next read returns zero, which is how a reader finds the
+/// end.
+pub fn seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
+    // SAFETY: one core, and this is the only writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    let slot = match table.get_mut(descriptor as usize) {
+        Some(slot) if slot.open => slot,
+        _ => return EBADF,
+    };
+    let base = match whence {
+        0 => 0i64,
+        1 => slot.position as i64,
+        2 => slot.size as i64,
+        _ => return EINVAL,
+    };
+    let target = match base.checked_add(offset) {
+        Some(target) => target,
+        None => return EINVAL,
+    };
+    if target < 0 || target > slot.size as i64 {
+        return EINVAL;
+    }
+    slot.position = target as u32;
+    target
+}
+
 /// Writes the root directory into `out` as lines of "NAME.EXT size", and
 /// returns how many bytes it wrote or the length it would have needed.
 pub fn list(out: &mut [u8]) -> i64 {

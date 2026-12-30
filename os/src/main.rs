@@ -337,10 +337,15 @@ fn file_program() {
     syscall_call(30, data_page + 0x100, name.len() as u64, data_page + 0x40, &mut code, &mut at);
     call_with_slot(31, data_page + 0x40, data_page + 0x200, 64, data_page + 0x48, &mut code, &mut at);
     print_slot(data_page + 0x200, data_page + 0x48, &mut code, &mut at);
-    call_with_slot(32, data_page + 0x40, 0, 0, data_page + 0x58, &mut code, &mut at);
-    syscall_call(33, data_page + 0x300, 200, data_page + 0x50, &mut code, &mut at);
-    print_slot(data_page + 0x300, data_page + 0x50, &mut code, &mut at);
-    syscall_call(0, 0, 0, data_page + 0x60, &mut code, &mut at);
+    // The same descriptor, moved: seek to byte 46 (SEEK_SET) and read 11, which
+    // is the second line of the file and nothing else.
+    call_with_slot(34, data_page + 0x40, 46, 0, data_page + 0x50, &mut code, &mut at);
+    call_with_slot(31, data_page + 0x40, data_page + 0x280, 11, data_page + 0x58, &mut code, &mut at);
+    print_slot(data_page + 0x280, data_page + 0x58, &mut code, &mut at);
+    call_with_slot(32, data_page + 0x40, 0, 0, data_page + 0x60, &mut code, &mut at);
+    syscall_call(33, data_page + 0x300, 200, data_page + 0x68, &mut code, &mut at);
+    print_slot(data_page + 0x300, data_page + 0x68, &mut code, &mut at);
+    syscall_call(0, 0, 0, data_page + 0x70, &mut code, &mut at);
     emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
 
     let code_frame = kernel::memory::user_frame().expect("a frame for the file program's code");
@@ -374,12 +379,14 @@ fn file_program() {
     unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
     kernel::memory::restore_root();
     boot::debug_print("file program: back in the kernel\n");
-    let results = kernel::memory::read_frame(data_frame, 0x40, 0x28);
+    let results = kernel::memory::read_frame(data_frame, 0x40, 0x38);
     let labels = [
         "file: open returned ",
         "file: read returned ",
-        "file: list returned ",
+        "file: seek returned ",
+        "file: read after seek returned ",
         "file: close returned ",
+        "file: list returned ",
         "file: exit ",
     ];
     for (slot, chunk) in results.chunks(8).enumerate() {
