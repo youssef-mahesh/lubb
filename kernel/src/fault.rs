@@ -389,13 +389,39 @@ fn decode(pixel: u32) -> abi::Color {
     }
 }
 
-/// The one entry the stub calls. Never returns.
+/// Set before entering ring 3 when the next fault is one the kernel means to
+/// survive: the second process proving that its neighbour's memory is not its
+/// own. The handler prints the fault's own facts and returns to the kernel
+/// instead of painting the fault screen, because a boundary that halts the
+/// machine cannot show that the process behind it is still running.
+pub static RECOVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The one entry the stub calls. Never returns, unless a fault was marked
+/// recoverable before the program that caused it was entered.
 #[no_mangle]
 pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
     let frame = unsafe { &*frame };
     let vector = frame.vector as usize;
     let name = if vector < 32 { NAMES[vector] } else { "?" };
     let long = if vector < 32 { LONG[vector] } else { "UNKNOWN" };
+    if vector == 14 && RECOVER.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        let faulted: u64;
+        // SAFETY: CR2 holds the faulting linear address after a page fault, and
+        // this is that fault's handler.
+        unsafe { asm!("mov {}, cr2", out(reg) faulted) };
+        crate::memory::print_line("fault: page fault at address ", faulted as usize, "");
+        crate::memory::print_line("fault: error code ", frame.error as usize, "");
+        crate::memory::print_line("fault: the instruction was at ", frame.rip as usize, "");
+        crate::memory::print_line(
+            "fault: from ring ",
+            (frame.cs & 3) as usize,
+            ", and the kernel took it back",
+        );
+        // SAFETY: enter_user saved the kernel's stack pointer, and the fault
+        // arrived in ring 3 on the TSS stack, so nothing of the kernel's own
+        // frame is below this one.
+        unsafe { crate::syscall::leave_from_fault() }
+    }
     let stage = unsafe { STAGE as usize };
     let stage_name = STAGES.get(stage).copied().unwrap_or("UNKNOWN");
 

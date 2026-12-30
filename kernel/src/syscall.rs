@@ -308,6 +308,24 @@ fn yield_now() -> i64 {
     }
 }
 
+/// Leaves ring 3 the way an exit does, from a fault rather than from a syscall.
+///
+/// A page fault is a boundary being enforced by the CPU, and a kernel that can
+/// only halt on one cannot say whether the process that owns the memory it
+/// protected is still there. This returns to whoever called `enter_user`, with
+/// the fault's own words already printed by the handler.
+///
+/// # Safety
+/// Only from the fault handler, and only after `enter_user` saved the kernel's
+/// stack pointer in `RETURN_RSP`.
+pub unsafe fn leave_from_fault() -> ! {
+    ::core::arch::asm!(
+        "mov rsp, qword ptr [rip + RETURN_RSP]",
+        "ret",
+        options(noreturn)
+    )
+}
+
 fn exit(code: i32) -> i64 {
     crate::memory::print_line("user: exit code ", code as usize, "");
     // SAFETY: read by the entry stub, the only other reader.

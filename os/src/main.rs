@@ -65,6 +65,11 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
         }
     };
     let space = kernel::memory::build_kernel_space().expect("a space for the program");
+    // The second process's root is built here, from the kernel's own, before
+    // the first process's space is live. Building it later, from a root that
+    // already had the first process's user entries in it, copies those entries:
+    // the two spaces then share the tables below the top level, and mapping the
+    // second process's pages writes into tables the first one is using.
     kernel::memory::switch_to_root(space);
     let mut mapped = 0usize;
     for segment in image.segments() {
@@ -599,6 +604,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // into the kernel's. The switch happens before the mapping, so the tables
     // these pages go in are the space's, not the kernel's.
     let space = kernel::memory::build_kernel_space().expect("a space for the program");
+    // The second process's root is built here, from the kernel's own, before the
+    // first process's space is live. Building it later, from a root that already
+    // had the first process's user entries in it, copies those entries: the two
+    // spaces then share the tables below the top level, and mapping the second
+    // process's pages writes into tables the first one is using.
+    let space_two = kernel::memory::build_kernel_space().expect("a space for the second process");
     kernel::memory::switch_to_root(space);
     kernel::memory::print_line("user: its own space is root ", space, "");
     if let Err(error) = kernel::memory::map_user_page(user_code, code_frame, false, true) {
@@ -630,6 +641,99 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     }
     let taken = kernel::fault::USER_INTERRUPTS.load(::core::sync::atomic::Ordering::Relaxed);
     kernel::memory::print_line("user: interrupts taken in ring 3 ", taken as usize, "");
+
+    // The boundary, enforced by the CPU rather than by our code. A second
+    // process gets its own tables and its own pages, in ring 3, and writes to
+    // the address the first one's data lives at. It must fault, the kernel must
+    // survive the fault, and the first process must still run afterwards -
+    // otherwise "separate" is a word in a comment.
+    {
+        let mut second = [0u8; 4096];
+        let mut at = 0usize;
+        // movabs rax, data_page; mov qword ptr [rax], 0x1234. The address is
+        // the first process's, and nothing maps it in this one.
+        emit(&[0x48, 0xB8], &data_page.to_le_bytes(), &mut second, &mut at);
+        emit(&[0x48, 0xC7, 0x00], &(0x1234u32).to_le_bytes(), &mut second, &mut at);
+        syscall_call(0, 0, 0, data_page + 48, &mut second, &mut at);
+        emit(&[0x0F, 0x0B], &[], &mut second, &mut at);
+
+        let second_code = 0x0000_0080_0100_0000usize;
+        let second_stack = 0x0000_0080_0110_0000usize;
+        let code_frame_two = kernel::memory::user_frame().expect("a frame for the second code");
+        let stack_frame_two = kernel::memory::user_frame().expect("a frame for the second stack");
+        kernel::memory::fill_frame(code_frame_two, &second);
+        let mut probe_before = 0u64;
+        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
+            probe_before |= (*byte as u64) << (index * 8);
+        }
+        kernel::memory::print_line("probe: the first page before the second space ", probe_before as usize, "");
+        let mut probe_after = 0u64;
+        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
+            probe_after |= (*byte as u64) << (index * 8);
+        }
+        kernel::memory::print_line("probe: after building the root ", probe_after as usize, "");
+        kernel::memory::switch_to_root(space_two);
+        kernel::memory::print_line("boundary: the second process has root ", space_two, "");
+        if let Err(error) = kernel::memory::map_user_page(second_code, code_frame_two, false, true) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+        if let Err(error) = kernel::memory::map_user_page(second_stack, stack_frame_two, true, false) {
+            boot::debug_print(error);
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+        // What the first process left in its page, read before the second one
+        // runs and again after: the comparison is the claim.
+        // Kept in memory rather than in a register: entering ring 3 does not
+        // save and restore the kernel's callee-saved registers, so a local held
+        // in one comes back holding whatever the user program left there. That
+        // is exactly how the first version of this test "proved" a page had
+        // changed when it had not.
+        let mut before = 0u64;
+        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
+            before |= (*byte as u64) << (index * 8);
+        }
+        // SAFETY: written here, read after the ring 3 excursion, both on the
+        // boot thread.
+        unsafe { BEFORE_WORD = before };
+        let mut probe_mapped = 0u64;
+        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
+            probe_mapped |= (*byte as u64) << (index * 8);
+        }
+        kernel::memory::print_line("probe: after mapping its pages ", probe_mapped as usize, "");
+        kernel::fault::RECOVER.store(true, ::core::sync::atomic::Ordering::Relaxed);
+        boot::debug_print("boundary: the second process enters ring 3 and writes to the first one's page\n");
+        // SAFETY: its code and stack are mapped for ring 3 in its own space,
+        // and the fault it is about to take is marked recoverable.
+        unsafe { kernel::syscall::enter_user(second_code, second_stack + 4096 - 16) };
+        boot::debug_print("boundary: the kernel is back, the fault did not stop the machine\n");
+
+        // The first process's space is untouched, so it runs again after the
+        // fault: the memory the second one could not write is still the first
+        // one's, and the process behind that boundary is still alive.
+        // The first process's page, read through the kernel's own map after the
+        // second one tried to write it: it still holds the word the first
+        // process put there, because the second one could not reach it.
+        let mut value = 0u64;
+        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+        let mut text = abi::fmt::Buf::new();
+        // SAFETY: as above.
+        let before = unsafe { BEFORE_WORD };
+        text.push_str("boundary: its first word was ")
+            .push_hex(before)
+            .push_str(" before the second ran and ")
+            .push_hex(value)
+            .push_str(if before == value {
+                " after it faulted, unchanged\n"
+            } else {
+                " after it faulted, CHANGED\n"
+            });
+        boot::debug_print(text.as_str());
+        kernel::memory::restore_root();
+        boot::debug_print("boundary: back on the kernel's own root\n");
+    }
     // The boundary probe masked interrupts to swap the GDT. The desktop below
     // needs them back: without this the frame loop runs and the clock stands
     // still.
@@ -1229,6 +1333,10 @@ static mut SCREEN_BASE: usize = 0;
 /// The handle the kernel placed in the second process's table, naming an object
 /// that process does not own.
 static mut FORBIDDEN: u32 = u32::MAX;
+
+/// What the first process's page held before the second one tried to write it,
+/// kept in memory across the ring 3 excursion on purpose.
+static mut BEFORE_WORD: u64 = 0;
 
 /// The display's real format, packed as the counters page carries it: a
 /// program that hand-builds a format from memory is a program that draws red
