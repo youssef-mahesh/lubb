@@ -45,6 +45,25 @@ is built against one definition of a handle and run against another.
    everyone, and the capability work is the wrong round to change the build in.
    The question is left open, not answered by default.
 
+## What would force convergence
+
+This is a deferral with a trigger, not an answer that stands forever. The trees
+converge when any one of these becomes true:
+
+1. **A third file diverges for a reason that is not the package name.** Today the
+   only differences are `ghimd-abi` versus `lubb-abi`, `DisplayInfo::detail` and
+   `NetworkService`. If a security-relevant file needs a difference, the pair is
+   no longer one contract and the check cannot save it.
+2. **A change to `ipc.rs` or `memory.rs` is ever committed to one tree and not
+   the other.** That is the failure the check exists to catch; catching it is
+   the signal to remove the possibility rather than to keep watching for it.
+3. **A second consumer appears** - a driver crate, a test harness or a program
+   that links the ABI from outside these two trees. Three copies of a contract
+   is not a maintenance cost, it is a different design.
+4. **The build already has to reach across the two checkouts** for another
+   reason, at which point the path dependency is free and the argument for
+   carrying the file twice has gone.
+
 ## Consequences
 
 - An ABI change lands as two commits with the same content. The parity check is
