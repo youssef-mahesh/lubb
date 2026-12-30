@@ -15,14 +15,27 @@
 # Needs xorriso (to read the ISO) and mtools (to read the FAT32 volume inside the
 # stick image). Both are already needed by the build.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
+# The arguments are relative to the caller's working directory, and the script
+# changes directory, so they are made absolute first: the CI calls this from the
+# other repository's root, with the artifacts named relative to that root.
 ISO=${1:-build/kernel.iso}
 IMAGE=${2:-build/lubb-usb.img}
+case "$ISO" in /*) ;; *) ISO="$PWD/$ISO" ;; esac
+case "$IMAGE" in /*) ;; *) IMAGE="$PWD/$IMAGE" ;; esac
+
+cd "$(dirname "$0")/.."
 PART_START=2048          # the ESP's first sector, as make-usb-image.sh lays it out
 OFFSET=$((PART_START * 512))
 
 NOTICES=(LICENSE LIMINE-LICENSE OFL.txt)
+
+for tool in xorriso mdir; do
+    if ! command -v "$tool" > /dev/null; then
+        echo "check-notices: $tool is not installed; the artifacts cannot be read without it" >&2
+        exit 1
+    fi
+done
 
 status=0
 
