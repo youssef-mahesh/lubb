@@ -384,7 +384,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
 /// the table is deleted. The object they act on is named by a handle, so the
 /// authority check is the same one a capability invocation will make; what is
 /// still table-shaped is only the number that says "this is a call".
-fn system() -> Option<&'static mut crate::ipc::System> {
+pub fn system() -> Option<&'static mut crate::ipc::System> {
     // SAFETY: the address is written once before ring 3 runs, and a syscall is
     // the only reader. There is one core, so there is no concurrent writer.
     let address = unsafe { SYSTEM };

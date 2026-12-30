@@ -16,6 +16,7 @@ pub mod core;
 pub mod drivers;
 pub mod fault;
 pub mod device;
+pub mod device_bench;
 pub mod files;
 pub mod process;
 pub mod windows;
