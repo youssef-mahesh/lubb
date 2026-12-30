@@ -37,6 +37,11 @@ pub const FILE_READ: u64 = 31;
 pub const FILE_CLOSE: u64 = 32;
 pub const FILE_LIST: u64 = 33;
 pub const FILE_SEEK: u64 = 34;
+/// Windows: a surface a program draws into, which the desktop composites.
+pub const WINDOW_CREATE: u64 = 40;
+pub const WINDOW_ATTACH: u64 = 41;
+pub const WINDOW_PRESENT: u64 = 42;
+pub const WINDOW_INFO: u64 = 43;
 
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
@@ -197,6 +202,10 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         FILE_CLOSE => crate::files::close(a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
         FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
+        WINDOW_CREATE => crate::windows::create(a),
+        WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
+        WINDOW_PRESENT => crate::windows::present(a as usize),
+        WINDOW_INFO => window_info(a as usize, b as usize),
         EXIT => exit(a as i32),
         YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),
@@ -309,6 +318,26 @@ fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
 fn file_list(pointer: usize, len: usize) -> i64 {
     match user_range(pointer, len) {
         Some(bytes) => crate::files::list(bytes),
+        None => EINVAL,
+    }
+}
+
+/// The facts a compositor needs about a window, written into the caller's own
+/// memory: width, height, and whether a frame has been presented. A program
+/// that had to be told these at build time could not use a window it did not
+/// open itself.
+fn window_info(index: usize, pointer: usize) -> i64 {
+    let facts = match crate::windows::info(index) {
+        Some(facts) => facts,
+        None => return EBADF,
+    };
+    match user_range(pointer, 12) {
+        Some(bytes) => {
+            bytes[0..4].copy_from_slice(&(facts.1 as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&(facts.2 as u32).to_le_bytes());
+            bytes[8..12].copy_from_slice(&(if facts.3 { 1u32 } else { 0 }).to_le_bytes());
+            0
+        }
         None => EINVAL,
     }
 }

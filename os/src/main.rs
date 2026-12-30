@@ -398,6 +398,115 @@ fn file_program() {
     }
 }
 
+/// A program that is not the desktop, asking for a window instead of the
+/// screen: it asks the kernel for one, the kernel maps the surface into its own
+/// space at an address the kernel chose, it paints into it, says the frame is
+/// ready, and exits. The desktop composites it from the same frames, read-only.
+fn window_program() {
+    let user_code = 0x0000_0080_0000_0000usize;
+    let user_stack = 0x0000_0080_0010_0000usize;
+    let data_page = 0x0000_0080_0000_2000u64;
+    let mut code = [0u8; 4096];
+    let mut at = 0usize;
+    // create() -> handle, attach(handle, writable) -> where the surface is.
+    syscall_call(40, 0, 0, data_page + 0x40, &mut code, &mut at);
+    call_with_slot(41, data_page + 0x40, 1, 0, data_page + 0x48, &mut code, &mut at);
+    // The surface, filled: mov rdi, AT; mov rcx, BYTES; mov al, 0x5a; rep stosb.
+    emit(&[0xFC], &[], &mut code, &mut at);
+    emit(&[0x48, 0xBF], &(kernel::windows::AT as u64).to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC1], &(kernel::windows::BYTES as u32).to_le_bytes(), &mut code, &mut at);
+    emit(&[0xB0, 0x5A], &[], &mut code, &mut at);
+    emit(&[0xF3, 0xAA], &[], &mut code, &mut at);
+    // A band of another colour across it, so a compositor that puts the wrong
+    // part of the surface on screen is visible rather than plausible: 4096 bytes
+    // starting at row 64, column 112.
+    let band = kernel::windows::AT + (64 * kernel::windows::WIDTH + 112) * 4;
+    emit(&[0x48, 0xBF], &(band as u64).to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC1], &4096u32.to_le_bytes(), &mut code, &mut at);
+    emit(&[0xB0, 0xE7], &[], &mut code, &mut at);
+    emit(&[0xF3, 0xAA], &[], &mut code, &mut at);
+    // The frame is ready.
+    call_with_slot(42, data_page + 0x40, 0, 0, data_page + 0x50, &mut code, &mut at);
+    syscall_call(0, 0, 0, data_page + 0x58, &mut code, &mut at);
+    emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
+
+    let code_frame = kernel::memory::user_frame().expect("a frame for the window program's code");
+    let data_frame = kernel::memory::user_frame().expect("a frame for the window program's data");
+    let stack_frame = kernel::memory::user_frame().expect("a frame for the window program's stack");
+    kernel::memory::fill_frame(code_frame, &code);
+    let space = kernel::memory::build_kernel_space().expect("a space for the window program");
+    kernel::memory::switch_to_root(space);
+    for (address, frame, write, execute) in [
+        (user_code, code_frame, false, true),
+        (data_page as usize, data_frame, true, false),
+        (user_stack, stack_frame, true, false),
+    ] {
+        if let Err(error) = kernel::memory::map_user_page(address, frame, write, execute) {
+            boot::debug_print(error);
+            // SAFETY: a mapping failure here is a kernel defect, not a program's.
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+    boot::debug_print("window program: a program that is not the desktop asks for a window\n");
+    // SAFETY: its code, data and stack are mapped for ring 3 in its own space.
+    unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
+    kernel::memory::restore_root();
+    boot::debug_print("window program: back in the kernel\n");
+    let results = kernel::memory::read_frame(data_frame, 0x40, 0x20);
+    let labels = [
+        "window: create returned ",
+        "window: attach returned ",
+        "window: present returned ",
+        "window: exit ",
+    ];
+    for (slot, chunk) in results.chunks(8).enumerate() {
+        let mut value = 0u64;
+        for (index, byte) in chunk.iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+        kernel::memory::print_line(labels[slot], value as usize, "");
+    }
+    // What the program drew, read back through the kernel's own map of the same
+    // frames: the pixels are the proof that the surface is shared and that the
+    // program could write it, and the count of unexpected bytes is the proof
+    // that nothing else wrote there.
+    if let Some((physical, width, height, presented)) = kernel::windows::info(0) {
+        let mut fill = 0usize;
+        let mut band = 0usize;
+        let mut other = 0usize;
+        for index in 0..kernel::windows::BYTES {
+            // SAFETY: the surface is a run of frames the kernel allocated.
+            let byte = unsafe { core::ptr::read_volatile(kernel::memory::direct(physical + index)) };
+            match byte {
+                0x5A => fill += 1,
+                0xE7 => band += 1,
+                _ => other += 1,
+            }
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("window: the surface holds ")
+            .push_u64(fill as u64)
+            .push_str(" bytes of fill, ")
+            .push_u64(band as u64)
+            .push_str(" of band, ")
+            .push_u64(other as u64)
+            .push_str(" of anything else\n");
+        boot::debug_print(text.as_str());
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("window: ")
+            .push_u64(width as u64)
+            .push_str(" by ")
+            .push_u64(height as u64)
+            .push_str(", presented ")
+            .push_str(if presented { "yes" } else { "NO" })
+            .push_str("\n");
+        boot::debug_print(text.as_str());
+    } else {
+        boot::debug_print("window: DEFECT, no window exists after the program ran\n");
+    }
+    kernel::memory::print_line("window: windows alive ", kernel::windows::count(), "");
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut index = 0;
@@ -1152,6 +1261,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // A file, from a program that is not the desktop, on the volume the
         // storage service mounted above.
         file_program();
+        // A window, from a program that is not the desktop: it draws into a
+        // surface of its own, and the desktop below puts it on screen.
+        window_program();
 
         // Two images, loaded the same way: the small one that proves the
         // loader, and the desktop's own.
