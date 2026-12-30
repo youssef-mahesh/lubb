@@ -84,8 +84,8 @@ files into the ISO root, `tools/make-usb-image.sh` copies them onto the volume,
 and `tools/check-notices.sh` reads both built artifacts and fails if any of the
 three is missing from either root. The ghimd CI runs that check on every push,
 before it boots anything, so an artifact cannot lose its notices silently. Closed
-in the commit that added the notices to the artifacts; see
-`git log --oneline -1 -- tools/check-notices.sh`.
+in `350878b`, the commit that added the notices to the artifacts and the check
+that keeps them there.
 
 ## 5. Open items
 
