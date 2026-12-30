@@ -18,7 +18,7 @@ echo "==> building the program the loader is proved on"
   cargo build --release --target x86_64-unknown-none)
 
 # The kernel embeds build/program.elf, one fixed path, and knows nothing about
-# where it came from: the program is a build output. lubb-system builds the
+# where it came from: the program is a build output. ghimd builds the
 # desktop into exactly this file; with no such file here, the hello program
 # stands in, which is enough to prove the loader and the frame the kernel
 # reaches. Dropping a different ELF at this path boots it with no edit.

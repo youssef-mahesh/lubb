@@ -8,7 +8,7 @@ nothing.
 The desktop is a separate program. The kernel loads it as an ELF image into an
 address space of its own, enters ring 3, and gets out of the way; the program
 owns the frame loop. That program is built in
-**[lubb-system](https://github.com/youssef-mahesh/lubb-system)**, the other half
+**[ghimd](https://github.com/youssef-mahesh/ghimd)**, the other half
 of this project.
 
 This repository is the kernel half. It is private while it is being built.
@@ -43,13 +43,13 @@ respond once it is up.
 The kernel embeds that one fixed path and does not know where it came from:
 **the program is a build output, not a source dependency.** With no such file in
 the tree, `build.sh` copies `prog/hello` there, which proves the loader and the
-boot path. To boot the real desktop, build it in lubb-system and copy the result
+boot path. To boot the real desktop, build it in ghimd and copy the result
 over:
 
-    # in lubb-system
+    # in ghimd
     ./build.sh                        # writes build/program.elf
     # back here
-    cp ../lubb-system/build/program.elf build/program.elf
+    cp ../ghimd/build/program.elf build/program.elf
     ./build.sh && ./run.sh
 
 ### The hash pair
@@ -73,7 +73,7 @@ against what the kernel embedded - never against a number written down here.
 | | |
 | --- | --- |
 | kernel (this repository) | `crates/abi`, `crates/elf`, `crates/memory`, `kernel`, `os`, `prog/hello` |
-| system ([lubb-system](https://github.com/youssef-mahesh/lubb-system)) | `crates/{abi,elf,tokens,gfx,motion,glass,type,widgets,scene}`, `kit`, `desktop`, `prog/desktop` |
+| system ([ghimd](https://github.com/youssef-mahesh/ghimd)) | `crates/{abi,elf,tokens,gfx,motion,glass,type,widgets,scene}`, `kit`, `desktop`, `prog/desktop` |
 
 `crates/abi` and `crates/elf` are in both repositories, byte for byte: the ABI
 is the contract the two halves share, and `elf` is the image format the loader
@@ -86,7 +86,7 @@ fails the build if it is broken.
 ## What works today
 
 Measured on QEMU 6.2 with TCG, no KVM, 512 MB of RAM, a 1280x800 framebuffer and
-OVMF firmware, booting the desktop built from lubb-system:
+OVMF firmware, booting the desktop built from ghimd:
 
 | | |
 | --- | --- |
