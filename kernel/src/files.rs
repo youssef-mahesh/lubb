@@ -178,6 +178,21 @@ pub fn describe(name: &[u8]) {
         .push_u64(filesystem.cluster_bytes() as u64)
         .push_str(" bytes\n");
     crate::boot::debug_print(text.as_str());
+    // What the desktop's Storage row shows about a stick. The row reads the
+    // volume's size and the kernel file's size out of the machine page, and on
+    // an AHCI disk the driver publishes them. A stick has no AHCI driver behind
+    // it, so they are published here instead, from the same volume and the same
+    // directory entry: the size of the volume's data area, and the size of the
+    // file named KERNEL, which is the name the image script writes.
+    if matches!(disk, Disk::Usb) {
+        if let Some(entry) = Fat32::<Volume>::name("kernel").and_then(|wanted| filesystem.find(&wanted)) {
+            let volume_bytes =
+                filesystem.cluster_count() as u64 * filesystem.cluster_bytes() as u64;
+            if volume_bytes > 0 && entry.size > 0 {
+                crate::machine::set_storage(volume_bytes, entry.size as u64);
+            }
+        }
+    }
     let parsed = match core::str::from_utf8(name) {
         Ok(text) => Fat32::<Volume>::name(text.trim_end_matches(['\n', '\r', '\0'])),
         Err(_) => None,
