@@ -19,5 +19,6 @@ deep-check = []
 write-check = []
 
 [dependencies]
+ring = { path = "../crates/ring" }
 abi = { package = "lubb-abi", path = "../crates/abi" }
 memory = { package = "lubb-memory", path = "../crates/memory" }

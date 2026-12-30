@@ -239,8 +239,7 @@ pub fn transfer_counts() -> (u64, u64, u64) {
 /// pointer, one reader at a time.
 struct EventRing {
     base: usize,
-    index: usize,
-    cycle: u32,
+    position: ring::EventRing,
     erdp: usize,
 }
 
@@ -249,44 +248,39 @@ static mut EVENT_RING: Option<EventRing> = None;
 /// The next event the controller has written, or nothing if it has written none.
 /// The position moves past the event before it is handed back, so the same event
 /// is never read twice, whichever caller asks.
+///
+/// The rule for what counts as an event - the cycle bit, and the type that a
+/// written TRB always has and a zeroed one never does - lives in the `ring`
+/// crate, where the host tests can drive it against a ring of numbers. This
+/// function is only the memory: read a control word, read a status word, move
+/// the controller's dequeue pointer.
 fn next_event() -> Option<(u32, u32)> {
     // SAFETY: single core, and the handler and the frame loop never run at once.
     unsafe {
-        let ring = (*core::ptr::addr_of_mut!(EVENT_RING)).as_mut()?;
-        let at = ring.base + ring.index * TRB_BYTES;
-        let base = crate::memory::direct(at);
-        let status = core::ptr::read_volatile(base.add(8) as *const u32);
-        let control = core::ptr::read_volatile(base.add(12) as *const u32);
-        if control & 1 != ring.cycle {
-            return None;
-        }
-        // A TRB the controller has not written is zero, and a zero TRB has a
-        // cycle bit of zero - which matches the driver's own cycle state every
-        // other lap. Reading it as an event is how this driver consumed 501
-        // events out of a sixteen-TRB ring and then reported a device that had
-        // gone quiet. The controller never writes event type zero: it is
-        // reserved. So a matching cycle with a reserved type means the position
-        // has run ahead of the controller, and the honest answer is that there
-        // is no event yet, not an event full of zeroes.
-        let kind = (control >> 10) & 0x3f;
-        if kind == 0 || kind > TRB_NO_OP {
-            return None;
-        }
-        ring.index += 1;
-        if ring.index == TRBS {
-            ring.index = 0;
-            ring.cycle ^= 1;
-        }
-        // The dequeue pointer moves past what was read, as a plain address.
-        // The specification says bit 3 of this register is the event handler
-        // busy bit, write-one-to-clear, and Linux's xhci_update_erst_dequeue()
-        // sets it on every write. This controller does not: with the bit set it
-        // takes the value as an address and writes its next event eight bytes
-        // into the TRB, which is how the driver came to read zeroed TRBs as
-        // events. The address is what both agree on, so the address is what is
-        // written here.
-        let next = (ring.base + ring.index * TRB_BYTES) as u64;
-        core::ptr::write_volatile(ring.erdp as *mut u64, next);
+        let shared = (*core::ptr::addr_of_mut!(EVENT_RING)).as_mut()?;
+        let base = shared.base;
+        let erdp = shared.erdp;
+        let found = shared.position.next(|index| {
+            let at = base + index * TRB_BYTES;
+            // SAFETY: the event ring is a frame the kernel owns, reached through
+            // the direct map.
+            core::ptr::read_volatile(crate::memory::direct(at + 12) as *const u32)
+        })?;
+        let at = base + found * TRB_BYTES;
+        // SAFETY: as above.
+        let (status, control) = (
+            core::ptr::read_volatile(crate::memory::direct(at + 8) as *const u32),
+            core::ptr::read_volatile(crate::memory::direct(at + 12) as *const u32),
+        );
+        // The dequeue pointer moves past what was read, as a plain address. The
+        // specification says bit 3 of this register is the event handler busy
+        // bit, write-one-to-clear, and Linux's xhci_update_erst_dequeue() sets
+        // it on every write. This controller does not: with the bit set it takes
+        // the value as an address and writes its next event eight bytes into the
+        // TRB, which is how the driver came to read zeroed TRBs as events. The
+        // address is what both agree on, so the address is what is written.
+        let next = (base + shared.position.index() * TRB_BYTES) as u64;
+        core::ptr::write_volatile(erdp as *mut u64, next);
         Some((status, control))
     }
 }
@@ -498,8 +492,7 @@ pub fn probe(bar: u64) -> Summary {
         unsafe {
             EVENT_RING = Some(EventRing {
                 base: rings.event,
-                index: rings.event_index,
-                cycle: rings.event_cycle,
+                position: ring::EventRing::new(rings.event_index, rings.event_cycle, TRBS),
                 erdp: registers.window() + runtime + ERDP,
             });
         }
@@ -867,6 +860,68 @@ fn read_into(buffer: usize, length: usize) -> usize {
         }
         Err(_) => 0,
     }
+}
+
+
+/// The device's own identity, read from its device descriptor and printed.
+///
+/// This is the claim "a device was discovered on this port": the vendor and
+/// product ids the device reports, the USB version it speaks, and the class it
+/// claims for itself. Whether it is a disk is a different claim, made later from
+/// the interface descriptor and then from READ CAPACITY, and the log says which
+/// is which. Nothing here is invented: every number is read from the device.
+///
+/// The descriptor is read on the device's own endpoint-zero ring at whatever
+/// position that ring is at, and this function configures nothing - the earlier
+/// attempt to reuse the keyboard's describe_device() from this path set the
+/// configuration a second time and the next control transfer failed.
+fn print_identity(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    port: u32,
+    transfer: usize,
+) {
+    let buffer = match crate::memory::user_frames_contiguous(1) {
+        Ok(buffer) => buffer,
+        Err(_) => {
+            line(b"usb: DEFECT, no memory to read a device descriptor\n");
+            return;
+        }
+    };
+    // GET_DESCRIPTOR(device, 0, 18): request type 0x80, request 6, value 0x0100,
+    // index 0, length 18.
+    let request = 0x80u64 | (6 << 8) | (0x0100 << 16) | (18u64 << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, 18, request) {
+        line(b"usb: identity: the device descriptor did not come back\n");
+        return;
+    }
+    read_into(buffer, 18);
+    let mut bytes = [0u8; 18];
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        *byte = crate::memory::read_word(buffer + offset) as u8;
+    }
+    let vendor = (bytes[9] as u64) << 8 | bytes[8] as u64;
+    let product = (bytes[11] as u64) << 8 | bytes[10] as u64;
+    let usb = (bytes[3] as u64) << 8 | bytes[2] as u64;
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: device discovered on port ")
+        .push_u64(port as u64)
+        .push_str(", slot ")
+        .push_u64(slot as u64)
+        .push_str(", vendor ")
+        .push_hex(vendor)
+        .push_str(", product ")
+        .push_hex(product)
+        .push_str(", usb ")
+        .push_u64(usb >> 8)
+        .push_str(".")
+        .push_u64(usb & 0xff)
+        .push_str(", class ")
+        .push_u64(bytes[4] as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
 }
 
 /// Reads the device descriptor and the configuration, and prints what the
@@ -1874,7 +1929,7 @@ fn prepare_disk(
                 // transport. A log that says "port 1 is a disk" without these
                 // three bytes is a log that asks to be trusted.
                 let mut text = abi::fmt::Buf::new();
-                text.push_str("usb: interface class ")
+                text.push_str("usb: mass storage initialised: interface class ")
                     .push_u64(class as u64)
                     .push_str(" subclass ")
                     .push_u64(subclass as u64)
@@ -1921,6 +1976,10 @@ fn prepare_disk(
     let in_ring = BulkRing::new(in_dci)?;
     let out_ring = BulkRing::new(out_dci)?;
 
+    // Who answered: the device descriptor, read here because this is the last
+    // point on this ring where a control transfer is safe to add - the
+    // configuration is set next, and setting it is what the ring is for.
+    print_identity(registers, doorbell_array, rings, slot, port, transfer);
     // The configuration, then the endpoints: a device's endpoints do not exist
     // until it has been told which configuration to be in.
     set_configuration(registers, doorbell_array, rings, slot, transfer);

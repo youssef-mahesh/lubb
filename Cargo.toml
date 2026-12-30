@@ -3,7 +3,7 @@ resolver = "2"
 # The kernel half: the machine, the contract and the image format. The drawing
 # crates are not here - they live in ghimd, which builds the program this
 # kernel loads.
-members = ["crates/abi", "crates/elf", "crates/memory", "kernel", "os"]
+members = ["crates/abi", "crates/elf", "crates/memory", "crates/ring", "kernel", "os"]
 
 [workspace.package]
 version = "0.1.0"
