@@ -70,6 +70,15 @@ if [ -f build/PLEX.TTF ]; then
     mcopy -i "$ESP" build/PLEX.TTF ::/PLEX.TTF
 fi
 
+# A startup script, so the stick boots on a firmware that finds no boot entry.
+# A machine with an NVRAM entry never reads this file; a machine that has never
+# seen the stick, or a virtual one whose variables were reset, drops to the UEFI
+# shell instead, and a shell with this file in front of it runs the loader and
+# gets on with it. That is the difference between a stick that boots and one that
+# looks broken on the one machine that has not been told about it.
+printf 'fs0:\\EFI\\BOOT\\BOOTX64.EFI\r\n' > build/startup.nsh
+mcopy -i "$ESP" build/startup.nsh ::/startup.nsh
+
 # The files that must be there, listed from the image itself rather than from
 # what the script believes it did.
 echo "==> in the image"
