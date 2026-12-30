@@ -475,7 +475,15 @@ pub fn seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
 }
 
 /// Writes the root directory into `out` as lines of "NAME.EXT size", and
-/// returns how many bytes it wrote or the length it would have needed.
+/// returns how many bytes it wrote.
+///
+/// It truncates rather than overruns, and it returns the truncated length: a
+/// caller that prints the return value prints what is in the buffer and nothing
+/// else. It used to return the length the listing *would* have needed when that
+/// was larger than the buffer, which turned a full root directory into a caller
+/// printing past the end of its buffer - three files added to the volume were
+/// enough to put the serial log's tail into memory that was never text. A count
+/// that describes bytes not written is not a count of anything the caller holds.
 pub fn list(out: &mut [u8]) -> i64 {
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
@@ -526,9 +534,9 @@ pub fn list(out: &mut [u8]) -> i64 {
             }
         }
     });
-    if needed > out.len() {
-        needed as i64
-    } else {
-        written as i64
-    }
+    // `needed` is how long the listing is; `written` is how much of it fits.
+    // The return value is the second, because that is the only number the caller
+    // can safely act on.
+    let _ = needed;
+    written as i64
 }
