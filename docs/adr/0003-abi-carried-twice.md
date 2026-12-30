@@ -35,10 +35,12 @@ is built against one definition of a handle and run against another.
 1. **Carry the two security-relevant files twice, identical.** `ipc.rs` and
    `memory.rs` are the same bytes in both repositories. A change to either is
    two commits, one in each tree, in the same round.
-2. **Check it rather than trust it.** `ghimd/tools/check-abi-parity.sh` compares
-   the two files against the lubb checkout and fails on any difference. ghimd's
-   CI checks out `youssef-mahesh/lubb` beside the system, so the check runs on
-   every push there.
+2. **Check it rather than trust it.** `tools/compare-contract.sh` compares the
+   whole contract, `crates/abi` and `crates/elf`, against the other tree and
+   fails on any difference that `docs/contract-expected.txt` does not record.
+   ghimd's boot job runs it on every push, with `lubb` checked out beside the
+   system. It is one tool for the whole contract, not one per file: a second
+   comparison would be a second thing to keep true.
 3. **Do not converge yet.** Convergence needs one of: a third repository that
    both trees depend on, a git submodule, or a path dependency across two
    checkouts that CI would have to arrange. Each changes how the trees build for
@@ -71,7 +73,9 @@ converge when any one of these becomes true:
 - The check covers `ipc.rs` and `memory.rs`, the two files where a difference is
   a security difference. It does not cover `display.rs`, `mock.rs` or `mod.rs`,
   which have diverged on purpose and are described in both READMEs.
-- A failure of the check is a failure of the build, not a warning. A comment in
-  the script says which file diverged and prints the diff, so the fix is
-  mechanical.
+- A failure of the check is a failure of the build, not a warning. It names each
+  differing file and prints the diff, so the fix is mechanical.
+- A difference that is deliberate goes into `docs/contract-expected.txt` with
+  the file named, not into a second tool and not into a silenced check. The file
+  records a divergence; it does not bless it.
 - If the trees converge later, this ADR is what the next one supersedes.
