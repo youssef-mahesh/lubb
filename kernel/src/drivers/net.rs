@@ -543,7 +543,7 @@ fn tcp_send_payload(
 /// Sources: RFC 1035 sections 4.1 (the message format), 4.1.4 (the question)
 /// and 3.1 (the resource record), and RFC 3596 for the same layout with 28 as
 /// the address type.
-fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4]) {
+fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4]) -> Option<[u8; 4]> {
     const ID: u16 = 0x4c42;
     let mut query = [0u8; 40];
     put_u16(&mut query, 0, ID);
@@ -577,7 +577,7 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
     );
     if !card.send(&frame[..total]) {
         line(b"dns: the question was not transmitted\n");
-        return;
+        return None;
     }
     let mut text = abi::fmt::Buf::new();
     text.push_str("dns: asked ")
@@ -602,7 +602,7 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
         let message = &frame[start..start + length];
         if message.len() < 12 {
             line(b"dns: DEFECT, the answer is shorter than its header\n");
-            return;
+            return None;
         }
         let id = get_u16(message, 0);
         let flags = get_u16(message, 2);
@@ -623,14 +623,14 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
             .push_str("\n");
         line(text.as_str().as_bytes());
         if id != ID {
-            return;
+            return None;
         }
         if flags & 0x8000 == 0 {
             line(b"dns: that is a query, not an answer\n");
-            return;
+            return None;
         }
         if answers == 0 {
-            return;
+            return None;
         }
         // Past the question: labels until a zero length, then type and class.
         let mut at = 12usize;
@@ -640,7 +640,7 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
         at += 1 + 4;
         if at + 12 > message.len() {
             line(b"dns: DEFECT, the answer is cut short\n");
-            return;
+            return None;
         }
         // The answer's name is usually a pointer back to the question, two
         // bytes with the top two bits set.
@@ -654,7 +654,7 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
         }
         if at + 10 > message.len() {
             line(b"dns: DEFECT, the answer is cut short\n");
-            return;
+            return None;
         }
         let kind = get_u16(message, at);
         let class = get_u16(message, at + 2);
@@ -683,9 +683,176 @@ fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4
         }
         text.push_str("\n");
         line(text.as_str().as_bytes());
-        return;
+        if kind == 1 && size == 4 && at + 4 <= message.len() {
+            let mut address = [0u8; 4];
+            address.copy_from_slice(&message[at..at + 4]);
+            return Some(address);
+        }
+        return None;
     }
     line(b"dns: no answer from the name server\n");
+    None
+}
+
+/// One HTTP request over the connection the handshake opened, and the response
+/// read back far enough to say what the server said.
+///
+/// A browser's job is to read a stream until the headers end and then until the
+/// body does; this reads until the headers end, prints the status line and the
+/// header count, and stops. HTTP/1.0 in the request means the server closes the
+/// connection after the body, which is what makes a close rather than a length
+/// the end of the message.
+///
+/// Source: RFC 9112 section 2.1 for the request line and 6 for the message body
+/// length rules; the header block ending at an empty line is RFC 9110 section 5.
+fn http_get(
+    card: &mut Card,
+    mac: [u8; 6],
+    gateway_mac: [u8; 6],
+    our_ip: [u8; 4],
+    peer: [u8; 4],
+    host: &[u8],
+) {
+    let our_port: u16 = 40001;
+    let mut sequence: u32 = 2000;
+    let mut frame = [0u8; BUFFER];
+    let mut segment = [0u8; 20];
+    let syn = match tcp_send_wait(
+        card, mac, gateway_mac, our_ip, peer, 80, our_port, sequence, 0, 0x02, &mut frame, &mut segment,
+    ) {
+        Some(syn) if syn.flags & 0x12 == 0x12 && syn.acknowledgement == sequence + 1 => syn,
+        _ => {
+            line(b"http: no handshake with the server\n");
+            return;
+        }
+    };
+    sequence += 1;
+    let mut peer_sequence = syn.sequence + 1;
+    let length = tcp_segment(&mut segment, our_port, 80, sequence, peer_sequence, 0x10);
+    let total = ipv4_tcp(&mut frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
+    if !card.send(&frame[..total]) {
+        line(b"http: the handshake's third segment was not transmitted\n");
+        return;
+    }
+
+    let mut request = [0u8; 96];
+    let mut at = 0usize;
+    for part in [b"GET / HTTP/1.0\r\nHost: ".as_slice(), host, b"\r\n\r\n".as_slice()] {
+        request[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("http: GET / to ")
+        .push_str(ip_text(peer).as_str())
+        .push_str(":80, ")
+        .push_u64(at as u64)
+        .push_str(" bytes of request\n");
+    line(text.as_str().as_bytes());
+
+    let mut payload_segment = [0u8; 128];
+    let sent = tcp_segment_with(&mut payload_segment, our_port, 80, sequence, peer_sequence, 0x18, &request[..at]);
+    let total = ipv4_tcp(&mut frame, mac, gateway_mac, our_ip, peer, &payload_segment[..sent]);
+    if !card.send(&frame[..total]) {
+        line(b"http: the request was not transmitted\n");
+        return;
+    }
+    sequence += at as u32;
+
+    let mut body = [0u8; 512];
+    let mut received_bytes = 0usize;
+    let mut segments = 0usize;
+    let mut headers_end = 0usize;
+    for _ in 0..16 {
+        let got = match card.receive(&mut frame, 4_000_000) {
+            Some(got) => got,
+            None => break,
+        };
+        let reply = match segment_of(&frame, got) {
+            Some(reply) => reply,
+            None => continue,
+        };
+        if reply.source_port != 80 || reply.target_port != our_port {
+            continue;
+        }
+        segments += 1;
+        let (start, len) = payload_of(&frame, got).unwrap_or((0, 0));
+        for index in 0..len {
+            if received_bytes < body.len() {
+                body[received_bytes] = frame[start + index];
+                received_bytes += 1;
+            }
+        }
+        if reply.checksum_ok {
+            peer_sequence += len as u32;
+        }
+        if reply.flags & 0x01 != 0 {
+            peer_sequence += 1;
+        }
+        // Acknowledge what arrived, which is what keeps the server sending.
+        let ack = tcp_segment(&mut segment, our_port, 80, sequence, peer_sequence, 0x10);
+        let total = ipv4_tcp(&mut frame, mac, gateway_mac, our_ip, peer, &segment[..ack]);
+        let _ = card.send(&frame[..total]);
+        if headers_end == 0 {
+            let mut index = 0usize;
+            while index + 3 < received_bytes {
+                if body[index] == b'\r'
+                    && body[index + 1] == b'\n'
+                    && body[index + 2] == b'\r'
+                    && body[index + 3] == b'\n'
+                {
+                    headers_end = index + 4;
+                    break;
+                }
+                index += 1;
+            }
+        }
+        if headers_end != 0 {
+            break;
+        }
+        if reply.flags & 0x01 != 0 {
+            break;
+        }
+    }
+
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("http: ")
+        .push_u64(segments as u64)
+        .push_str(" segments, ")
+        .push_u64(received_bytes as u64)
+        .push_str(" bytes, headers end at ")
+        .push_u64(headers_end as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    if received_bytes > 0 {
+        // The status line, which is the first line of the response and the one
+        // fact a reader needs before anything else in it.
+        let mut end = 0usize;
+        while end + 1 < received_bytes && !(body[end] == b'\r' && body[end + 1] == b'\n') {
+            end += 1;
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("http: status \"");
+        for byte in body[..end].iter() {
+            let byte = *byte;
+            if byte >= 0x20 && byte < 0x7f {
+                text.push_str(unsafe { core::str::from_utf8_unchecked(&[byte]) });
+            }
+        }
+        text.push_str("\"\n");
+        line(text.as_str().as_bytes());
+    }
+
+    // Close, the same way the other exchange does: our fin, then theirs.
+    let fin = tcp_send_wait(card, mac, gateway_mac, our_ip, peer, 80, our_port, sequence, peer_sequence, 0x11, &mut frame, &mut segment);
+    if let Some(reply) = fin {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("http: closed, flags ")
+            .push_hex(reply.flags as u64)
+            .push_str(", acknowledgement ")
+            .push_u64(reply.acknowledgement as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
 }
 
 /// A TCP connection opened and closed, with every number checked: the
@@ -1117,6 +1284,27 @@ fn udp_of(frame: &[u8], length: usize) -> Option<(usize, usize, [u8; 4], u16, u1
     let mut source = [0u8; 4];
     source.copy_from_slice(&frame[26..30]);
     Some((start, length - start, source, get_u16(frame, 34), get_u16(frame, 36)))
+}
+
+/// Where a TCP segment's payload is in the frame, and how long it is. A segment
+/// with no payload is a length of zero and not an error: an acknowledgement is
+/// a segment with nothing in it.
+fn payload_of(frame: &[u8], length: usize) -> Option<(usize, usize)> {
+    if length < 54 || get_u16(frame, 12) != 0x0800 || frame[23] != 6 {
+        return None;
+    }
+    let header = ((frame[14] & 0xf) as usize) * 4;
+    let tcp = 14 + header;
+    if tcp + 20 > length {
+        return None;
+    }
+    let data_offset = ((frame[tcp + 12] >> 4) as usize) * 4;
+    let start = tcp + data_offset;
+    let end = 14 + get_u16(frame, 16) as usize;
+    if start > end || end > length {
+        return Some((start.min(length), 0));
+    }
+    Some((start, end - start))
 }
 
 /// Finds a DHCP option's value.
@@ -1564,7 +1752,9 @@ pub fn start(bar: u64) {
                                 // udp, which makes it the one port on this
                                 // network that will complete a handshake.
                                 tcp_exchange(&mut card, mac, gateway_mac, address, DNS_IP, 53);
-                                dns_query(&mut card, mac, gateway_mac, address);
+                                if let Some(server) = dns_query(&mut card, mac, gateway_mac, address) {
+                                    http_get(&mut card, mac, gateway_mac, address, server, b"example.com");
+                                }
                                 return;
                             }
                             if kind == 6 {
