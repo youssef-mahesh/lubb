@@ -62,6 +62,13 @@ mmd -i "$ESP" ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP" limine/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP" limine.conf ::/limine.conf
 mcopy -i "$ESP" "$KERNEL" ::/kernel
+# A font, when the build put one here: a system that reads its type from the
+# filesystem needs a font on the filesystem, and this is the smallest honest way
+# to get one there. A real machine's volume holds many; this image holds the one
+# the desktop asks for by name.
+if [ -f build/PLEX.TTF ]; then
+    mcopy -i "$ESP" build/PLEX.TTF ::/PLEX.TTF
+fi
 
 # The files that must be there, listed from the image itself rather than from
 # what the script believes it did.
