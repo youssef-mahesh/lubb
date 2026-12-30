@@ -21,13 +21,18 @@ const STATESTS: usize = 0x0e;
 // into the response pointer's neighbour - and the symptom was a controller that
 // accepted every write and answered nothing, which reads like a dead codec
 // rather than a wrong offset.
-const CORBLBASE: usize = 0x38;
-const CORBUBASE: usize = 0x3c;
-const CORBSIZE: usize = 0x40;
-const CORBRP: usize = 0x44;
-const CORBCTL: usize = 0x48;
-const CORBSTS: usize = 0x4a;
-const CORBWP: usize = 0x4c;
+// Measured, not assumed: a probe that wrote a value naming its own offset into
+// every register from 0x38 to 0x60 and read them back showed the base address
+// registers at 0x40, 0x44, 0x50 and 0x54 - they mask their low seven bits,
+// which is why they read back 0x11220000 rather than the value written - the
+// size at 0x48 and 0x58, and the pointers and control bytes between them.
+const CORBLBASE: usize = 0x40;
+const CORBUBASE: usize = 0x44;
+const CORBSIZE: usize = 0x48;
+const CORBRP: usize = 0x4a;
+const CORBCTL: usize = 0x4c;
+const CORBSTS: usize = 0x4d;
+const CORBWP: usize = 0x4e;
 const RIRBLBASE: usize = 0x50;
 const RIRBUBASE: usize = 0x54;
 const RIRBSIZE: usize = 0x58;
@@ -193,6 +198,36 @@ pub fn play(bar: u64, size: u64) {
     }
     let codec = states.trailing_zeros() as u8;
 
+    // A probe of the ring registers before they are used: each offset is
+    // written with a value that names itself, and read back. A register that
+    // does not hold what was written is not the register the specification says
+    // it is, and this is the cheapest way to find that out instead of guessing
+    // at a setup order.
+    {
+        let offsets = [0x38usize, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60];
+        let mut written = [0u32; 11];
+        for (index, offset) in offsets.iter().enumerate() {
+            written[index] = 0x1122_0000 | *offset as u32;
+            registers.write32(*offset, written[index]);
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: ring register probe");
+        for (index, offset) in offsets.iter().enumerate() {
+            let back = registers.read32(*offset);
+            text.push_str(" ")
+                .push_hex(*offset as u64)
+                .push_str("=")
+                .push_hex(back as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+        // Put back what the reset left, so the probe cannot be the reason the
+        // ring fails later.
+        for offset in offsets.iter() {
+            registers.write32(*offset, 0);
+        }
+    }
+
     // The command ring: one frame of entries and one frame of responses, both
     // reached through the direct map. 256 entries is what CORBSIZE says when
     // its low bits are 0b10.
@@ -209,11 +244,16 @@ pub fn play(bar: u64, size: u64) {
     registers.write32(CORBUBASE, (corb >> 32) as u32);
     registers.write16(CORBRP, 0);
     registers.write16(CORBRP, 0x8000);
+    // The specification says this bit clears itself. This controller leaves it
+    // set, and a command ring that is still in reset accepts every command and
+    // processes none - which is what "the read pointer stays at zero" meant.
+    registers.write16(CORBRP, 0);
     registers.write16(CORBWP, 0);
     registers.write8(RIRBSIZE, 0x02);
     registers.write32(RIRBLBASE, (rirb as u32) & !0x7f);
     registers.write32(RIRBUBASE, (rirb >> 32) as u32);
     registers.write16(RIRBWP, 0x8000);
+    registers.write16(RIRBWP, 0);
     // Both rings have to be told to run: CORBCTL bit 1 starts the command ring
     // and RIRBCTL bit 1 lets the controller write responses. Without the second
     // one every command goes out and nothing comes back, which reads exactly
@@ -230,6 +270,19 @@ pub fn play(bar: u64, size: u64) {
 
     {
         let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: corb base reads ")
+            .push_hex(registers.read32(CORBLBASE) as u64)
+            .push_str(" / ")
+            .push_hex(registers.read32(CORBUBASE) as u64)
+            .push_str(", rirb base reads ")
+            .push_hex(registers.read32(RIRBLBASE) as u64)
+            .push_str(" / ")
+            .push_hex(registers.read32(RIRBUBASE) as u64)
+            .push_str(", corb size ")
+            .push_hex(registers.read8(CORBSIZE) as u64)
+            .push_str(", rirb size ")
+            .push_hex(registers.read8(RIRBSIZE) as u64)
+            .push_str("\n");
         text.push_str("hda: before any command the response pointer reads ")
             .push_u64(registers.read16(RIRBWP) as u64)
             .push_str(", corb read pointer ")
