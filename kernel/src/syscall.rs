@@ -67,6 +67,15 @@ static mut KERNEL_STACK: [u8; 16 * 1024] = [0; 16 * 1024];
 pub static mut LEAVING: u64 = 0;
 #[no_mangle]
 pub static mut RETURN_RSP: u64 = 0;
+/// The kernel's callee-saved registers, saved on the way into ring 3 and put
+/// back on the way out. Without this the kernel resumes with whatever the user
+/// program left in rbx, rbp and r12-r15, and the first function that kept
+/// something live in one of them reads the wrong value - which is how a return
+/// from a user process ended in a general protection fault a few instructions
+/// later, most of the time.
+#[used]
+#[no_mangle]
+pub static mut SAVED: [u64; 6] = [0; 6];
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -159,6 +168,12 @@ extern "C" {
     swapgs\n
     sysretq\n
 2:  mov rsp, qword ptr [rip + RETURN_RSP]\n
+    mov rbx, qword ptr [rip + SAVED + 0]\n
+    mov rbp, qword ptr [rip + SAVED + 8]\n
+    mov r12, qword ptr [rip + SAVED + 16]\n
+    mov r13, qword ptr [rip + SAVED + 24]\n
+    mov r14, qword ptr [rip + SAVED + 32]\n
+    mov r15, qword ptr [rip + SAVED + 40]\n
     swapgs\n
     ret"
 );
@@ -319,9 +334,34 @@ fn yield_now() -> i64 {
 /// Only from the fault handler, and only after `enter_user` saved the kernel's
 /// stack pointer in `RETURN_RSP`.
 pub unsafe fn leave_from_fault() -> ! {
+    // An iretq with the kernel's own selectors, not a stack swap and a `ret`.
+    // The first version did the latter and worked most of the time: the user
+    // data segments were still loaded and the exception frame was still on the
+    // interrupt stack, and about one run in three took a general protection
+    // fault a few instructions later. A return that works most of the time is a
+    // return with a bug in it.
+    //
+    // The frame the CPU wants is RIP, CS, RFLAGS, RSP, SS, pushed in that
+    // order's reverse. The values: the return address `call enter_user` left
+    // for us, the kernel's code selector 0x08, the kernel's data selector 0x10,
+    // interrupts on, and the stack pointer just past that return address.
     ::core::arch::asm!(
         "mov rsp, qword ptr [rip + RETURN_RSP]",
-        "ret",
+        "mov r11, qword ptr [rsp]",
+        "lea r10, [rsp + 8]",
+        "mov rsp, r10",
+        "push 0x10",
+        "push r10",
+        "push 0x202",
+        "push 0x08",
+        "push r11",
+        "mov rbx, qword ptr [rip + SAVED + 0]",
+        "mov rbp, qword ptr [rip + SAVED + 8]",
+        "mov r12, qword ptr [rip + SAVED + 16]",
+        "mov r13, qword ptr [rip + SAVED + 24]",
+        "mov r14, qword ptr [rip + SAVED + 32]",
+        "mov r15, qword ptr [rip + SAVED + 40]",
+        "iretq",
         options(noreturn)
     )
 }
@@ -357,6 +397,12 @@ pub unsafe extern "C" fn enter_user(_entry: usize, _stack_top: usize) {
         // rdi = entry, rsi = stack top, per the C calling convention.
         "mov qword ptr [rip + RETURN_RSP], rsp",
         "mov qword ptr [rip + LEAVING], 0",
+        "mov qword ptr [rip + SAVED + 0], rbx",
+        "mov qword ptr [rip + SAVED + 8], rbp",
+        "mov qword ptr [rip + SAVED + 16], r12",
+        "mov qword ptr [rip + SAVED + 24], r13",
+        "mov qword ptr [rip + SAVED + 32], r14",
+        "mov qword ptr [rip + SAVED + 40], r15",
         // The ring 3 data selectors. ecx is dead here, so writing all of it
         // cannot destroy an operand the way a write to ax did.
         "mov ecx, 0x2B",
