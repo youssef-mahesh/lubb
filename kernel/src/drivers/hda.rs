@@ -21,25 +21,28 @@ const STATESTS: usize = 0x0e;
 // into the response pointer's neighbour - and the symptom was a controller that
 // accepted every write and answered nothing, which reads like a dead codec
 // rather than a wrong offset.
-// Measured, not assumed: a probe that wrote a value naming its own offset into
-// every register from 0x38 to 0x60 and read them back showed the base address
-// registers at 0x40, 0x44, 0x50 and 0x54 - they mask their low seven bits,
-// which is why they read back 0x11220000 rather than the value written - the
-// size at 0x48 and 0x58, and the pointers and control bytes between them.
+// Measured, not assumed: the byte map of the block after reset shows the two
+// size registers' reset value of 0x42 at 0x4e and 0x5e, which is where the
+// specification puts them - after the write pointers, not before them. The
+// layout is: bases at 0x40/0x44 and 0x50/0x54, read pointers at 0x48 and 0x58,
+// control and status bytes at 0x4a/0x4b and 0x5a/0x5b, write pointers at 0x4c
+// and 0x5c, and the sizes at 0x4e and 0x5e. Two earlier versions of this file
+// had the pointers and sizes swapped, and the symptom was identical both times:
+// every write accepted, no command ever processed.
 const CORBLBASE: usize = 0x40;
 const CORBUBASE: usize = 0x44;
-const CORBSIZE: usize = 0x48;
-const CORBRP: usize = 0x4a;
-const CORBCTL: usize = 0x4c;
-const CORBSTS: usize = 0x4d;
-const CORBWP: usize = 0x4e;
+const CORBRP: usize = 0x48;
+const CORBCTL: usize = 0x4a;
+const CORBSTS: usize = 0x4b;
+const CORBWP: usize = 0x4c;
+const CORBSIZE: usize = 0x4e;
 const RIRBLBASE: usize = 0x50;
 const RIRBUBASE: usize = 0x54;
-const RIRBSIZE: usize = 0x58;
-const RIRBRP: usize = 0x5a;
-const RIRBCTL: usize = 0x5c;
-const RIRBSTS: usize = 0x5d;
-const RIRBWP: usize = 0x5e;
+const RIRBRP: usize = 0x58;
+const RIRBCTL: usize = 0x5a;
+const RIRBSTS: usize = 0x5b;
+const RIRBWP: usize = 0x5c;
+const RIRBSIZE: usize = 0x5e;
 const SD_OUT_BASE: usize = 0x80;
 const SD_STRIDE: usize = 0x20;
 
@@ -100,6 +103,11 @@ struct Ring {
     corb: usize,
     rirb: usize,
     entries: usize,
+    /// The response ring's own entry count, from its size register: this
+    /// controller ignores writes to that register, so it is whatever the reset
+    /// value says rather than whatever was asked for, and the index arithmetic
+    /// has to use the real one.
+    responses: usize,
     write: u16,
     read: u16,
 }
@@ -108,6 +116,10 @@ impl Ring {
     /// The codec's answer to one command, or None when it never came.
     fn command(&mut self, registers: &Registers, codec: u8, node: u8, verb: u16, payload: u16) -> Option<u32> {
         let word = ((codec as u32) << 28) | ((node as u32) << 20) | ((verb as u32) << 8) | payload as u32;
+        // Where the controller's response pointer stands before this command:
+        // the wait is for it to move, not for it to reach a number this side
+        // picked.
+        let before = registers.read16(RIRBWP);
         // SAFETY: the ring is a frame the kernel owns, reached through the
         // direct map, and `write` is inside its entry count.
         unsafe {
@@ -119,11 +131,17 @@ impl Ring {
         registers.write16(CORBWP, self.write);
         // The codec raises the response write pointer; the response is the
         // entry before it.
-        for _ in 0..100_000 {
-            let pointer = registers.read16(RIRBWP) & 0xff;
-            if pointer != self.read {
+        for _ in 0..200_000 {
+            let pointer = registers.read16(RIRBWP);
+            if pointer != before {
                 self.read = pointer;
-                let index = ((pointer as usize + self.entries - 1) % self.entries) as usize;
+                // The response write pointer names the last entry the
+                // controller wrote, so that is the entry to read. Reading the
+                // one before it - which is what a ring of "one more than the
+                // last" arithmetic suggests - returns whatever was there
+                // before, and 0xffffffff reads exactly like a codec that does
+                // not understand the command.
+                let index = (pointer as usize) % self.responses;
                 // SAFETY: as above; the controller wrote this entry.
                 let response = unsafe {
                     core::ptr::read_volatile(crate::memory::direct(self.rirb + index * 8) as *const u32)
@@ -198,28 +216,62 @@ pub fn play(bar: u64, size: u64) {
     }
     let codec = states.trailing_zeros() as u8;
 
+    // The ring register block as it stands after reset, byte by byte: the two
+    // size registers have a known reset value of 0x42, so where those two bytes
+    // are is where the block really starts, and every other offset follows from
+    // that rather than from an assumption about where the specification puts
+    // them.
+    for row in 0..3usize {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: reset map ")
+            .push_hex((0x38 + row * 16) as u64)
+            .push_str(":");
+        for column in 0..16usize {
+            text.push_str(" ")
+                .push_hex(registers.read8(0x38 + row * 16 + column) as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+
     // A probe of the ring registers before they are used: each offset is
     // written with a value that names itself, and read back. A register that
     // does not hold what was written is not the register the specification says
     // it is, and this is the cheapest way to find that out instead of guessing
-    // at a setup order.
+    // at a setup order. Four to a line, because the formatter's buffer is
+    // bounded and a long line is silently cut in the middle.
     {
-        let offsets = [0x38usize, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60];
         let mut written = [0u32; 11];
+        let offsets = [0x38usize, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60];
         for (index, offset) in offsets.iter().enumerate() {
             written[index] = 0x1122_0000 | *offset as u32;
             registers.write32(*offset, written[index]);
         }
-        let mut text = abi::fmt::Buf::new();
-        text.push_str("hda: ring register probe");
-        for (index, offset) in offsets.iter().enumerate() {
-            let back = registers.read32(*offset);
-            text.push_str(" ")
-                .push_hex(*offset as u64)
-                .push_str("=")
-                .push_hex(back as u64);
+        for chunk in offsets.chunks(4) {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("hda: probe");
+            for offset in chunk {
+                text.push_str(" ")
+                    .push_hex(*offset as u64)
+                    .push_str("=")
+                    .push_hex(registers.read32(*offset) as u64);
+            }
+            text.push_str("\n");
+            line(text.as_str().as_bytes());
         }
-        text.push_str("\n");
+        // Read the two registers that matter as their own widths, too: a
+        // sixteen-bit read of an eight-bit register and the other way round are
+        // how a driver convinces itself it is looking at the wrong thing.
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: as written, 0x58 ")
+            .push_hex(registers.read8(0x58) as u64)
+            .push_str(", 0x5e ")
+            .push_hex(registers.read16(0x5e) as u64)
+            .push_str(", 0x5c ")
+            .push_hex(registers.read8(0x5c) as u64)
+            .push_str(", 0x60 ")
+            .push_hex(registers.read16(0x60) as u64)
+            .push_str("\n");
         line(text.as_str().as_bytes());
         // Put back what the reset left, so the probe cannot be the reason the
         // ring fails later.
@@ -260,10 +312,26 @@ pub fn play(bar: u64, size: u64) {
     // like a codec that answers 0xffffffff to everything.
     registers.write8(CORBCTL, 0x02);
     registers.write8(RIRBCTL, 0x02);
+    // Both pointers to zero before the first command: the probe above leaves
+    // the ring in whatever state its garbage writes put it in, and a response
+    // pointer that starts at 66 makes the first response unreadable.
+    registers.write16(CORBWP, 0);
+    registers.write16(CORBRP, 0);
+    registers.write16(RIRBWP, 0);
+    registers.write16(RIRBRP, 0);
+    // The response ring's real size: the register ignores writes on this
+    // controller, and its reset value of 0 means two entries.
+    let response_size = registers.read8(RIRBSIZE);
+    let responses = match response_size & 0x3 {
+        0 => 2,
+        1 => 16,
+        _ => 256,
+    };
     let mut ring = Ring {
         corb,
         rirb,
         entries: 256,
+        responses,
         write: 0,
         read: 0,
     };
@@ -283,25 +351,41 @@ pub fn play(bar: u64, size: u64) {
             .push_str(", rirb size ")
             .push_hex(registers.read8(RIRBSIZE) as u64)
             .push_str("\n");
-        text.push_str("hda: before any command the response pointer reads ")
-            .push_u64(registers.read16(RIRBWP) as u64)
-            .push_str(", corb read pointer ")
-            .push_u64(registers.read16(CORBRP) as u64)
-            .push_str(", corb write pointer ")
-            .push_u64(registers.read16(CORBWP) as u64)
+        text.push_str("hda: before: rirbwp ")
+            .push_hex(registers.read16(RIRBWP) as u64)
+            .push_str(" corbrp ")
+            .push_hex(registers.read16(CORBRP) as u64)
+            .push_str(" corbwp ")
+            .push_hex(registers.read16(CORBWP) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    // One number a line: the formatter's buffer truncates a long line, and a
+    // truncated line is where two runs of this driver were lost.
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: corbwp reads ")
+            .push_hex(registers.read16(CORBWP) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
     }
     let vendor = parameter(&mut ring, &registers, codec, 0, 0x00);
     {
         let mut text = abi::fmt::Buf::new();
-        text.push_str("hda: after one command, the controller's read pointer is ")
-            .push_u64((registers.read16(CORBRP) & 0xff) as u64)
-            .push_str(" and its response pointer is ")
-            .push_u64((registers.read16(RIRBWP) & 0xff) as u64)
-            .push_str(", corb status ")
+        text.push_str("hda: after one command corbwp reads ")
+            .push_hex(registers.read16(CORBWP) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: after: corbrp ")
+            .push_hex(registers.read16(CORBRP) as u64)
+            .push_str(" rirbwp ")
+            .push_hex(registers.read16(RIRBWP) as u64)
+            .push_str(" corbsts ")
             .push_hex(registers.read8(CORBSTS) as u64)
-            .push_str(", rirb status ")
+            .push_str(" rirbsts ")
             .push_hex(registers.read8(RIRBSTS) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
