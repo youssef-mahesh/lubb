@@ -14,6 +14,9 @@ path = "src/lib.rs"
 # fifty seconds of sector commands, so the default build does not run it.
 # `cargo build --features deep-check`.
 deep-check = []
+# The sector write test, separate from the whole-file read so a write boot does
+# not pay for the read. It only ever writes to a scratch disk.
+write-check = []
 
 [dependencies]
 abi = { package = "lubb-abi", path = "../crates/abi" }

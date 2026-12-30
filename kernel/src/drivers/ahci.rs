@@ -132,6 +132,10 @@ pub fn probe(bar: u64, size: u64) {
         .push_str(" ports implemented\n");
     line(text.as_str().as_bytes());
 
+    // Which disk this is in the order they were found. Disk zero is the one the
+    // system boots from and is never written to; a second disk is the scratch
+    // volume the destructive tests use.
+    let mut disk_number = 0u64;
     // Every implemented port, and what is attached to it. The signature is the
     // controller's own answer, not a guess from the presence of a device.
     for index in 0..32usize {
@@ -161,7 +165,8 @@ pub fn probe(bar: u64, size: u64) {
         line(text.as_str().as_bytes());
         if detection == 3 {
             bring_up(&read, window, index);
-            read_disk(window, index);
+            read_disk(window, index, disk_number);
+            disk_number += 1;
         }
     }
     let _ = (GHC, IS);
@@ -364,7 +369,7 @@ fn write_lba(command: &Command, slot: usize, lba: u64) -> bool {
 
 /// Identifies the device on a port and prints its model, then reads sector zero
 /// and prints what came back.
-pub fn read_disk(window: usize, index: usize) {
+pub fn read_disk(window: usize, index: usize, disk_number: u64) {
     let port = PORT_BASE + index * PORT_STRIDE;
     let list = match crate::memory::user_frames_contiguous(1) {
         Ok(frame) => frame,
@@ -681,9 +686,19 @@ pub fn read_disk(window: usize, index: usize) {
     // and this is 130000 - so nothing that reads the filesystem can see it, and
     // the pattern carries its own LBA so a sector written somewhere else says
     // so.
-    #[cfg(feature = "deep-check")]
-    {
-        const SCRATCH: u64 = 130_000;
+    #[cfg(feature = "write-check")]
+    if disk_number > 0 {
+        // Only a disk with no FAT volume on it: the scratch image is zeroed, so
+        // a disk whose boot sector ends 0x55aa is somebody's filesystem and is
+        // left alone whatever its number is.
+        let fat = read_lba(&command, 5, 0)
+            && unsafe {
+                core::ptr::read_volatile(crate::memory::direct(data).add(510) as *const u16)
+            } == 0xaa55;
+        if fat {
+            line(b"storage: not the scratch disk, it has a filesystem on it\n");
+        } else {
+        const SCRATCH: u64 = 20_000;
         // SAFETY: the data frame is a frame the kernel owns.
         unsafe {
             let frame = crate::memory::direct(data);
@@ -731,6 +746,7 @@ pub fn read_disk(window: usize, index: usize) {
         }
         text.push_str("\n");
         line(text.as_str().as_bytes());
+        }
     }
 
     // What the desktop shows about storage, published rather than printed: the
