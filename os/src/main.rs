@@ -689,6 +689,7 @@ fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
 /// that runs past the end, and a read that starts at the end. Each is hashed, so
 /// the expected bytes and the bytes the driver returned are compared as bytes.
 fn fixture_tests() {
+    file_rights_check();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -722,6 +723,60 @@ fn fixture_tests() {
     }
 }
 
+
+/// Proves that the authority to write a file is the rights on the handle and not
+/// a flag in the filesystem, and it runs here because here the volume is known
+/// to be mounted: the fixture reads just below are what prove it.
+///
+/// It builds its own handle table rather than using the boot's system, which is
+/// created later: the question is what a handle decides, and a table of its own
+/// answers that without depending on where in the boot this runs.
+fn file_rights_check() {
+    let mut ipc = kernel::ipc::Ipc::new();
+    let file = match kernel::files::open(b"FIX100.BIN") {
+        Ok(file) => file,
+        Err(error) => {
+            kernel::memory::print_line(
+                "files: the rights check needs the fixture, open said ",
+                error as usize,
+                "",
+            );
+            return;
+        }
+    };
+    let handle = match ipc.install_file(0, file, abi::ipc::Rights::READ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("files: DEFECT, the handle was not installed\n");
+            return;
+        }
+    };
+    let mut before = [0u8; 1];
+    let read = match ipc.file_mut(0, handle, abi::ipc::Rights::READ) {
+        Ok(file) => kernel::files::read(file, &mut before),
+        Err(_) => -1,
+    };
+    kernel::memory::print_line("files: a read through a READ handle ", read as usize, "");
+    let refused = match ipc.file_mut(0, handle, abi::ipc::Rights::WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "files: a write through a READ handle, 0 is a DEFECT and -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let mut after = [0u8; 1];
+    let unchanged = match kernel::files::open(b"FIX100.BIN") {
+        Ok(mut file) => kernel::files::read(&mut file, &mut after) == 1 && after == before,
+        Err(_) => false,
+    };
+    kernel::memory::print_line(
+        "files: the byte on the volume after the refused write is unchanged ",
+        unchanged as usize,
+        "",
+    );
+}
 
 /// A sector read straight off the device, hashed, and printed. This is the block
 /// device, not the filesystem: the sectors it reads are outside the filesystem,
