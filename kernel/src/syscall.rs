@@ -129,7 +129,15 @@ fn in_process() -> bool {
 /// the thread's stack is abandoned with it.
 pub fn finish_thread() -> ! {
     match system() {
-        Some(system) => system.sched.finish(),
+        Some(system) => {
+            // A process that ends takes its handles with it. This is the path
+            // that most needs the reference count: without it every object a
+            // dying process held is leaked.
+            let thread = system.sched.current();
+            let closed = system.ipc.close_all(thread);
+            crate::memory::print_line("thread: its process gave up handles ", closed, "");
+            system.sched.finish()
+        }
         None => loop {
             // SAFETY: nothing to switch to; the machine has nothing to run.
             unsafe { ::core::arch::asm!("cli", "hlt", options(nomem, nostack)) }

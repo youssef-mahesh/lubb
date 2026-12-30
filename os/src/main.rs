@@ -692,6 +692,7 @@ fn fixture_tests() {
     file_rights_check();
     window_rights_check();
     transfer_check();
+    capability_checks();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -725,6 +726,97 @@ fn fixture_tests() {
     }
 }
 
+
+/// The four the review found missing, plus the full-table path: an attempt to
+/// escalate during a transfer, an object destroyed at the last close, a process
+/// that holds no handle reaching one, and a process that ends giving its
+/// handles back.
+fn capability_checks() {
+    use abi::ipc::Rights;
+    let mut ipc = kernel::ipc::Ipc::new();
+    if ipc.new_process(1, 0).is_err() {
+        boot::debug_print("cap: DEFECT, no second process\n");
+        return;
+    }
+    // Escalation: ask for everything through a handle narrowed to reading. The
+    // receiver gets the intersection, which is reading.
+    let window = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    // Reading and the right to hand it on, and nothing else: the transfer asks
+    // for everything and must get this.
+    let narrowed = match ipc.attenuate(0, window, Rights::MAP_READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    let received = match ipc.transfer(0, narrowed, 1, Rights::ALL) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("cap: DEFECT, the narrowed transfer failed\n");
+            return;
+        }
+    };
+    let escalated = ipc.window(1, received, Rights::MAP_WRITE).is_ok();
+    kernel::memory::print_line("cap: escalation during transfer succeeded ", escalated as usize, "");
+
+    // A process whose table is empty cannot reach the object by its number,
+    // even at uid zero: the number is not authority, the entry is.
+    let _ = ipc.new_process(3, 0);
+    let guessed = ipc.window(3, window, Rights::MAP_READ).is_err();
+    kernel::memory::print_line("cap: a process with no handle is refused ", guessed as usize, "");
+
+    // Process termination: the second process gives its handles back and the
+    // reference count returns to what the sender alone holds.
+    let before = ipc.refs_of(0, narrowed).unwrap_or(0);
+    let closed = ipc.close_all(1);
+    let after = ipc.refs_of(0, narrowed).unwrap_or(0);
+    kernel::memory::print_line("cap: the ending process gave up handles ", closed, "");
+    kernel::memory::print_line(
+        "cap: the reference count came back to the sender alone ",
+        (after + 1 == before) as usize,
+        "",
+    );
+
+    // The last close destroys the object: nothing names it afterwards.
+    let _ = ipc.close(0, narrowed);
+    let gone = ipc.refs_of(0, narrowed).is_none();
+    kernel::memory::print_line("cap: the object is gone at the last close ", gone as usize, "");
+
+    // A full receiver table refuses the transfer before taking a reference.
+    let mut full = kernel::ipc::Ipc::new();
+    if full.new_process(2, 0).is_err() {
+        return;
+    }
+    // A file stands in for the object here: the window table is global and the
+    // checks above have taken most of it.
+    let source = match full.install_file(0, kernel::files::CLOSED, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    // Eight transfers of the same object fill the receiver's table: each one
+    // installs a handle of its own there.
+    let mut filled = 0;
+    for _ in 0..8 {
+        if full
+            .transfer(0, source, 2, Rights::MAP_READ.union(Rights::TRANSFER))
+            .is_err()
+        {
+            break;
+        }
+        filled += 1;
+    }
+    let refs_before = full.refs_of(0, source).unwrap_or(0);
+    let refused = full.transfer(0, source, 2, Rights::MAP_READ).is_err();
+    let refs_after = full.refs_of(0, source).unwrap_or(0);
+    kernel::memory::print_line("cap: the receiver's table was filled to ", filled, "");
+    kernel::memory::print_line("cap: a transfer into a full table is refused ", refused as usize, "");
+    kernel::memory::print_line(
+        "cap: and it left the references alone ",
+        (refs_before == refs_after) as usize,
+        "",
+    );
+}
 
 /// Proves the transfer: a handle crosses a process boundary through the one
 /// operation that is allowed to move it, with rights that can only narrow, and
@@ -1473,9 +1565,16 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             .ipc
             .new_process(stranger, 1)
             .expect("a second process");
-        // The handle, in the other user's table, put there by the kernel.
+        // The handle, moved into the other user's table by the transfer - the
+        // one operation allowed to move one, and not by the kernel reaching
+        // across tables. The transfer succeeds because the sender holds the
+        // handle and TRANSFER on it; what the stranger then cannot do is use
+        // it, because the object is not its process's.
         let boot_thread = system.sched.current();
-        match system.ipc.alias_into(boot_thread, stranger, owned) {
+        match system
+            .ipc
+            .transfer(boot_thread, owned, stranger, abi::ipc::Rights::ALL)
+        {
             Ok(handle) => unsafe { FORBIDDEN = handle },
             Err(error) => kernel::memory::print_line(
                 "users: DEFECT, the handle could not be placed ",

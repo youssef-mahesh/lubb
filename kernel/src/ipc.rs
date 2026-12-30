@@ -180,7 +180,10 @@ impl Ipc {
     /// missing handle: it is the wrong kind, and saying so is the difference
     /// between a program's bug and a program's guess.
     fn resolve_endpoint(&self, thread: usize, handle: Handle) -> Result<usize, IpcError> {
-        let index = self.resolve(thread, handle)?;
+        let (index, rights) = self.resolve_with(thread, handle)?;
+        if !rights.contains(Rights::READ.union(Rights::WRITE)) {
+            return Err(IpcError::NotPermitted);
+        }
         match self.objects[index].as_ref().map(|held| &held.object) {
             Some(Object::Endpoint(_)) => Ok(index),
             _ => Err(IpcError::WrongType),
@@ -398,6 +401,26 @@ impl Ipc {
         Ok(())
     }
 
+    /// Closes every handle `thread`'s process holds, and frees every object
+    /// that had no other reference. A process that ends takes its handles with
+    /// it: without this, every reference a dying process held is leaked and the
+    /// objects it named are never reclaimed.
+    pub fn close_all(&mut self, thread: usize) -> usize {
+        let mut closed = 0;
+        loop {
+            let handle = match self.process_of(thread).and_then(|process| process.handles.first())
+            {
+                Some(handle) => handle,
+                None => break,
+            };
+            if self.close(thread, handle).is_err() {
+                break;
+            }
+            closed += 1;
+        }
+        closed
+    }
+
     /// How many handles name the object `handle` names. The boot's own checks
     /// use it to prove a refused transfer leaked nothing; nothing else does.
     pub fn refs_of(&self, thread: usize, handle: Handle) -> Option<u32> {
@@ -444,27 +467,6 @@ impl Ipc {
         });
         self.thread_process[thread] = process;
         Ok(process)
-    }
-
-    /// A free object slot, and the handle that names it in `holder`'s process.
-    /// Puts an object a thread already holds into another thread's process,
-    /// with no message. A program has no way to do this; the kernel test uses it
-    /// to hand a process a handle it has no right to, so that the refusal at
-    /// resolve is a refusal of ownership rather than of a missing number.
-    pub fn alias_into(&mut self, from: usize, to: usize, handle: Handle) -> Result<Handle, IpcError> {
-        let (index, rights) = self.resolve_with(from, handle)?;
-        let inserted = self
-            .process_of_mut(to)
-            .ok_or(IpcError::BadHandle)?
-            .handles
-            .insert(index, rights)
-            .ok_or(IpcError::NoRoom)?;
-        // A second handle is a second reference. Without this the object would
-        // be freed when the first of the two is closed.
-        if let Some(held) = self.objects[index].as_mut() {
-            held.refs = held.refs.saturating_add(1);
-        }
-        Ok(inserted)
     }
 
     /// A free object slot, the handle that names it in `holder`'s process, and
@@ -739,7 +741,10 @@ impl Memory for System {
 
     fn object_frames(&self, handle: Handle) -> Result<usize, IpcError> {
         let me = self.sched.current();
-        let index = self.ipc.resolve(me, handle)?;
+        let (index, rights) = self.ipc.resolve_with(me, handle)?;
+        if !rights.contains(Rights::MAP_READ) {
+            return Err(IpcError::NotPermitted);
+        }
         match self.ipc.objects[index].as_ref().map(|held| &held.object) {
             Some(Object::Memory { object, .. }) => Ok(object.len()),
             _ => Err(IpcError::WrongType),
@@ -748,7 +753,14 @@ impl Memory for System {
 
     fn map_object(&mut self, handle: Handle, space: usize) -> Result<usize, IpcError> {
         let me = self.sched.current();
-        let index = self.ipc.resolve(me, handle)?;
+        // The handle's rights decide what the map may do. The object's own
+        // access is what it was made with; a handle attenuated to reading maps
+        // it read-only even when the object could be written.
+        let (index, rights) = self.ipc.resolve_with(me, handle)?;
+        if !rights.contains(Rights::MAP_READ) {
+            return Err(IpcError::NotPermitted);
+        }
+        let writable = rights.contains(Rights::MAP_WRITE);
         // One address space, so the frames are already where they are and the
         // answer is the frame itself. The argument is accepted and unused on
         // purpose: a map with no space in its signature is the thing stage 3
@@ -765,7 +777,8 @@ impl Memory for System {
                     .first()
                     .map(|frame| *frame as usize)
                     .ok_or(IpcError::BadHandle)?;
-                (base, *access, object.len().max(1))
+                let _ = access;
+                (base, if writable { Access::ReadWrite } else { Access::ReadOnly }, object.len().max(1))
             }
             _ => return Err(IpcError::WrongType),
         };
