@@ -36,25 +36,94 @@ fn errno(space: crate::fs::Space) -> i64 {
     }
 }
 
-/// The volume the kernel mounted, as a block device for `fs` to read.
-struct Volume;
+/// Which disk answered. The choice is made once, from what the machine turned
+/// out to have: a stick is a disk behind the USB controller, an ATA disk is a
+/// disk behind the SATA controller, and nothing above this line knows the
+/// difference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    Ata,
+    Usb,
+}
 
-impl Blocks for Volume {
-    fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool {
-        crate::drivers::ahci::mounted_sector(lba, out)
-    }
-
-    fn store(&self, lba: u64, bytes: &[u8; 512]) -> bool {
-        crate::drivers::ahci::mounted_store(lba, bytes)
+impl Disk {
+    fn name(self) -> &'static str {
+        match self {
+            Disk::Ata => "ata",
+            Disk::Usb => "usb",
+        }
     }
 }
 
-fn volume() -> Option<Fat32<Volume>> {
+/// The volume the kernel mounted, as a block device for `fs` to read.
+struct Volume(Disk);
+
+impl Blocks for Volume {
+    fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool {
+        match self.0 {
+            Disk::Ata => crate::drivers::ahci::mounted_sector(lba, out),
+            Disk::Usb => crate::drivers::xhci::disk_sector(lba, out),
+        }
+    }
+
+    fn store(&self, lba: u64, bytes: &[u8; 512]) -> bool {
+        match self.0 {
+            // A USB disk is read-only here: the bulk-only path reads sectors
+            // today, and a write that is not implemented must say so rather
+            // than appear to work.
+            Disk::Ata => crate::drivers::ahci::mounted_store(lba, bytes),
+            Disk::Usb => false,
+        }
+    }
+}
+
+/// Which disk the programs' volume is on, and where its filesystem starts.
+fn chosen() -> Option<(Disk, u64)> {
+    if crate::drivers::xhci::disk_present() {
+        // The USB disk came up during the controller's probe. Where its
+        // filesystem starts is a property of the volume, not of the controller,
+        // so it is worked out here the same way the ATA path works it out.
+        let base = base_of(Disk::Usb)?;
+        return Some((Disk::Usb, base));
+    }
     let base = crate::drivers::ahci::mounted_base();
     if base == u64::MAX {
         return None;
     }
-    Fat32::mount(Volume, base)
+    Some((Disk::Ata, base))
+}
+
+/// The LBA a volume's filesystem starts at: zero for a bare volume, and
+/// whatever the first partition table entry says for a partitioned one.
+fn base_of(disk: Disk) -> Option<u64> {
+    if Fat32::mount(Volume(disk), 0).is_some() {
+        return Some(0);
+    }
+    let mut header = [0u8; 512];
+    if !Volume(disk).sector(1, &mut header) || &header[0..8] != b"EFI PART" {
+        return None;
+    }
+    let mut array = 0u64;
+    for byte in 0..8 {
+        array |= (header[72 + byte] as u64) << (byte * 8);
+    }
+    let mut entry = [0u8; 512];
+    if !Volume(disk).sector(array, &mut entry) {
+        return None;
+    }
+    let mut first = 0u64;
+    for byte in 0..8 {
+        first |= (entry[32 + byte] as u64) << (byte * 8);
+    }
+    if first == 0 {
+        return None;
+    }
+    Fat32::mount(Volume(disk), first).map(|_| first)
+}
+
+fn volume() -> Option<Fat32<Volume>> {
+    let (disk, base) = chosen()?;
+    Fat32::mount(Volume(disk), base)
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +156,13 @@ static mut OPEN: [Open; MAX_OPEN] = [CLOSED; MAX_OPEN];
 /// because there is no volume and one that fails because the name is not there
 /// look the same to a program, so the kernel says which it is.
 pub fn describe(name: &[u8]) {
-    let base = crate::drivers::ahci::mounted_base();
+    let (disk, base) = match chosen() {
+        Some(chosen) => chosen,
+        None => (Disk::Ata, u64::MAX),
+    };
+    crate::boot::debug_print("file: the disk that answered is ");
+    crate::boot::debug_print(disk.name());
+    crate::boot::debug_print("\n");
     crate::memory::print_line("file: the volume programs get starts at LBA ", base as usize, "");
     let filesystem = match volume() {
         Some(filesystem) => filesystem,

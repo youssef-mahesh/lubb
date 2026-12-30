@@ -35,6 +35,15 @@ static KEY_COUNT_STATE: AtomicU64 = AtomicU64::new(0);
 /// What the platform layer found, as the bit field the page carries.
 static PLATFORM_BITS: AtomicU64 = AtomicU64::new(0);
 
+/// Milliseconds since the kernel's first instruction, from the same two numbers
+/// the page publishes: how far the TSC has run, over its ticks per millisecond.
+/// A driver that waits for a device measures the wait in these, because a count
+/// of loop iterations is a different length of time on every machine.
+pub fn millis() -> u64 {
+    let per_millisecond = TICKS_PER_MILLISECOND.load(Ordering::Relaxed).max(1);
+    crate::boot::rdtsc().saturating_sub(ENTRY_TICKS.load(Ordering::Relaxed)) / per_millisecond
+}
+
 /// Publishes what the platform layer found, once, at boot.
 pub fn set_platform(bits: u64) {
     PLATFORM_BITS.store(bits, Ordering::Relaxed);

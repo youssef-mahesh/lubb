@@ -198,23 +198,63 @@ impl Rings {
     /// Reads the next event TRB, if the controller has written one. Returns the
     /// control word and the status word.
     fn pop_event(&mut self) -> Option<(u32, u32)> {
-        let at = self.event + self.event_index * TRB_BYTES;
-        // SAFETY: as above; the cycle bit is what says the controller wrote it.
-        let (status, control) = unsafe {
-            let base = crate::memory::direct(at);
-            (
-                core::ptr::read_volatile(base.add(8) as *const u32),
-                core::ptr::read_volatile(base.add(12) as *const u32),
-            )
-        };
-        if control & 1 != self.event_cycle {
+        // A caller of the ring's one reader, not a second reader: the position
+        // in the ring lives in `EVENT_RING` and nowhere else.
+        next_event()
+    }
+}
+
+
+/// Where the driver is in the event ring, kept in one place.
+///
+/// The controller writes into one event ring and every endpoint's completion
+/// arrives in it: the keyboard's reports, the disk's transfers, command
+/// completions. Two readers each holding their own index and cycle state is two
+/// readers who each believe they moved the ring, and after the first time they
+/// disagree the ring is read from a position the controller never wrote - which
+/// is how this driver came to consume 501 events out of a sixteen-TRB ring and
+/// report a device that had gone quiet. Linux has one consumer for the same
+/// reason: `xhci_irq()` walks the ring once and hands each event to the code that
+/// wants it. This is that, without the interrupt: one position, one dequeue
+/// pointer, one reader at a time.
+struct EventRing {
+    base: usize,
+    index: usize,
+    cycle: u32,
+    erdp: usize,
+}
+
+static mut EVENT_RING: Option<EventRing> = None;
+
+/// The next event the controller has written, or nothing if it has written none.
+/// The position moves past the event before it is handed back, so the same event
+/// is never read twice, whichever caller asks.
+fn next_event() -> Option<(u32, u32)> {
+    // SAFETY: single core, and the handler and the frame loop never run at once.
+    unsafe {
+        let ring = (*core::ptr::addr_of_mut!(EVENT_RING)).as_mut()?;
+        let at = ring.base + ring.index * TRB_BYTES;
+        let base = crate::memory::direct(at);
+        let status = core::ptr::read_volatile(base.add(8) as *const u32);
+        let control = core::ptr::read_volatile(base.add(12) as *const u32);
+        if control & 1 != ring.cycle {
             return None;
         }
-        self.event_index += 1;
-        if self.event_index == TRBS {
-            self.event_index = 0;
-            self.event_cycle ^= 1;
+        ring.index += 1;
+        if ring.index == TRBS {
+            ring.index = 0;
+            ring.cycle ^= 1;
         }
+        // The dequeue pointer moves past what was read, as a plain address.
+        // The specification says bit 3 of this register is the event handler
+        // busy bit, write-one-to-clear, and Linux's xhci_update_erst_dequeue()
+        // sets it on every write. This controller does not: with the bit set it
+        // takes the value as an address and writes its next event eight bytes
+        // into the TRB, which is how the driver came to read zeroed TRBs as
+        // events. The address is what both agree on, so the address is what is
+        // written here.
+        let next = (ring.base + ring.index * TRB_BYTES) as u64;
+        core::ptr::write_volatile(ring.erdp as *mut u64, next);
         Some((status, control))
     }
 }
@@ -419,6 +459,18 @@ pub fn probe(bar: u64) -> Summary {
     if let Some(mut rings) = Rings::new() {
         let doorbell_array = (registers.read(DBOFF) & !3) as usize;
         let runtime = (registers.read(RTSOFF) & !0x1f) as usize;
+        // The event ring's one owner, set before the first command can produce
+        // an event, so nothing that arrives later is read from a position two
+        // callers disagree about.
+        // SAFETY: written once, before any event can arrive.
+        unsafe {
+            EVENT_RING = Some(EventRing {
+                base: rings.event,
+                index: rings.event_index,
+                cycle: rings.event_cycle,
+                erdp: registers.window() + runtime + ERDP,
+            });
+        }
         // SAFETY: both frames are the kernel's and zeroed; the direct map
         // reaches them.
         unsafe {
@@ -431,9 +483,11 @@ pub fn probe(bar: u64) -> Summary {
         // set, so the controller knows the first TRB is valid.
         registers.write64(caplength + CRCR, (rings.command as u64) | 1);
         registers.write64(caplength + DCBAAP, rings.contexts as u64);
-        // One slot enabled: the array has room for every slot the controller
-        // advertised, and this says how many the host will use.
-        registers.write(caplength + CONFIG, 1);
+        // How many slots the host will use. Two, not one: a machine with a stick
+        // and a keyboard needs a device slot for each, and a slot count of one
+        // makes the second ENABLE_SLOT a command the controller refuses.
+        let wanted = if slots < 2 { slots } else { 2 };
+        registers.write(caplength + CONFIG, wanted as u32);
         // Interrupter 0: one event ring segment, this one, and the dequeue
         // pointer at its start with the handler-busy bit clear.
         registers.write(runtime + ERSTSZ, 1);
@@ -508,7 +562,19 @@ pub fn probe(bar: u64) -> Summary {
         // which is what the first version of this did: it built new ones for
         // the device work and waited half a million polls for an event from a
         // ring the controller had never been told about.
-        if let Some((port, speed)) = first_hid_port(&registers, caplength, ports as u32) {
+        // The disk first, and the keyboard after it: the keyboard's poll keeps
+        // its own copy of where the event ring is, so anything that reads events
+        // after the keyboard is armed leaves the keyboard reading a position
+        // that has already gone by.
+        let disk_port = probe_storage(
+            &registers,
+            caplength,
+            doorbell_array,
+            runtime,
+            &mut rings,
+            ports as u32,
+        );
+        if let Some((port, speed)) = first_hid_port(&registers, caplength, ports as u32, disk_port) {
             match address_device(&registers, caplength, doorbell_array, &mut rings, port, speed, granted) {
                 Some(slot) => describe_device(&registers, caplength, doorbell_array, &mut rings, slot, port),
                 None => line(b"xhci: DEFECT, the device would not take an address\n"),
@@ -528,11 +594,20 @@ pub fn probe(bar: u64) -> Summary {
 /// The first enabled port that is not the mass storage: on this machine the
 /// keyboard and the mouse are the high-speed devices, and the stick is the
 /// SuperSpeed one.
-fn first_hid_port(registers: &Registers, caplength: usize, ports: u32) -> Option<(u32, u32)> {
+fn first_hid_port(
+    registers: &Registers,
+    caplength: usize,
+    ports: u32,
+    taken: Option<u32>,
+) -> Option<(u32, u32)> {
     for index in 0..ports {
         let port = registers.read(caplength + PORT_BASE + index as usize * PORT_STRIDE);
         let speed = (port >> 10) & 0xf;
-        if port & PORT_CONNECTED != 0 && port & PORT_ENABLED != 0 && speed == 3 {
+        if port & PORT_CONNECTED != 0
+            && port & PORT_ENABLED != 0
+            && speed == 3
+            && taken != Some(index + 1)
+        {
             return Some((index + 1, speed));
         }
     }
@@ -551,6 +626,16 @@ struct Device {
 fn write32(physical: usize, offset: usize, value: u32) {
     // SAFETY: the frame is the kernel's, zeroed, and the direct map reaches it.
     unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u32, value) }
+}
+
+fn set_byte(physical: usize, offset: usize, value: u8) {
+    // SAFETY: the frame is the kernel's and the direct map reaches it.
+    unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u8, value) }
+}
+
+fn get_byte(physical: usize, offset: usize) -> u8 {
+    // SAFETY: as above.
+    unsafe { core::ptr::read_volatile(crate::memory::direct(physical + offset) as *const u8) }
 }
 
 fn write64(physical: usize, offset: usize, value: u64) {
@@ -1071,22 +1156,10 @@ pub fn poll() {
     let Some(keyboard) = keyboard else {
         return;
     };
-    let at = keyboard.event + keyboard.event_index * TRB_BYTES;
-    let (status, control) = unsafe {
-        (
-            core::ptr::read_volatile(crate::memory::direct(at + 8) as *const u32),
-            core::ptr::read_volatile(crate::memory::direct(at + 12) as *const u32),
-        )
-    };
-    if control & 1 != keyboard.event_cycle {
+    let Some((status, control)) = next_event() else {
         return;
-    }
+    };
     EVENTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
-    keyboard.event_index += 1;
-    if keyboard.event_index == TRBS {
-        keyboard.event_index = 0;
-        keyboard.event_cycle ^= 1;
-    }
     let kind = (control >> 10) & 0x3f;
     let mut seen = abi::fmt::Buf::new();
     seen.push_str("usb: event kind ")
@@ -1127,11 +1200,6 @@ pub fn poll() {
             }
         }
         arm();
-    }
-    // Acknowledge the event by moving the dequeue pointer past it.
-    unsafe {
-        let next = (keyboard.event + keyboard.event_index * TRB_BYTES) as u64;
-        core::ptr::write_volatile(keyboard.erdp as *mut u64, next);
     }
 }
 
@@ -1294,4 +1362,598 @@ fn read_configuration(
     }
     text.push_str("\n");
     line(text.as_str().as_bytes());
+}
+
+
+// ------------------------------------------------------------- mass storage
+//
+// A machine that boots from a stick has no ATA disk at all: the volume is behind
+// the controller's bulk endpoints, spoken to in the Bulk-Only Transport the USB
+// mass storage class defines, carrying SCSI commands. Without this path the
+// kernel boots from a stick and finds nothing to read - which is what it did,
+// and what a desktop drawing itself in the built-in font was the symptom of.
+//
+// What is here is what a boot needs: find the device, read a sector. Writes are
+// not here yet, and the volume is mounted read-only until they are.
+
+/// A normal TRB: the transfer a bulk endpoint carries.
+const TRB_NORMAL: u32 = 1;
+/// Bulk-Only Transport: the command block wrapper, the status wrapper, and the
+/// signatures that tell them apart from anything else on the wire.
+const BOT_CBW_SIGNATURE: u32 = 0x4342_5355;
+const BOT_CSW_SIGNATURE: u32 = 0x5342_5355;
+/// SCSI opcodes, the two a reader needs.
+const SCSI_READ_CAPACITY: u8 = 0x25;
+const SCSI_READ_10: u8 = 0x28;
+
+/// One endpoint's transfer ring, and where the CPU has written up to.
+struct BulkRing {
+    ring: usize,
+    index: usize,
+    cycle: u32,
+    /// The Device Context Index of the endpoint, which is what a doorbell takes
+    /// and what a transfer event reports.
+    dci: u32,
+}
+
+impl BulkRing {
+    /// A ring of sixteen TRBs in one page, with the link TRB at the end that
+    /// sends the controller back to the start. Without it the controller has
+    /// nowhere to go after the last TRB, which is the same defect the keyboard's
+    /// endpoint had.
+    fn new(dci: u32) -> Option<BulkRing> {
+        let ring = crate::memory::user_frames_contiguous(1).ok()?;
+        write64(ring + (TRBS - 1) * TRB_BYTES, 0, ring as u64);
+        write32(ring + (TRBS - 1) * TRB_BYTES, 8, 0);
+        write32(ring + (TRBS - 1) * TRB_BYTES, 12, (TRB_LINK << 10) | (1 << 1) | 1);
+        crate::memory::flush_lines(ring, 4096);
+        Some(BulkRing { ring, index: 0, cycle: 1, dci })
+    }
+
+    fn push(&mut self, buffer: usize, length: usize) -> usize {
+        // The last TRB of the ring is the link back to its start, so the ring
+        // wraps *before* it: writing a normal TRB over the link leaves the
+        // controller with no way round and it stops after the wrap. That is what
+        // happened on the fourteenth transfer of the first version.
+        if self.index == TRBS - 1 {
+            // The link TRB is written again on every wrap, with the cycle the
+            // controller is about to look for and the toggle bit that flips the
+            // controller's own cycle as it follows the link. Linux's
+            // xhci_inc_enq() does exactly this in drivers/usb/host/xhci-ring.c:
+            // the link carries TRB_TOGGLE and the current cycle, and only then
+            // does the producer's cycle flip. Leaving the link at the cycle it
+            // was born with makes the second lap unreadable: the controller
+            // follows the link, toggles its cycle, and finds TRBs written with a
+            // cycle it no longer expects - so the ring looks empty and the
+            // transfer is never picked up.
+            write64(self.ring + (TRBS - 1) * TRB_BYTES, 0, self.ring as u64);
+            write32(self.ring + (TRBS - 1) * TRB_BYTES, 8, 0);
+            write32(
+                self.ring + (TRBS - 1) * TRB_BYTES,
+                12,
+                (TRB_LINK << 10) | (1 << 1) | self.cycle,
+            );
+            crate::memory::flush_lines(self.ring + (TRBS - 1) * TRB_BYTES, 64);
+            self.index = 0;
+            self.cycle ^= 1;
+        }
+        let at = self.ring + self.index * TRB_BYTES;
+        write64(at, 0, buffer as u64);
+        write32(at, 8, length as u32);
+        // Interrupt on completion: the event is how the CPU learns the transfer
+        // is done, since nothing here waits on a completion by polling the
+        // endpoint's own state.
+        write32(at, 12, (TRB_NORMAL << 10) | (1 << 5) | self.cycle);
+        self.index += 1;
+        at
+    }
+}
+
+/// The disk, once one was found and answered.
+struct UsbDisk {
+    slot: u32,
+    event: usize,
+    event_index: usize,
+    event_cycle: u32,
+    runtime: usize,
+    doorbell: usize,
+    in_ring: BulkRing,
+    out_ring: BulkRing,
+    /// The page the data stages land in.
+    buffer: usize,
+    /// The page the command and status wrappers live in.
+    wrapper: usize,
+    tag: u32,
+    last_lba: u32,
+    block: u32,
+    /// The bulk IN endpoint's maximum packet. A transfer shorter than this is a
+    /// short packet, and this controller will not complete one: it waits for a
+    /// full packet that never comes. So a request is rounded up to a multiple of
+    /// it and the residue says how much actually arrived.
+    in_max: usize,
+}
+
+static mut DISK: Option<UsbDisk> = None;
+
+/// Whether a USB disk answered at boot.
+pub fn disk_present() -> bool {
+    // SAFETY: written once during boot, read afterwards.
+    unsafe { DISK.is_some() }
+}
+
+/// One sector from the USB disk, for the file layer above the filesystem.
+pub fn disk_sector(lba: u64, out: &mut [u8; 512]) -> bool {
+    // SAFETY: written once during boot, read afterwards.
+    let disk = match unsafe { DISK.as_mut() } {
+        Some(disk) => disk,
+        None => return false,
+    };
+    read_sectors(disk, lba, out)
+}
+
+/// How many sectors the disk has, for the log line that says it was found.
+pub fn disk_sectors() -> u64 {
+    // SAFETY: as above.
+    unsafe {
+        match DISK.as_ref() {
+            Some(disk) => disk.last_lba as u64 + 1,
+            None => 0,
+        }
+    }
+}
+
+fn read_sectors(disk: &mut UsbDisk, lba: u64, out: &mut [u8; 512]) -> bool {
+    let mut command = [0u8; 16];
+    command[0] = SCSI_READ_10;
+    command[2] = ((lba >> 24) & 0xff) as u8;
+    command[3] = ((lba >> 16) & 0xff) as u8;
+    command[4] = ((lba >> 8) & 0xff) as u8;
+    command[5] = (lba & 0xff) as u8;
+    // One block, big endian.
+    command[8] = 1;
+    if !bulk_only(disk, &command, 10, 512, true) {
+        return false;
+    }
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = get_byte(disk.buffer, index);
+    }
+    true
+}
+
+/// One Bulk-Only Transport transaction: the command wrapper out, the data stage
+/// in the direction asked for, then the status wrapper back.
+fn bulk_only(disk: &mut UsbDisk, command: &[u8], command_length: usize, data_length: usize, inward: bool) -> bool {
+    disk.tag = disk.tag.wrapping_add(1);
+    // The wrapper: signature, tag, the length the device should expect, whether
+    // the data stage comes back or goes out, the LUN, and the command itself.
+    for byte in 0..31 {
+        set_byte(disk.wrapper, byte, 0);
+    }
+    for byte in 0..4 {
+        set_byte(disk.wrapper, byte, ((BOT_CBW_SIGNATURE >> (byte * 8)) & 0xff) as u8);
+        set_byte(disk.wrapper, 4 + byte, ((disk.tag >> (byte * 8)) & 0xff) as u8);
+        set_byte(
+            disk.wrapper,
+            8 + byte,
+            (((data_length as u32) >> (byte * 8)) & 0xff) as u8,
+        );
+    }
+    set_byte(disk.wrapper, 12, if inward { 0x80 } else { 0 });
+    set_byte(disk.wrapper, 13, 0);
+    set_byte(disk.wrapper, 14, command_length as u8);
+    for (index, byte) in command.iter().take(command_length).enumerate() {
+        set_byte(disk.wrapper, 15 + index, *byte);
+    }
+    crate::memory::flush_lines(disk.wrapper, 64);
+
+    if !bulk(disk, false, disk.wrapper, 31) {
+        line(b"usb: DEFECT, the command wrapper was not sent\n");
+        return false;
+    }
+    let mut stage = data_length;
+    if inward && disk.in_max > 1 {
+        let packets = (stage + disk.in_max - 1) / disk.in_max;
+        stage = packets * disk.in_max;
+    }
+    if stage != 0 && !bulk(disk, inward, disk.buffer, stage) {
+        line(b"usb: DEFECT, the data stage did not complete\n");
+        return false;
+    }
+    let status_at = disk.wrapper + 64;
+    for byte in 0..13 {
+        set_byte(status_at, byte, 0);
+    }
+    crate::memory::flush_lines(status_at, 16);
+    if !bulk(disk, true, status_at, 13) {
+        line(b"usb: DEFECT, the status wrapper did not come back\n");
+        return false;
+    }
+    let mut signature = 0u32;
+    for byte in 0..4 {
+        signature |= (get_byte(status_at, byte) as u32) << (byte * 8);
+    }
+    let status = get_byte(status_at, 12);
+    if signature != BOT_CSW_SIGNATURE {
+        line(b"usb: DEFECT, the status wrapper is not a status wrapper\n");
+        return false;
+    }
+    if status != 0 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: DEFECT, the device refused the command, status ")
+            .push_u64(status as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        return false;
+    }
+    true
+}
+
+/// One bulk transfer, and the wait for its event. The event ring is shared with
+/// the controller's commands and with the keyboard, so an event that is not this
+/// endpoint's is dropped rather than waited on again.
+fn bulk(disk: &mut UsbDisk, inward: bool, buffer: usize, length: usize) -> bool {
+    let dci = if inward { disk.in_ring.dci } else { disk.out_ring.dci };
+    let ring = if inward { &mut disk.in_ring } else { &mut disk.out_ring };
+    ring.push(buffer, length);
+    crate::memory::flush_lines(ring.ring, 4096);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: the doorbell array is inside the mapped register block, and the
+    // address kept here is the mapped one - not a physical address, which is why
+    // it is written directly and not through the direct map. Adding the direct
+    // map to it a second time produced an address that is not canonical, and the
+    // CPU answered with a General Protection fault instead of a page fault.
+    unsafe {
+        core::ptr::write_volatile(disk.doorbell as *mut u32, dci);
+    }
+    // The wait is measured in time, not in iterations. A count of polls is a
+    // number that means something different on every machine, and a transfer
+    // that has not completed in a tenth of a second has not completed: the
+    // controller's own clock is the only one that can say that.
+    let started = crate::machine::millis();
+    let mut seen = 0u32;
+    let mut seen_type = 0u32;
+    let mut seen_code = 0u32;
+    let mut seen_endpoint = 0u32;
+    // The doorbell, rung again if nothing comes back.
+    //
+    // A doorbell is a single bit per endpoint: the controller clears it when it
+    // has looked at the ring. The transfer event can be posted while that bit is
+    // still set, so a doorbell rung in that window is dropped and the TRB behind
+    // it is never picked up - which is exactly the symptom this driver had: the
+    // first transfer of a device works, and the one after a completed transfer
+    // waits forever. Printing a line per transfer hid it, because the serial
+    // write gave the controller time to clear the bit; a driver cannot rely on
+    // its own logging to work.
+    let mut rings_rung = 1u32;
+    loop {
+        let waited = crate::machine::millis().saturating_sub(started);
+        if waited > 5 * rings_rung as u64 && rings_rung < 20 {
+            rings_rung += 1;
+            // SAFETY: the doorbell array is in the mapped register block.
+            unsafe {
+                core::ptr::write_volatile(disk.doorbell as *mut u32, dci);
+            }
+        }
+        if waited > 500 {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: DEFECT, a bulk transfer on endpoint ")
+                .push_u64(dci as u64)
+                .push_str(" was never answered; ")
+                .push_u64(seen as u64)
+                .push_str(" ms, ")
+                .push_u64(crate::machine::millis().saturating_sub(started))
+                .push_str(" events seen, last type ")
+                .push_u64(seen_type as u64)
+                .push_str(" code ")
+                .push_u64(seen_code as u64)
+                .push_str(" endpoint ")
+                .push_u64(seen_endpoint as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            return false;
+        }
+        if let Some((status, control)) = next_event() {
+            seen += 1;
+            seen_type = (control >> 10) & 0x3f;
+            seen_code = (status >> 24) & 0xff;
+            seen_endpoint = (control >> 16) & 0x1f;
+            if seen_type == TRB_TRANSFER_EVENT && seen_endpoint == dci {
+                let code = (status >> 24) & 0xff;
+                // 1 is success and 13 is a short packet: the device sent less
+                // than was asked for and said so, which for a bulk IN is how a
+                // transfer smaller than a packet finishes.
+                if code == 1 || code == 13 {
+                    return true;
+                }
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: DEFECT, a bulk transfer ended with code ")
+                    .push_u64(code as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                return false;
+            }
+        }
+    }
+}
+
+
+/// Finds a USB disk, if there is one, and gets it ready to read.
+///
+/// The device is identified by what it says it is - an interface of class 8,
+/// subclass 6, protocol 0x50, which is mass storage, SCSI transparent command
+/// set, bulk-only transport - and not by which port it is on or how fast it
+/// negotiated. A driver that picks the disk by port number works until somebody
+/// plugs the stick into the other socket.
+fn probe_storage(
+    registers: &Registers,
+    caplength: usize,
+    doorbell_array: usize,
+    runtime: usize,
+    rings: &mut Rings,
+    ports: u32,
+) -> Option<u32> {
+    line(b"usb: looking for a disk\n");
+    for index in 0..ports {
+        let offset = caplength + PORT_BASE + index as usize * PORT_STRIDE;
+        let port = registers.read(offset);
+        if port & PORT_CONNECTED == 0 || port & PORT_ENABLED == 0 {
+            continue;
+        }
+        let speed = (port >> 10) & 0xf;
+        let port_number = index + 1;
+        let slot = match enable_slot(registers, caplength, doorbell_array, rings) {
+            Some(slot) => slot,
+            None => {
+                line(b"usb: DEFECT, the controller granted no slot for a disk\n");
+                return None;
+            }
+        };
+        if address_device(registers, caplength, doorbell_array, rings, port_number, speed, slot)
+            .is_none()
+        {
+            line(b"usb: DEFECT, a device would not take an address\n");
+            continue;
+        }
+        // The endpoint zero ring belongs to this device, so the position starts
+        // at its beginning; carrying the previous device's position over would
+        // write this device's first request behind where the controller reads.
+        rings.transfer_index = 0;
+        rings.transfer_cycle = 1;
+        if let Some(disk) = prepare_disk(registers, doorbell_array, rings, slot, port_number, runtime) {
+            // SAFETY: written once, during boot, before any program runs.
+            unsafe { DISK = Some(disk) };
+            return Some(port_number);
+        }
+    }
+    None
+}
+
+/// Asks the controller for a device slot and waits for it to say which one.
+fn enable_slot(
+    registers: &Registers,
+    caplength: usize,
+    doorbell_array: usize,
+    rings: &mut Rings,
+) -> Option<u32> {
+    let _ = caplength;
+    rings.push_command(0, 0, TRB_ENABLE_SLOT);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array, 0);
+    let mut polls = 0u32;
+    while polls < 1_000_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_COMMAND_COMPLETION {
+                if (status >> 24) & 0xff == 1 {
+                    return Some((control >> 24) & 0xff);
+                }
+                return None;
+            }
+        }
+        polls += 1;
+    }
+    None
+}
+
+/// Reads the descriptors of an addressed device and, when it turns out to be a
+/// disk, sets up its two bulk endpoints and asks it how big it is.
+fn prepare_disk(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    port: u32,
+    runtime: usize,
+) -> Option<UsbDisk> {
+    let context = crate::memory::read_word(rings.contexts + 8 * slot as usize) as usize;
+    let transfer = (crate::memory::read_word(context + 0x28) & !0xf) as usize;
+    let buffer = crate::memory::user_frames_contiguous(1).ok()?;
+
+    // The configuration descriptor, first its nine-byte head to learn how long
+    // it is, then the whole of it: interface and endpoint descriptors included,
+    // because a device's class lives on the interface, not on the device.
+    let request = 0x80u64 | (6 << 8) | (0x0200 << 16) | (9u64 << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, 9, request) {
+        return None;
+    }
+    let total = get_byte(buffer, 2) as usize | ((get_byte(buffer, 3) as usize) << 8);
+    if total < 9 || total > 4096 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: port ")
+            .push_u64(port as u64)
+            .push_str(" says its configuration is ")
+            .push_u64(total as u64)
+            .push_str(" bytes, which cannot be right\n");
+        line(text.as_str().as_bytes());
+        return None;
+    }
+    let request = 0x80u64 | (6 << 8) | (0x0200 << 16) | ((total as u64) << 48);
+    if !control_in(registers, doorbell_array, rings, slot, transfer, buffer, total, request) {
+        return None;
+    }
+
+    // The descriptors, walked by their own lengths: a walk that assumes a fixed
+    // stride reads a string descriptor as an endpoint.
+    let mut at = 0usize;
+    let mut storage = false;
+    let mut in_address = 0u8;
+    let mut in_max = 0usize;
+    let mut out_address = 0u8;
+    let mut out_max = 0usize;
+    while at + 2 <= total {
+        let length = get_byte(buffer, at) as usize;
+        let kind = get_byte(buffer, at + 1);
+        if length < 2 {
+            break;
+        }
+        if kind == 4 {
+            let class = get_byte(buffer, at + 5);
+            let subclass = get_byte(buffer, at + 6);
+            let protocol = get_byte(buffer, at + 7);
+            if class == 8 && subclass == 6 && protocol == 0x50 {
+                storage = true;
+            }
+        } else if kind == 5 && storage {
+            let address = get_byte(buffer, at + 2);
+            let attributes = get_byte(buffer, at + 3);
+            let packet = get_byte(buffer, at + 4) as usize | ((get_byte(buffer, at + 5) as usize) << 8);
+            if attributes & 3 == 2 {
+                if address & 0x80 != 0 {
+                    in_address = address;
+                    in_max = packet & 0x7ff;
+                } else {
+                    out_address = address;
+                    out_max = packet & 0x7ff;
+                }
+            }
+        }
+        at += length;
+    }
+    if !storage || in_address == 0 || out_address == 0 {
+        return None;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: port ")
+        .push_u64(port as u64)
+        .push_str(" is a disk, bulk in ")
+        .push_hex(in_address as u64)
+        .push_str(" ")
+        .push_u64(in_max as u64)
+        .push_str(" bytes, bulk out ")
+        .push_hex(out_address as u64)
+        .push_str(" ")
+        .push_u64(out_max as u64)
+        .push_str(" bytes\n");
+    line(text.as_str().as_bytes());
+
+    let in_dci = ((in_address & 0x0f) as u32) * 2 + 1;
+    let out_dci = ((out_address & 0x0f) as u32) * 2;
+    let in_ring = BulkRing::new(in_dci)?;
+    let out_ring = BulkRing::new(out_dci)?;
+
+    // The configuration, then the endpoints: a device's endpoints do not exist
+    // until it has been told which configuration to be in.
+    set_configuration(registers, doorbell_array, rings, slot, transfer);
+    if !configure_bulk(registers, doorbell_array, rings, slot, in_dci, in_ring.ring, in_max, out_dci, out_ring.ring, out_max) {
+        line(b"usb: DEFECT, the disk's endpoints were refused\n");
+        return None;
+    }
+
+    let wrapper = crate::memory::user_frames_contiguous(1).ok()?;
+    let mut disk = UsbDisk {
+        slot,
+        event: rings.event,
+        event_index: rings.event_index,
+        event_cycle: rings.event_cycle,
+        // Both are addresses inside the mapped register block: the runtime
+        // offset the capability register reports is an offset from the start of
+        // the block, not an address, and using it as one faults at 0x1038.
+        runtime: registers.window() + runtime,
+        doorbell: registers.window() + doorbell_array + 4 * slot as usize,
+        in_ring,
+        out_ring,
+        buffer,
+        wrapper,
+        tag: 1,
+        last_lba: 0,
+        block: 0,
+        in_max: if in_max == 0 { 512 } else { in_max },
+    };
+
+    // How big it is: READ CAPACITY(10) answers eight bytes, the last addressable
+    // block and the block length, both big endian.
+    let mut command = [0u8; 16];
+    command[0] = SCSI_READ_CAPACITY;
+    if !bulk_only(&mut disk, &command, 10, 8, true) {
+        line(b"usb: DEFECT, the disk would not say how big it is\n");
+        return None;
+    }
+    let mut last = 0u32;
+    let mut block = 0u32;
+    for byte in 0..4 {
+        last = (last << 8) | get_byte(buffer, byte) as u32;
+        block = (block << 8) | get_byte(buffer, 4 + byte) as u32;
+    }
+    disk.last_lba = last;
+    disk.block = block;
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: the disk is ")
+        .push_u64(last as u64 + 1)
+        .push_str(" blocks of ")
+        .push_u64(block as u64)
+        .push_str(" bytes\n");
+    line(text.as_str().as_bytes());
+    Some(disk)
+}
+
+/// Adds the two bulk endpoints to the device's context and asks the controller
+/// to accept them. Endpoint type 6 is bulk IN, 2 is bulk OUT.
+fn configure_bulk(
+    registers: &Registers,
+    doorbell_array: usize,
+    rings: &mut Rings,
+    slot: u32,
+    in_dci: u32,
+    in_ring: usize,
+    in_max: usize,
+    out_dci: u32,
+    out_ring: usize,
+    out_max: usize,
+) -> bool {
+    let input = match crate::memory::user_frames_contiguous(1) {
+        Ok(input) => input,
+        Err(_) => return false,
+    };
+    // The slot, and the two endpoints - not endpoint zero, whose context would
+    // then be written as all zeros, which the controller refuses.
+    write32(input, 4, 1 | (1 << in_dci) | (1 << out_dci));
+    // How many contexts the device now has: the highest DCI in use.
+    let entries = if in_dci > out_dci { in_dci } else { out_dci };
+    write32(input, 32, (entries << 27) | (1 << 20));
+    write32(input, 36, 0);
+    for (dci, ring, max, kind) in [(in_dci, in_ring, in_max, 6u32), (out_dci, out_ring, out_max, 2u32)] {
+        let at = 32 + 32 * dci as usize;
+        write32(input, at, (max as u32) << 16);
+        write32(input, at + 4, (3 << 1) | (kind << 3));
+        write64(input, at + 8, (ring as u64) | 1);
+        write32(input, at + 16, max as u32);
+    }
+    rings.push_command_for(input as u64, 0, TRB_CONFIGURE_ENDPOINT, slot);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    registers.write(doorbell_array, 0);
+    let mut polls = 0u32;
+    while polls < 1_000_000 {
+        if let Some((status, control)) = rings.pop_event() {
+            if (control >> 10) & 0x3f == TRB_COMMAND_COMPLETION {
+                let code = (status >> 24) & 0xff;
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: the disk's endpoints, code ")
+                    .push_u64(code as u64)
+                    .push_str("\n");
+                line(text.as_str().as_bytes());
+                return code == 1;
+            }
+        }
+        polls += 1;
+    }
+    false
 }
