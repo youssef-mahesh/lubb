@@ -13,6 +13,7 @@
 //! success, a negative error code on failure, so a caller checks one sign bit.
 
 use ::core::arch::asm;
+use abi::thread::Threads as _;
 
 // The numbered ABI: six calls, and no table of promises. The nineteen numbers
 // that used to sit here returned ENOSYS and were a promise that this kernel
@@ -77,6 +78,67 @@ struct PerCpu {
 }
 
 static mut PER_CPU: PerCpu = PerCpu { kernel_rsp: 0, user_rsp: 0 };
+
+/// The stack the next SYSCALL from ring 3 lands on: the running thread's own
+/// kernel stack, written by the scheduler on every switch. A single stack for
+/// the machine would mean two processes in a syscall at once share it, which is
+/// why this moves with the thread.
+#[no_mangle]
+pub static mut KERNEL_STACK_TOP: u64 = 0;
+
+/// The kernel's own gs base, as a value the entry and exit paths can load.
+/// A symbol rather than an expression because the code that needs it is naked
+/// assembly, which cannot name a Rust static any other way.
+#[no_mangle]
+pub static mut KERNEL_GS_VALUE: u64 = 0;
+
+/// The alignment of the stack at the call into the dispatcher, as the entry
+/// measured it. Zero means sixteen-byte aligned, which is what the SysV call
+/// needs; anything else is a stack that will fault somewhere else later.
+#[no_mangle]
+pub static mut SYSCALL_RSP: u64 = 99;
+
+/// Whether the running thread is a process rather than a test entered inline by
+/// the kernel. A process that exits or faults finishes its thread; a test that
+/// was entered inline returns to whoever entered it, which is how the boot-time
+/// probes report.
+static PROCESS_MODE: ::core::sync::atomic::AtomicBool =
+    ::core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_process_mode(on: bool) {
+    PROCESS_MODE.store(on, ::core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn in_process_public() -> bool {
+    in_process()
+}
+
+fn in_process() -> bool {
+    PROCESS_MODE.load(::core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ends the running thread and gives the CPU to the next one. It never returns:
+/// the thread's stack is abandoned with it.
+pub fn finish_thread() -> ! {
+    match system() {
+        Some(system) => system.sched.finish(),
+        None => loop {
+            // SAFETY: nothing to switch to; the machine has nothing to run.
+            unsafe { ::core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
+        },
+    }
+}
+
+pub fn kernel_gs_value() -> u64 {
+    // SAFETY: written once at init.
+    unsafe { KERNEL_GS_VALUE }
+}
+
+pub fn set_kernel_stack(top: u64) {
+    // SAFETY: written by the scheduler with one thread running, read by the
+    // entry stub of the same thread.
+    unsafe { KERNEL_STACK_TOP = top };
+}
 static mut KERNEL_STACK: [u8; 16 * 1024] = [0; 16 * 1024];
 #[no_mangle]
 pub static mut LEAVING: u64 = 0;
@@ -136,8 +198,13 @@ pub fn init(window: (usize, usize)) -> Result<(), &'static str> {
     // SAFETY: set once, before ring 3 can run.
     unsafe {
         USER_WINDOW = window;
+        crate::thread::set_window(window);
+        crate::thread::record_window(window);
         let stack = ::core::ptr::addr_of_mut!(KERNEL_STACK) as usize + KERNEL_STACK.len();
         PER_CPU.kernel_rsp = stack as u64;
+        KERNEL_STACK_TOP = stack as u64;
+        crate::thread::set_boot_context(crate::memory::current_root_address(), stack as u64);
+        KERNEL_GS_VALUE = ::core::ptr::addr_of!(PER_CPU) as u64;
         wrmsr(MSR_KERNEL_GS_BASE, ::core::ptr::addr_of!(PER_CPU) as u64);
         let efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, efer | 1);
@@ -160,8 +227,15 @@ extern "C" {
     // a partial write to rax is what put a segment selector in a stack pointer.
     ".global syscall_entry\nsyscall_entry:\n
     swapgs\n
-    mov qword ptr gs:[8], rsp\n
-    mov rsp, qword ptr gs:[0]\n
+    mov r8, r10\n
+    mov r10, rsp\n
+    mov rsp, qword ptr [rip + KERNEL_STACK_TOP]\n
+    // Sixteen bytes, not eight: the call below must leave rsp sixteen-byte
+    // aligned, and one push is the difference between a kernel that works and
+    // one that faults at a small address inside the program that called it.\n
+    sub rsp, 16\n
+    mov qword ptr [rsp], r10\n
+    mov qword ptr [rip + SYSCALL_RSP], rsp\n
     fxsave64 [rip + SYSCALL_AREA]\n
     push rcx\n
     push r11\n
@@ -172,14 +246,18 @@ extern "C" {
     mov rdx, rsi\n
     mov rsi, rdi\n
     mov rdi, rax\n
-    mov r8, r10\n
     call syscall_dispatch\n
     pop r11\n
     pop rcx\n
     fxrstor64 [rip + SYSCALL_AREA]\n
     cmp qword ptr [rip + LEAVING], 0\n
     jne 2f\n
-    mov rsp, qword ptr gs:[8]\n
+    // Through rdx, not rax: rax is the value the call returns, and loading the
+    // program's stack pointer into it turned every syscall's answer into the
+    // program's own stack address.\n
+    mov rdx, qword ptr [rsp]\n
+    add rsp, 16\n
+    mov rsp, rdx\n
     swapgs\n
     sysretq\n
 2:  mov rsp, qword ptr [rip + RETURN_RSP]\n
@@ -196,6 +274,19 @@ extern "C" {
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     let _ = (d, e);
+    {
+        // Said once per thread, measured rather than reasoned about: the
+        // alignment the entry left the stack in before it called this.
+        static SEEN: [::core::sync::atomic::AtomicBool; 64] =
+            [const { ::core::sync::atomic::AtomicBool::new(false) }; 64];
+        let slot = crate::thread::current_slot();
+        if slot < 64 && !SEEN[slot].swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: written by the entry, read here, one thread at a time.
+            let align = unsafe { SYSCALL_RSP } & 15;
+            crate::memory::print_line("syscall: slot ", slot, "");
+            crate::memory::print_line("syscall: stack alignment at the call ", align as usize, "");
+        }
+    }
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         FILE_OPEN => file_open(a as usize, b as usize),
@@ -236,7 +327,8 @@ fn system() -> Option<&'static mut crate::ipc::System> {
 }
 
 fn error(error: abi::ipc::IpcError) -> i64 {
-    use abi::ipc::IpcError;
+    use abi::thread::Threads as _;
+use abi::ipc::IpcError;
     match error {
         IpcError::BadHandle => EBADF,
         IpcError::NoRoom => EAGAIN,
@@ -293,9 +385,59 @@ fn ipc_reply(token: u64, reply: u64) -> i64 {
 /// A range of the program's own memory, or nothing. Every pointer a program
 /// hands the kernel goes through this: a kernel that trusts a user pointer is a
 /// kernel that writes wherever the program says.
-fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
-    let (base, end) = unsafe { USER_WINDOW };
+/// Every page a program hands the kernel must be present *and* the program's.
+/// The lower half is where the kernel's own identity map lives, so presence
+/// alone is not permission: a program can name an address that is mapped and is
+/// not its memory, and the kernel must refuse it here rather than trust it.
+fn user_pages(pointer: usize, len: usize) -> bool {
+    let (region_base, region_end) = crate::memory::USER_REGION;
+    let (base, end) = crate::thread::window();
+    if base == 0 && end == 0 {
+        // A thread with no window has no program: nothing it names is a
+        // program's pointer.
+        return false;
+    }
     if pointer < base || pointer.saturating_add(len) > end {
+        return false;
+    }
+    if pointer < region_base || pointer.saturating_add(len) > region_end {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    // Probe only what the window already allows: a page the window does not
+    // name is refused above, and probing an address outside it walks tables
+    // that may not be there.
+    let first = pointer & !0xfff;
+    let last = (pointer + len - 1) & !0xfff;
+    let mut page = first;
+    loop {
+        let (present, user, _) = crate::memory::probe(page);
+        if !present || !user {
+            return false;
+        }
+        if page == last {
+            return true;
+        }
+        page += 4096;
+    }
+}
+
+fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
+    // The window is the whole user region, not the image that happens to be
+    // running: every process's pages live in it, and whether a page belongs to
+    // *this* process is the MMU's answer, not a global's. The check here is for
+    // the kernel's own safety - it must never dereference a pointer that is not
+    // user memory at all.
+    let (base, end) = crate::thread::window();
+    if !user_pages(pointer, len) {
+        return None;
+    }
+    // In the user half is not the same as mapped: a program can pass an address
+    // in the half that its own space does not name, and the kernel must refuse
+    // it here rather than fault on it.
+    if !crate::memory::probe(pointer).0 {
         return None;
     }
     // SAFETY: the range was just checked to lie inside the mapped user window,
@@ -337,7 +479,7 @@ fn window_info(index: usize, pointer: usize) -> i64 {
         Some(bytes) => {
             bytes[0..4].copy_from_slice(&(facts.1 as u32).to_le_bytes());
             bytes[4..8].copy_from_slice(&(facts.2 as u32).to_le_bytes());
-            bytes[8..12].copy_from_slice(&(if facts.3 { 1u32 } else { 0 }).to_le_bytes());
+            bytes[8..12].copy_from_slice(&facts.3.to_le_bytes());
             0
         }
         None => EINVAL,
@@ -345,8 +487,19 @@ fn window_info(index: usize, pointer: usize) -> i64 {
 }
 
 fn debug_write(pointer: usize, len: usize) -> i64 {
-    let (base, end) = unsafe { USER_WINDOW };
-    if pointer < base || pointer.saturating_add(len) > end {
+    {
+        static ONCE: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+            let rsp: u64;
+            // SAFETY: reading the stack pointer the entry landed on.
+            unsafe { ::core::arch::asm!("mov {}, rsp", out(reg) rsp) };
+            crate::memory::print_line("debug: first write, slot ", crate::thread::current_slot(), "");
+            crate::memory::print_line("debug: its stack top ", crate::thread::kernel_stack_top(crate::thread::current_slot()) as usize, "");
+            crate::memory::print_line("debug: rsp at entry ", rsp as usize, "");
+        }
+    }
+    let (base, end) = crate::thread::window();
+    if !user_pages(pointer, len) {
         // Say so. A call that is refused and says nothing is a call that looks
         // like a program printing nothing, and that has cost an hour already.
         crate::memory::print_line("user: write refused, pointer ", pointer, "");
@@ -447,6 +600,12 @@ pub unsafe fn leave_from_fault() -> ! {
 
 fn exit(code: i32) -> i64 {
     crate::memory::print_line("user: exit code ", code as usize, "");
+    if in_process() {
+        // A process's exit is the end of its thread: there is nothing to return
+        // to, because nothing called it.
+        crate::memory::print_line("process: pid ", 0, " exited, its thread is done");
+        finish_thread();
+    }
     // SAFETY: read by the entry stub, the only other reader.
     unsafe { LEAVING = 1 };
     0
@@ -488,6 +647,22 @@ pub unsafe extern "C" fn enter_user(_entry: usize, _stack_top: usize) {
         "mov ds, cx",
         "mov es, cx",
         "mov fs, cx",
+        // The general-purpose segment base, set explicitly rather than left to
+        // whatever the last syscall left behind. A process entered from a
+        // switch that happened inside another thread's syscall inherited the
+        // kernel's gs base, and its first syscall then swapped in zero and
+        // faulted writing gs:8. Ring 3 gets gs 0; the kernel keeps PER_CPU in
+        // KERNEL_GS_BASE, which is what swapgs swaps to.
+        "xor eax, eax",
+        "xor edx, edx",
+        "mov ecx, 0xC0000101",
+        "wrmsr",
+        "lea rax, [rip + KERNEL_GS_VALUE]",
+        "mov rax, [rax]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000102",
+        "wrmsr",
         // SS, RSP, RFLAGS with interrupts on, CS, RIP: the frame iretq wants.
         "push 0x2B",
         "push rsi",

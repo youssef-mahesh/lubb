@@ -417,6 +417,17 @@ pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
             (frame.cs & 3) as usize,
             ", and the kernel took it back",
         );
+        if crate::syscall::in_process_public() {
+            // A process faulted. The thread dies and the machine keeps running:
+            // the fault is a boundary being enforced, and one client's bad
+            // pointer is not the system's problem.
+            crate::memory::print_line(
+                "fault: a process faulted, its thread is done, pid ",
+                0,
+                "",
+            );
+            crate::syscall::finish_thread();
+        }
         // SAFETY: enter_user saved the kernel's stack pointer, and the fault
         // arrived in ring 3 on the TSS stack, so nothing of the kernel's own
         // frame is below this one.

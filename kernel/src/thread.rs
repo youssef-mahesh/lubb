@@ -40,6 +40,105 @@ unsafe extern "C" fn save_fpu(area: *mut u8) {
     ::core::arch::naked_asm!("fxsave64 [rdi]", "ret")
 }
 
+const MSR_GS_BASE: u32 = 0xC000_0101;
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+fn read_msr(register: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: reading a model-specific register the kernel owns.
+    unsafe { asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high) };
+    ((high as u64) << 32) | low as u64
+}
+
+fn write_msr(register: u32, value: u64) {
+    // SAFETY: writing a model-specific register the kernel owns.
+    unsafe {
+        asm!("wrmsr", in("ecx") register, in("eax") value as u32, in("edx") (value >> 32) as u32)
+    };
+}
+
+/// The kernel stack the boot thread runs on, and the root the kernel itself
+/// lives in: both recorded once, at the point the kernel knows them.
+static mut BOOT_STACK_TOP: u64 = 0;
+static mut KERNEL_ROOT: usize = 0;
+
+pub fn set_boot_context(root: usize, stack_top: u64) {
+    // SAFETY: written once, before any thread exists but this one.
+    unsafe {
+        KERNEL_ROOT = root;
+        BOOT_STACK_TOP = stack_top;
+        KERNEL_STACKS[0] = stack_top;
+    }
+}
+
+pub fn kernel_root() -> usize {
+    // SAFETY: as above; read only.
+    unsafe { KERNEL_ROOT }
+}
+
+/// The window of the running thread, and a way to set it: the boot thread's is
+/// set by the loader when it enters a program inline, a process's when it is
+/// created.
+static mut CURRENT_WINDOW: (usize, usize) = (0, 0);
+
+/// The kernel stack top of every thread, by slot. The syscall entry reads this
+/// array through the kernel's own mapping, indexed by the slot the scheduler
+/// has already chosen - a value the entry needs before it can trust any segment
+/// register must not live behind a segment register.
+#[no_mangle]
+pub static mut KERNEL_STACKS: [u64; MAX_THREADS] = [0; MAX_THREADS];
+
+/// The window of every thread, by slot: the addresses its program may name.
+/// Written by the loader when it enters a program (slot 0) and by the process
+/// spawner, read by the scheduler on every switch.
+static mut WINDOWS: [(usize, usize); MAX_THREADS] = [(0, 0); MAX_THREADS];
+
+/// Records the running thread's window. The loader calls this when it enters a
+/// program, so the boot thread's window survives a switch to another thread and
+/// back.
+pub fn record_window(window: (usize, usize)) {
+    let slot = current_slot();
+    // SAFETY: one thread runs at a time.
+    unsafe { WINDOWS[slot] = window }
+}
+
+/// The slot that is running. The scheduler writes it on every switch, and the
+/// process trampoline reads it to put its own stack under its own syscalls.
+#[no_mangle]
+pub static mut CURRENT_SLOT: usize = 0;
+
+pub fn current_slot() -> usize {
+    // SAFETY: as above.
+    unsafe { CURRENT_SLOT }
+}
+
+pub fn set_window(window: (usize, usize)) {
+    // SAFETY: one thread runs at a time; the scheduler writes the incoming
+    // thread's window before it switches.
+    unsafe { CURRENT_WINDOW = window }
+}
+
+pub fn window() -> (usize, usize) {
+    // SAFETY: as above.
+    unsafe { CURRENT_WINDOW }
+}
+
+/// The top of a thread's kernel stack. Slot 0 is the boot thread, which runs on
+/// the stack the loader gave the kernel, not on a slot from this pool.
+pub fn kernel_stack_top(slot: usize) -> u64 {
+    if slot == 0 {
+        // SAFETY: as above.
+        return unsafe { BOOT_STACK_TOP };
+    }
+    match stack_range(slot) {
+        // Sixteen-byte aligned: the stack a syscall lands on is also the stack
+        // the dispatcher is called on, and one stray eight puts every later
+        // alignment out by eight.
+        Ok((_, top)) => (top & !15) as u64,
+        Err(_) => 0,
+    }
+}
+
 pub struct Scheduler {
     /// Where each thread's stack pointer was when it last gave up the CPU.
     rsp: [u64; MAX_THREADS],
@@ -51,6 +150,21 @@ pub struct Scheduler {
     /// Which slots have been handed out, so a finished thread's stack is not
     /// handed out twice.
     used: [bool; MAX_THREADS],
+    /// The range of addresses a thread's program may name. Per thread, because
+    /// a process's window is its own memory and another process's addresses are
+    /// not its business.
+    window: [(usize, usize); MAX_THREADS],
+    /// The two general-purpose segment bases. They are machine state that
+    /// belongs to a thread, like the stack: a switch that happens inside a
+    /// syscall leaves gs pointing at the kernel's per-CPU block, and a thread
+    /// resumed from another one's syscall would swap that into the wrong place
+    /// and fault writing gs:8.
+    gs_base: [u64; MAX_THREADS],
+    gs_kernel: [u64; MAX_THREADS],
+    /// The root each thread runs in. The kernel's own root for a kernel thread,
+    /// a space's root for a process: a thread carries its space with it, which
+    /// is the whole of what an address-space switch is.
+    root: [usize; MAX_THREADS],
 }
 
 impl Default for Scheduler {
@@ -66,6 +180,10 @@ impl Scheduler {
             fpu: [const { FpuArea { bytes: [0; 512] } }; MAX_THREADS],
             queue: RunQueue::with_boot_thread(),
             used: [false; MAX_THREADS],
+            root: [0; MAX_THREADS],
+            gs_base: [0; MAX_THREADS],
+            gs_kernel: [0; MAX_THREADS],
+            window: [(0, 0); MAX_THREADS],
         }
     }
 
@@ -96,6 +214,42 @@ impl Scheduler {
         let next_rsp = self.rsp[next];
         let save_fpu = self.fpu[current].bytes.as_mut_ptr();
         let next_fpu = self.fpu[next].bytes.as_ptr();
+        // Two things travel with a thread and not with the CPU: the stack a
+        // syscall will land on, and the space its pages are in. Both are set
+        // here, before the stack is swapped, because the kernel's own mapping
+        // is in every space - so the few instructions between this and the new
+        // stack run on memory that is mapped either way.
+        crate::syscall::set_kernel_stack(kernel_stack_top(next));
+        // And the stack the CPU itself switches to on an interrupt from ring 3:
+        // the TSS's rsp0. Without this the timer's own frame lands on the boot
+        // thread's stack while a process is running, on top of whatever the
+        // boot thread had parked there.
+        crate::arch::gdt::set_kernel_stack(kernel_stack_top(next) as usize);
+        // The segment bases travel with the thread, the way the stack and the
+        // root do.
+        self.gs_base[current] = read_msr(MSR_GS_BASE);
+        self.gs_kernel[current] = read_msr(MSR_KERNEL_GS_BASE);
+        write_msr(MSR_GS_BASE, self.gs_base[next]);
+        write_msr(MSR_KERNEL_GS_BASE, self.gs_kernel[next]);
+        // A slot with no window recorded keeps the one the running thread has:
+        // the boot thread's window is set by the loader when it enters a
+        // program, not by the scheduler, and clearing it on every switch left
+        // the desktop's own writes refused.
+        // SAFETY: one thread runs at a time.
+        let window = unsafe { WINDOWS[next] };
+        if window.0 != 0 || window.1 != 0 {
+            set_window(window);
+        }
+        // SAFETY: one thread runs at a time.
+        unsafe { CURRENT_SLOT = next };
+        // A slot with no root recorded is a kernel thread, and the kernel's
+        // root is the one it must be on. Leaving the client's root loaded when
+        // switching back to the boot thread is what made the desktop resume on
+        // a space that does not contain its own image.
+        let root = if self.root[next] == 0 { kernel_root() } else { self.root[next] };
+        if root != 0 && root != crate::memory::current_root_address() {
+            crate::memory::load_root(root);
+        }
         // SAFETY: the caller guarantees the slots; both pointers are into this
         // scheduler's own storage, which outlives the switch.
         unsafe { switch(save_rsp, next_rsp, save_fpu, next_fpu) }
@@ -135,10 +289,15 @@ impl Scheduler {
     pub fn boot_stack(&self) -> u64 {
         self.rsp[0]
     }
-}
 
-impl Threads for Scheduler {
-    fn spawn(&mut self, entry: Entry, arg: usize) -> Result<usize, ThreadError> {
+    /// A thread that runs in `root` - a space of its own, or 0 for the kernel's.
+    pub fn spawn_in(
+        &mut self,
+        entry: Entry,
+        arg: usize,
+        root: usize,
+        window: (usize, usize),
+    ) -> Result<usize, ThreadError> {
         let slot = match (1..MAX_THREADS).find(|slot| !self.used[*slot]) {
             Some(slot) => slot,
             None => {
@@ -162,8 +321,21 @@ impl Threads for Scheduler {
         // SAFETY: the area is this slot's, 512 bytes, aligned to 16 by the type.
         unsafe { save_fpu(self.fpu[slot].bytes.as_mut_ptr()) };
         self.used[slot] = true;
+        self.root[slot] = if root == 0 { kernel_root() } else { root };
+        // SAFETY: the slot is not running yet.
+        unsafe { WINDOWS[slot] = window };
+        // SAFETY: one thread runs at a time, and this slot is not running yet.
+        unsafe { KERNEL_STACKS[slot] = kernel_stack_top(slot) };
+        self.gs_base[slot] = 0;
+        self.gs_kernel[slot] = crate::syscall::kernel_gs_value();
         self.queue.add(slot);
         Ok(slot)
+    }
+}
+
+impl Threads for Scheduler {
+    fn spawn(&mut self, entry: Entry, arg: usize) -> Result<usize, ThreadError> {
+        self.spawn_in(entry, arg, 0, (0, 0))
     }
 
     fn yield_now(&mut self) {
@@ -173,6 +345,17 @@ impl Threads for Scheduler {
     fn finish(&mut self) -> ! {
         let current = self.queue.current();
         self.queue.remove(current);
+        {
+            let next = self.queue.next().unwrap_or(usize::MAX);
+            crate::memory::print_line("thread: finish from slot ", current, "");
+            if next < MAX_THREADS {
+                crate::memory::print_line("thread: back to slot ", next, "");
+                crate::memory::print_line("thread: its saved rsp ", self.rsp[next] as usize, "");
+                // SAFETY: the saved stack of a thread that is not running.
+                let word = unsafe { ::core::ptr::read_volatile((self.rsp[next] + 40) as *const u64) };
+                crate::memory::print_line("thread: the return address on it ", word as usize, "");
+            }
+        }
         match self.queue.next() {
             Some(next) => {
                 self.queue.set_current(next);

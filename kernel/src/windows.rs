@@ -40,14 +40,16 @@ struct Window {
     physical: usize,
     owner: u64,
     used: bool,
-    presented: bool,
+    /// How many frames the program has presented. A counter, not a flag: a
+    /// compositor that only knows "ready" cannot tell one frame from the next.
+    frames: u32,
 }
 
 const EMPTY: Window = Window {
     physical: 0,
     owner: 0,
     used: false,
-    presented: false,
+    frames: 0,
 };
 
 static mut WINDOWS: [Window; MAX_WINDOWS] = [EMPTY; MAX_WINDOWS];
@@ -73,7 +75,7 @@ pub fn create(owner: u64) -> i64 {
             physical,
             owner,
             used: true,
-            presented: false,
+            frames: 0,
         };
         return index as i64;
     }
@@ -110,7 +112,7 @@ pub fn attach(index: usize, writable: bool) -> i64 {
 pub fn present(index: usize) -> i64 {
     match table().get_mut(index) {
         Some(window) if window.used => {
-            window.presented = true;
+            window.frames = window.frames.wrapping_add(1);
             0
         }
         _ => crate::files::EBADF,
@@ -124,10 +126,10 @@ pub fn count() -> usize {
 
 /// The facts a compositor needs about one window: where its pixels are, how
 /// big they are, and whether anything has been drawn yet.
-pub fn info(index: usize) -> Option<(usize, usize, usize, bool)> {
+pub fn info(index: usize) -> Option<(usize, usize, usize, u32)> {
     match table().get(index) {
         Some(window) if window.used => {
-            Some((window.physical, WIDTH, HEIGHT, window.presented))
+            Some((window.physical, WIDTH, HEIGHT, window.frames))
         }
         _ => None,
     }

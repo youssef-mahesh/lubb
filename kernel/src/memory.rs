@@ -96,6 +96,10 @@ impl memory::arch::Tlb for X86Tlb {
 }
 
 /// The root table the CPU is using right now.
+pub fn current_root_address() -> usize {
+    current_root().addr()
+}
+
 fn current_root() -> Frame {
     let mut cr3: u64;
     // SAFETY: reading CR3 has no side effects.
@@ -569,9 +573,37 @@ pub fn flush_translations() {
     }
 }
 
+/// The one range a user page may live in: a top-level entry the kernel leaves
+/// empty, so a space's own tables can never be a kernel table. Everything about
+/// separate spaces depends on this staying true, so it is checked here rather
+/// than trusted in a comment - a user mapping that silently replaced a kernel
+/// one would be a bug that looks like anything.
+/// The lower half: every top-level entry the kernel leaves empty is in it, and
+/// every entry the kernel uses is above it (text, the direct map and the heap
+/// all live at 0xFFFF_...). A user page outside this half would land in a table
+/// the kernel is using, which is the one thing that must never happen.
+pub const USER_REGION: (usize, usize) = (0x1000, 0x0000_8000_0000_0000);
+
+fn in_user_region(virt: usize) -> bool {
+    virt >= USER_REGION.0 && virt < USER_REGION.1
+}
+
 /// A user page mapped without dropping the translations afterwards. The caller
 /// must call `flush_translations` once before anything uses the new mappings.
 pub fn map_user_page_quiet(
+    virt: usize,
+    physical: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
+    map_user_page_in(current_root().addr(), virt, physical, writable, executable)
+}
+
+/// The same, into a root named rather than assumed: how a process is built
+/// before it ever runs. `root` must be a space's own root - the kernel's
+/// entries are shared, so a page mapped here is in that space and no other.
+pub fn map_user_page_in(
+    root: usize,
     virt: usize,
     physical: usize,
     writable: bool,
@@ -581,7 +613,10 @@ pub fn map_user_page_quiet(
     if offset == 0 {
         return Err("memory: the direct map is not set up");
     }
-    let root = current_root().addr();
+    if !in_user_region(virt) {
+        print_line("memory: refused a user page outside the user region at ", virt, "");
+        return Err("memory: a user page outside the user region");
+    }
     let pdpt = ensure_table_user(root, (virt >> 39) & 511, offset)?;
     let pd = ensure_table_user(pdpt, (virt >> 30) & 511, offset)?;
     let pt = ensure_table_user(pd, (virt >> 21) & 511, offset)?;
@@ -778,6 +813,20 @@ pub fn build_second_space_with_page() -> Result<(usize, usize), &'static str> {
     set_slot(pd, offset, (virt >> 21) & 511, pt as u64 | link);
     set_slot(pt, offset, (virt >> 12) & 511, page as u64 | link);
     Ok((root, virt))
+}
+
+/// Loads a root and nothing else: the scheduler's switch, which is not
+/// entering a space for a moment but moving to a thread that lives in one.
+pub fn load_root(root: usize) {
+    let mut cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { ::core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+    let value = root as u64 | (cr3 & 0xFFF);
+    // SAFETY: every space carries the kernel's own entries, so the translations
+    // this thread is using survive the load.
+    unsafe {
+        ::core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags))
+    };
 }
 
 /// Runs on `root` from here until `restore_root`.
