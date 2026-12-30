@@ -43,6 +43,9 @@ struct Endpoint {
 struct Call {
     endpoint: usize,
     caller: usize,
+    /// The handle the server answered with, if it answered with one. It is in
+    /// the caller's table already by the time this is set.
+    reply_handle: Option<Handle>,
     request: u64,
     reply: u64,
     answered: bool,
@@ -588,6 +591,7 @@ impl Endpoints for System {
         self.ipc.calls[slot] = Some(Call {
             endpoint,
             caller,
+            reply_handle: None,
             request,
             reply: 0,
             answered: false,
@@ -609,6 +613,80 @@ impl Endpoints for System {
             return Err(IpcError::NoCall);
         }
         Ok(call.reply)
+    }
+
+    fn call_with_handle(&mut self, handle: Handle, request: u64) -> Result<(u64, Handle), IpcError> {
+        let caller = self.sched.current();
+        let endpoint = self.ipc.resolve_endpoint(caller, handle)?;
+        let slot = (0..MAX_CALLS)
+            .find(|slot| self.ipc.calls[*slot].is_none())
+            .ok_or(IpcError::NoRoom)?;
+        let server = self.ipc.endpoint(endpoint).ok_or(IpcError::BadHandle)?.server;
+        self.ipc.calls[slot] = Some(Call {
+            endpoint,
+            caller,
+            reply_handle: None,
+            request,
+            reply: 0,
+            answered: false,
+            taken: false,
+        });
+        if let Some(endpoint_state) = self.ipc.endpoint_mut(endpoint) {
+            if endpoint_state.waiting {
+                endpoint_state.waiting = false;
+                self.sched.wake(server);
+            }
+        }
+        self.sched.block_current();
+        let call = self.ipc.calls[slot].take().ok_or(IpcError::NoCall)?;
+        if !call.answered {
+            return Err(IpcError::NoCall);
+        }
+        // The handle is already in this process's table: the server's reply
+        // moved it there before the caller was woken.
+        match call.reply_handle {
+            Some(handle) => Ok((call.reply, handle)),
+            None => Err(IpcError::NoCall),
+        }
+    }
+
+    fn reply_with_handle(
+        &mut self,
+        token: Reply,
+        reply: u64,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<(), IpcError> {
+        let me = self.sched.current();
+        let slot = Self::slot_of(token).ok_or(IpcError::NoCall)?;
+        let (endpoint, caller) = match self.ipc.calls.get(slot).and_then(|call| call.as_ref()) {
+            Some(call) => (call.endpoint, call.caller),
+            None => return Err(IpcError::NoCall),
+        };
+        let server = self
+            .ipc
+            .endpoint(endpoint)
+            .map(|endpoint| endpoint.server)
+            .ok_or(IpcError::NoCall)?;
+        if server != me {
+            return Err(IpcError::NotServer);
+        }
+        // The transfer happens first: if it fails, the call stays unanswered and
+        // the server can try again or answer without a handle. Nothing is half
+        // delivered.
+        let installed = self.ipc.transfer(me, handle, caller, rights)?;
+        let call = self.ipc.calls[slot].as_mut().ok_or(IpcError::NoCall)?;
+        if call.answered {
+            return Err(IpcError::AlreadyAnswered);
+        }
+        if !call.taken {
+            return Err(IpcError::NoCall);
+        }
+        call.answered = true;
+        call.reply = reply;
+        call.reply_handle = Some(installed);
+        self.sched.wake(caller);
+        Ok(())
     }
 
     fn recv(&mut self) -> Result<(u64, Reply), IpcError> {

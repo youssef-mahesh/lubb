@@ -297,4 +297,19 @@ pub trait Endpoints {
     /// needs is checked before anything is changed, so a refusal leaves both
     /// tables exactly as they were.
     fn transfer(&mut self, handle: Handle, to: usize, rights: Rights) -> Result<Handle, IpcError>;
+    /// Calls an endpoint and waits for an answer that carries a handle. The
+    /// handle arrives in the caller's own table, with rights the server could
+    /// not widen, and it is the caller's from then on: the server closing its
+    /// own does not take it away.
+    fn call_with_handle(&mut self, handle: Handle, request: u64) -> Result<(u64, Handle), IpcError>;
+    /// Answers a call with a handle for the caller. The transfer happens before
+    /// the answer is delivered, so a transfer that fails leaves the call
+    /// unanswered rather than half answered.
+    fn reply_with_handle(
+        &mut self,
+        token: Reply,
+        reply: u64,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<(), IpcError>;
 }
