@@ -691,6 +691,7 @@ fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
 fn fixture_tests() {
     file_rights_check();
     window_rights_check();
+    transfer_check();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -724,6 +725,83 @@ fn fixture_tests() {
     }
 }
 
+
+/// Proves the transfer: a handle crosses a process boundary through the one
+/// operation that is allowed to move it, with rights that can only narrow, and
+/// with nothing left behind when it is refused.
+fn transfer_check() {
+    use abi::ipc::Rights;
+    let mut ipc = kernel::ipc::Ipc::new();
+    // A second process, same uid: the capability is what is being tested, and
+    // the uid comparison is the thing this work removes.
+    if ipc.new_process(1, 0).is_err() {
+        boot::debug_print("ipc: DEFECT, no second process\n");
+        return;
+    }
+    let window = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("ipc: DEFECT, no window to transfer\n");
+            return;
+        }
+    };
+    let before = ipc.refs_of(0, window).unwrap_or(0);
+    let received = match ipc.transfer(0, window, 1, Rights::MAP_READ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            kernel::memory::print_line(
+                "ipc: DEFECT, the transfer failed with ",
+                kernel::syscall::error_code(error) as usize,
+                "",
+            );
+            return;
+        }
+    };
+    kernel::memory::print_line("ipc: a handle crossed into another process ", 1, "");
+    let readable = ipc.window(1, received, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line("ipc: the receiver maps it read-only ", readable as usize, "");
+    let writable = match ipc.window(1, received, Rights::MAP_WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "ipc: the receiver's writable map, -13 is EACCES ",
+        writable as usize,
+        "",
+    );
+    // The sender gives up its own handle: the receiver's must keep working,
+    // because the object is still referenced.
+    let _ = ipc.close(0, window);
+    let still_works = ipc.window(1, received, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line(
+        "ipc: the sender's close left the receiver's handle working ",
+        still_works as usize,
+        "",
+    );
+    // Without TRANSFER the handle cannot leave, and nothing is left behind.
+    let second = ipc.create_window(0).unwrap_or(window);
+    let narrowed = match ipc.attenuate(0, second, Rights::MAP_READ) {
+        Ok(handle) => handle,
+        Err(_) => second,
+    };
+    let refs_before_refusal = ipc.refs_of(0, narrowed).unwrap_or(0);
+    let refused = match ipc.transfer(0, narrowed, 1, Rights::MAP_READ) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "ipc: a transfer without TRANSFER, -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let refs_after = ipc.refs_of(0, narrowed).unwrap_or(0);
+    kernel::memory::print_line(
+        "ipc: the refused transfer left the references alone ",
+        (refs_before_refusal == refs_after) as usize,
+        "",
+    );
+    let _ = before;
+}
 
 /// Proves the window boundary: a surface is an object, its owner is the
 /// process the kernel says is running rather than an argument, and mapping it

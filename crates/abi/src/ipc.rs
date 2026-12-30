@@ -76,6 +76,12 @@ impl Rights {
     pub const fn bits(self) -> u32 {
         self.0
     }
+
+    /// The rights a set of bits names. A program may ask for any combination;
+    /// what it gets is still capped by what the sender holds.
+    pub const fn from_bits(bits: u32) -> Rights {
+        Rights(bits & Rights::ALL.0)
+    }
 }
 
 /// One slot of a table: what it names, what the holder may do with it, and the
@@ -212,6 +218,13 @@ impl HandleTable {
         self.count() == 0
     }
 
+    /// Whether a handle could be installed right now. A transfer asks this
+    /// before it takes a reference, so a receiver with no room refuses the
+    /// transfer before anything has changed rather than half way through.
+    pub fn has_room(&self) -> bool {
+        self.slots.iter().any(|entry| !entry.live)
+    }
+
     fn encode(slot: usize, generation: u32) -> Handle {
         (generation << SLOT_BITS) | (slot as Handle + 1)
     }
@@ -276,4 +289,12 @@ pub trait Endpoints {
     fn reply(&mut self, token: Reply, reply: u64) -> Result<(), IpcError>;
     /// Gives up a handle. Using it afterwards is refused.
     fn close(&mut self, handle: Handle) -> Result<(), IpcError>;
+    /// Moves a handle into another process's table, with rights no wider than
+    /// the sender holds and no wider than `rights`. The receiver gets a handle
+    /// of its own; the sender keeps the one it had until it closes it.
+    ///
+    /// This is the only way a handle crosses a process boundary. Everything it
+    /// needs is checked before anything is changed, so a refusal leaves both
+    /// tables exactly as they were.
+    fn transfer(&mut self, handle: Handle, to: usize, rights: Rights) -> Result<Handle, IpcError>;
 }

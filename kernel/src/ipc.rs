@@ -275,7 +275,8 @@ impl Ipc {
             },
             Rights::MAP_READ
                 .union(Rights::MAP_WRITE)
-                .union(Rights::CONTROL),
+                .union(Rights::CONTROL)
+                .union(Rights::TRANSFER),
         )
     }
 
@@ -323,6 +324,85 @@ impl Ipc {
             held.refs = held.refs.saturating_add(1);
         }
         Ok(installed)
+    }
+
+    /// Moves a handle into another process's table. The eight steps, in order,
+    /// and every one of them happens before anything is committed:
+    ///
+    /// 1. the sender's handle resolves, or there is nothing to transfer;
+    /// 2. the sender holds TRANSFER on it, or it may not leave the process;
+    /// 3. the receiver's rights are the sender's rights, capped by the rights
+    ///    asked for - a sender cannot pass on what it does not have;
+    /// 4. the same intersection is the attenuation: the receiver gets no more
+    ///    than the request and no more than the sender;
+    /// 5. the receiver's table has room, checked before a reference is taken;
+    /// 6. the object gains a reference, because a second handle names it;
+    /// 7. the receiver's handle is installed, which is the commit;
+    /// 8. if the install fails anyway, the reference is released and the
+    ///    sender's table is untouched.
+    pub fn transfer(
+        &mut self,
+        from: usize,
+        handle: Handle,
+        to: usize,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        // 1, 2
+        let (index, held) = self.resolve_with(from, handle)?;
+        if !held.contains(Rights::TRANSFER) {
+            return Err(IpcError::NotPermitted);
+        }
+        // 3, 4
+        let narrowed = held.intersect(rights);
+        if narrowed.is_empty() {
+            return Err(IpcError::NotPermitted);
+        }
+        // A transfer is between processes; inside one the handle already works.
+        if self.process_index(from) == self.process_index(to) {
+            return Err(IpcError::CrossProcess);
+        }
+        // 5
+        let room = self
+            .process_of(to)
+            .map(|process| process.handles.has_room())
+            .unwrap_or(false);
+        if !room {
+            return Err(IpcError::NoRoom);
+        }
+        // 6
+        if let Some(held) = self.objects[index].as_mut() {
+            held.refs = held.refs.saturating_add(1);
+        }
+        // 7
+        let installed = self
+            .process_of_mut(to)
+            .and_then(|process| process.handles.insert(index, narrowed));
+        match installed {
+            Some(installed) => Ok(installed),
+            // 8
+            None => {
+                self.release(index);
+                Err(IpcError::NoRoom)
+            }
+        }
+    }
+
+    /// Gives up a handle in `thread`'s process, and frees the object when it
+    /// was the last reference to it.
+    pub fn close(&mut self, thread: usize, handle: Handle) -> Result<(), IpcError> {
+        let index = self
+            .process_of_mut(thread)
+            .and_then(|process| process.handles.remove(handle))
+            .ok_or(IpcError::BadHandle)?;
+        self.release(index);
+        Ok(())
+    }
+
+    /// How many handles name the object `handle` names. The boot's own checks
+    /// use it to prove a refused transfer leaked nothing; nothing else does.
+    pub fn refs_of(&self, thread: usize, handle: Handle) -> Option<u32> {
+        let (index, _) = self.resolve_with(thread, handle).ok()?;
+        self.objects.get(index).and_then(|held| held.as_ref()).map(|held| held.refs)
     }
 
     /// Drops one reference to the object in `index`, and frees the slot when it
@@ -605,6 +685,11 @@ impl Endpoints for System {
         Ok(())
     }
 
+    fn transfer(&mut self, handle: Handle, to: usize, rights: Rights) -> Result<Handle, IpcError> {
+        let from = self.sched.current();
+        self.ipc.transfer(from, handle, to, rights)
+    }
+
     fn close(&mut self, handle: Handle) -> Result<(), IpcError> {
         let me = self.sched.current();
         let index = self
@@ -743,6 +828,18 @@ impl System {
     pub fn window(&self, handle: Handle, rights: Rights) -> Result<usize, IpcError> {
         let thread = self.sched.current();
         self.ipc.window(thread, handle, rights)
+    }
+
+    /// Moves a handle into another thread's process.
+    pub fn transfer(&mut self, handle: Handle, to: usize, rights: Rights) -> Result<Handle, IpcError> {
+        let from = self.sched.current();
+        self.ipc.transfer(from, handle, to, rights)
+    }
+
+    /// How many handles name the object this handle names.
+    pub fn refs_of(&self, handle: Handle) -> Option<u32> {
+        let thread = self.sched.current();
+        self.ipc.refs_of(thread, handle)
     }
 
     /// The file a handle names, if the handle carries the rights asked for.

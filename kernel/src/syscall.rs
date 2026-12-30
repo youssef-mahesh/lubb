@@ -29,6 +29,10 @@ pub const YIELD: u64 = 1;
 pub const IPC_CALL: u64 = 21;
 pub const IPC_RECV: u64 = 22;
 pub const IPC_REPLY: u64 = 23;
+/// The message that carries a handle: the only way one crosses a process
+/// boundary. Its three arguments are the handle, the thread it is for, and the
+/// rights asked for.
+pub const IPC_TRANSFER: u64 = 24;
 pub const DEBUG_WRITE: u64 = 60;
 /// Files: open by path, read, close, and a directory listing. Four calls a
 /// foreign program makes, numbered rather than handed out as handles for the
@@ -355,6 +359,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     }
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
+        IPC_TRANSFER => ipc_transfer(a as u32, b as usize, c as u32),
         FILE_OPEN => file_open(a as usize, b as usize),
         FILE_READ => file_read(a as i64, b as usize, c as usize),
         FILE_CLOSE => file_close(a as i64),
@@ -771,6 +776,17 @@ fn window_info(handle: u32, pointer: usize) -> i64 {
             0
         }
         None => EINVAL,
+    }
+}
+
+fn ipc_transfer(handle: u32, to: usize, rights: u32) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        Some(system) => match system.transfer(handle, to, Rights::from_bits(rights)) {
+            Ok(handle) => handle as i64,
+            Err(err) => error_code(err),
+        },
+        None => EBADF,
     }
 }
 
