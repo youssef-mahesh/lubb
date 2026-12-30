@@ -22,20 +22,20 @@ const INTCTL: usize = 0x20;
 // into the response pointer's neighbour - and the symptom was a controller that
 // accepted every write and answered nothing, which reads like a dead codec
 // rather than a wrong offset.
-// Measured, not assumed: the byte map of the block after reset shows the two
-// size registers' reset value of 0x42 at 0x4e and 0x5e, which is where the
-// specification puts them - after the write pointers, not before them. The
-// layout is: bases at 0x40/0x44 and 0x50/0x54, read pointers at 0x48 and 0x58,
-// control and status bytes at 0x4a/0x4b and 0x5a/0x5b, write pointers at 0x4c
-// and 0x5c, and the sizes at 0x4e and 0x5e. Two earlier versions of this file
-// had the pointers and sizes swapped, and the symptom was identical both times:
-// every write accepted, no command ever processed.
+// Measured by a width probe - each offset written and read back at the same
+// width, because a dword read of a byte register and a dword read of a word
+// register that masks look identical. What the probe showed: 0x4a takes a word
+// and its bit 15 is the reset (writing 0xa55a read back 0x805a), 0x48 takes a
+// byte and masks to eight bits, 0x4c holds only bits 0 and 1, 0x4e and 0x5e
+// read back the size reset value 0x42 and ignore writes, and 0x60 takes a word.
+// So the write pointer is the byte at 0x48, the read pointer the word at 0x4a,
+// and the control byte at 0x4c - not the order the specification lists them in.
 const CORBLBASE: usize = 0x40;
 const CORBUBASE: usize = 0x44;
-const CORBRP: usize = 0x48;
-const CORBCTL: usize = 0x4a;
-const CORBSTS: usize = 0x4b;
-const CORBWP: usize = 0x4c;
+const CORBWP: usize = 0x48;
+const CORBRP: usize = 0x4a;
+const CORBCTL: usize = 0x4c;
+const CORBSTS: usize = 0x4d;
 const CORBSIZE: usize = 0x4e;
 const RIRBLBASE: usize = 0x50;
 const RIRBUBASE: usize = 0x54;
@@ -129,7 +129,7 @@ impl Ring {
         }
         crate::memory::flush_lines(self.corb + self.write as usize * 4, 4);
         self.write = (self.write + 1) % self.entries as u16;
-        registers.write16(CORBWP, self.write);
+        registers.write8(CORBWP, self.write as u8);
         // The codec raises the response write pointer; the response is the
         // entry before it.
         for _ in 0..200_000 {
@@ -240,6 +240,38 @@ pub fn play(bar: u64, size: u64) {
         line(text.as_str().as_bytes());
     }
 
+    // A width probe: each offset is written with a byte and read back as a
+    // byte, then written with a word and read back as a word. The earlier
+    // 32-bit probe could not tell a byte-wide register from a word-wide one,
+    // because a byte-wide register holding 0x4c and a word-wide register that
+    // masked look the same when both are read as a dword.
+    for chunk in [0x48usize, 0x50, 0x58, 0x60].chunks(1) {
+        for base in chunk {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("hda: width probe");
+            for step in 0..4usize {
+                let offset = base + step * 2;
+                if offset > 0x60 {
+                    break;
+                }
+                registers.write8(offset, 0xa5);
+                let byte = registers.read8(offset);
+                registers.write8(offset, 0);
+                registers.write16(offset, 0xa55a);
+                let word = registers.read16(offset);
+                registers.write16(offset, 0);
+                text.push_str(" ")
+                    .push_hex(offset as u64)
+                    .push_str(" b")
+                    .push_hex(byte as u64)
+                    .push_str(" w")
+                    .push_hex(word as u64);
+            }
+            text.push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+    }
+
     // The write probe that settled the layout has been removed: writing a
     // value into the command ring's write pointer makes the controller process
     // that many commands from whatever address the base register holds at the
@@ -262,11 +294,11 @@ pub fn play(bar: u64, size: u64) {
         Ok(frame) => frame,
         Err(_) => return,
     };
-    registers.write16(CORBWP, 0);
+    registers.write8(CORBWP, 0);
     registers.write32(CORBLBASE, (corb as u32) & !0x7f);
     registers.write32(CORBUBASE, (corb >> 32) as u32);
     registers.write8(CORBSIZE, 0x02);
-    registers.write16(CORBWP, 0);
+    registers.write8(CORBWP, 0);
     registers.write16(CORBRP, 0x8000);
     for _ in 0..10_000 {
         if registers.read16(CORBRP) & 0x8000 == 0 {
@@ -340,7 +372,7 @@ pub fn play(bar: u64, size: u64) {
     {
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: corbwp reads ")
-            .push_hex(registers.read16(CORBWP) as u64)
+            .push_hex(registers.read8(CORBWP) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
     }
@@ -348,7 +380,7 @@ pub fn play(bar: u64, size: u64) {
     {
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: after one command corbwp reads ")
-            .push_hex(registers.read16(CORBWP) as u64)
+            .push_hex(registers.read8(CORBWP) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
     }
