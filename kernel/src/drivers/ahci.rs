@@ -237,6 +237,17 @@ struct Command {
 /// data the controller writes back is read through a window mapped with the
 /// cache off. The addresses in the structures are physical.
 fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
+    run_bytes(command, slot, fis, 512)
+}
+
+/// The same, with the transfer size said out loud.
+///
+/// The PRDT entry describes one region at a physical address and its byte count
+/// is that length minus one. One command can move up to a page here, which is
+/// eight sectors: the data frame is one page, and a region that runs past it is
+/// the controller writing into whatever comes next in physical memory.
+fn run_bytes(command: &Command, slot: usize, fis: &[u8; 20], bytes: usize) -> bool {
+    let bytes = bytes.clamp(512, 4096) & !511;
     // The command table: the FIS first, five dwords, then the PRDT entry for
     // the data. The FIS is twenty bytes, so it is packed a dword at a time.
     let mut words = [0u32; 5];
@@ -253,7 +264,7 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
     write32(command.table, prdt + 8, 0);
     // The byte count is length minus one, and the last entry carries the
     // interrupt-on-completion bit: bit 31 of the description word.
-    write32(command.table, prdt + 12, 511 | (1 << 31));
+    write32(command.table, prdt + 12, (bytes as u32 - 1) | (1 << 31));
 
     // The command header: the FIS length in dwords, one PRDT entry, and the
     // table's address in 128-byte units - the field is not in bytes.
@@ -338,6 +349,20 @@ impl<'a> crate::fs::Blocks for Disk<'a> {
         }
         true
     }
+
+    /// Eight sectors a command instead of one: the frame is a page, so that is
+    /// as much as one transfer can carry.
+    fn sectors(&self, lba: u64, count: usize, out: &mut [u8]) -> bool {
+        let mut done = 0usize;
+        while done < count {
+            let batch = (count - done).min(8);
+            if !read_sectors(self.command, 6, lba + done as u64, batch, self.window, &mut out[done * 512..]) {
+                return false;
+            }
+            done += batch;
+        }
+        true
+    }
 }
 
 /// Mount the volume on a disk: a bare volume has its boot sector at LBA zero,
@@ -394,6 +419,59 @@ fn read_lba(command: &Command, slot: usize, lba: u64) -> bool {
     }
     crate::memory::flush_lines(command.data, 512);
     run(command, slot, &fis)
+}
+
+/// Reads several sectors with one command.
+///
+/// The count field in the FIS is sectors minus one, sixteen bits wide, so eight
+/// sectors is seven and not eight. One command per sector was the whole cost of
+/// the free-space scan: a pass over this volume's FAT is two thousand sectors,
+/// which was five seconds of boot as two thousand commands and one poll each.
+fn read_sectors(
+    command: &Command,
+    slot: usize,
+    lba: u64,
+    count: usize,
+    window: usize,
+    out: &mut [u8],
+) -> bool {
+    let count = count.clamp(1, 8);
+    let bytes = count * 512;
+    if out.len() < bytes {
+        return false;
+    }
+    let mut fis = [0u8; 20];
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0x25;
+    fis[3] = 0;
+    fis[4] = (lba & 0xff) as u8;
+    fis[5] = ((lba >> 8) & 0xff) as u8;
+    fis[6] = ((lba >> 16) & 0xff) as u8;
+    fis[7] = 0x40;
+    fis[8] = ((lba >> 24) & 0xff) as u8;
+    fis[9] = ((lba >> 32) & 0xff) as u8;
+    fis[10] = ((lba >> 40) & 0xff) as u8;
+    fis[11] = 0;
+    // The ATA sector count is the number of sectors, not that number minus one:
+    // the minus-one convention belongs to the PRDT's byte count, which is where
+    // it is used. Writing seven for eight sectors moves seven and leaves the
+    // eighth holding the pattern that was in the frame.
+    fis[12] = (count & 0xff) as u8;
+    fis[13] = ((count >> 8) & 0xff) as u8;
+    for offset in 0..bytes {
+        unsafe { core::ptr::write_volatile(crate::memory::direct(command.data + offset), 0xccu8) };
+    }
+    crate::memory::flush_lines(command.data, bytes);
+    if !run_bytes(command, slot, &fis, bytes) {
+        return false;
+    }
+    for index in 0..bytes {
+        // SAFETY: the data frame is a page and the controller wrote `bytes` of
+        // it, read through the cache-off window the caller holds.
+        out[index] = unsafe { core::ptr::read_volatile((window + index) as *const u8) };
+    }
+    true
 }
 
 /// Writes one sector from the command's data frame to an LBA.
@@ -1846,11 +1924,32 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                     }
                 }
 
-                // No free-space scan here: it is a pass over the whole FAT, one
-                // sector a command, which cost five seconds of boot on this
-                // volume. The count is proven by the delete test and by the
-                // FSInfo sync; a boot should not pay for a number nobody on
-                // screen is reading.
+                // No free-space scan in a boot: it is a pass over the whole
+                // FAT and nothing on screen reads the number. Behind the write
+                // check it runs, because the scan is what the multi-sector read
+                // exists for and its cost is worth a number rather than a
+                // belief.
+                #[cfg(feature = "write-check")]
+                if disk_number > 0 {
+                    let (agrees, at) = filesystem.bulk_agrees();
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("fs: eight sectors one at a time and in one command ")
+                        .push_str(if agrees { "agree" } else { "DIFFER" })
+                        .push_str(", first difference at ")
+                        .push_u64(at as u64)
+                        .push_str("\n");
+                    line(text.as_str().as_bytes());
+                    let before = unsafe { core::arch::x86_64::_rdtsc() };
+                    let free = filesystem.free_clusters();
+                    let after = unsafe { core::arch::x86_64::_rdtsc() };
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("fs: free-space scan ")
+                        .push_u64(free as u64)
+                        .push_str(" clusters, ")
+                        .push_u64((after - before) / 1_000_000)
+                        .push_str(" million ticks, eight sectors a command\n");
+                    line(text.as_str().as_bytes());
+                }
             }
             None => line(b"fs: no volume here, or its boot sector is not fat32\n"),
         }

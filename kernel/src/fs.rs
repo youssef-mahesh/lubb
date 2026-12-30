@@ -15,6 +15,23 @@
 /// Anything that can produce one 512-byte sector.
 pub trait Blocks {
     fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool;
+
+    /// Several sectors in one go, for the passes that walk a whole table. A
+    /// device that can do more than one sector a command should say so here:
+    /// the default is the honest one, a loop of single-sector reads.
+    fn sectors(&self, lba: u64, count: usize, out: &mut [u8]) -> bool {
+        if out.len() < count * 512 {
+            return false;
+        }
+        for index in 0..count {
+            let mut sector = [0u8; 512];
+            if !self.sector(lba + index as u64, &mut sector) {
+                return false;
+            }
+            out[index * 512..(index + 1) * 512].copy_from_slice(&sector);
+        }
+        true
+    }
 }
 
 const SECTOR: usize = 512;
@@ -256,6 +273,33 @@ impl<B: Blocks> Fat32<B> {
         Some(written)
     }
 
+
+    /// A cross-check for the multi-sector path: the same eight sectors read one
+    /// at a time and in one command. Returns whether they agree and the first
+    /// differing offset, or u32::MAX when they agree.
+    pub fn bulk_agrees(&self) -> (bool, u32) {
+        let mut single = [0u8; 8 * SECTOR];
+        let mut bulk = [0u8; 8 * SECTOR];
+        let lba = self.base + self.reserved as u64;
+        for index in 0..8u64 {
+            let mut sector = [0u8; SECTOR];
+            if !self.blocks.sector(lba + index, &mut sector) {
+                return (false, 0);
+            }
+            single[index as usize * SECTOR..(index as usize + 1) * SECTOR]
+                .copy_from_slice(&sector);
+        }
+        if !self.blocks.sectors(lba, 8, &mut bulk) {
+            return (false, 1);
+        }
+        for index in 0..single.len() {
+            if single[index] != bulk[index] {
+                return (false, index as u32);
+            }
+        }
+        (true, u32::MAX)
+    }
+
     /// A path as an 8.3 entry name: "LUBB.TXT" becomes "LUBB    TXT".
     pub fn name(path: &str) -> Option<[u8; 11]> {
         let bytes = path.as_bytes();
@@ -294,28 +338,37 @@ impl<B: Blocks> Fat32<B> {
     /// short of the truth.
     pub fn free_clusters(&self) -> u32 {
         let mut used = 0u32;
-        let mut sector = [0u8; SECTOR];
-        let mut cluster = 2u32;
-        while cluster < self.clusters + 2 {
-            let offset = cluster as u64 * 4;
-            let lba = self.base + self.reserved as u64 + offset / SECTOR as u64;
-            let at = (offset % SECTOR as u64) as usize;
-            if !self.blocks.sector(lba, &mut sector) {
-                return used;
+        let mut buffer = [0u8; 8 * SECTOR];
+        let fat_start = self.base + self.reserved as u64;
+        // One copy only: both copies hold the same entries, so scanning the
+        // whole FAT area counts every used cluster twice and reports a volume
+        // with far less free space than it has.
+        let fat_sectors = self.fat_sectors;
+        // Eight sectors a call, which is what a device with a page of DMA can
+        // carry in one command. One sector a command made this pass cost five
+        // seconds of boot on a 64 MiB volume.
+        let mut index = 0u32;
+        while index < fat_sectors {
+            let batch = (fat_sectors - index).min(8);
+            if !self
+                .blocks
+                .sectors(fat_start + index as u64, batch as usize, &mut buffer)
+            {
+                return self.clusters.saturating_sub(used);
             }
-            let mut index = at;
-            while index + 4 <= SECTOR && cluster < self.clusters + 2 {
-                let value = (sector[index] as u32
-                    | ((sector[index + 1] as u32) << 8)
-                    | ((sector[index + 2] as u32) << 16)
-                    | ((sector[index + 3] as u32) << 24))
-                    & 0x0fff_ffff;
-                if value != 0 {
-                    used += 1;
+            for entry in 0..(batch as usize * SECTOR) / 4 {
+                let cluster = index * (SECTOR as u32 / 4) + entry as u32;
+                if cluster < 2 || cluster >= self.clusters + 2 {
+                    continue;
                 }
-                index += 4;
-                cluster += 1;
+                let at = entry * 4;
+                if buffer[at] == 0 && buffer[at + 1] == 0 && buffer[at + 2] == 0 && buffer[at + 3] == 0
+                {
+                    continue;
+                }
+                used += 1;
             }
+            index += batch;
         }
         self.clusters.saturating_sub(used)
     }
