@@ -40,6 +40,7 @@ pub const FILE_LIST: u64 = 33;
 pub const FILE_SEEK: u64 = 34;
 pub const FILE_WRITE: u64 = 35;
 pub const FILE_CREATE: u64 = 36;
+pub const MEMORY_MAP: u64 = 37;
 /// Windows: a surface a program draws into, which the desktop composites.
 pub const WINDOW_CREATE: u64 = 40;
 pub const WINDOW_ATTACH: u64 = 41;
@@ -304,6 +305,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
         FILE_WRITE => file_write(a as i64, b as usize, c as usize),
         FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
+        MEMORY_MAP => memory_map(a as usize),
         WINDOW_CREATE => crate::windows::create(a),
         WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
         WINDOW_PRESENT => crate::windows::present(a as usize),
@@ -474,6 +476,75 @@ fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
         Some(bytes) => crate::files::write(descriptor, bytes),
         None => EINVAL,
     }
+}
+
+/// Where a program's anonymous mappings live: a region of its own, far from the
+/// image, the stack and the arena the loader maps, so a growing heap can never
+/// land on something that is already there. The user half runs to
+/// 0x0000_8000_0000_0000, so a gigabyte from here is a range nothing else uses.
+const HEAP_BASE: usize = 0x0000_4000_0000_0000;
+const HEAP_LIMIT: usize = 0x0000_4000_4000_0000;
+/// The most one call may map: 32 MiB, which is more than any single allocation
+/// in a browser and keeps a wrong length from eating the machine.
+const MAP_MAX_PAGES: usize = 8192;
+
+/// The next free address of each thread's heap, by slot.
+static mut MAP_NEXT: [usize; 64] = [0; 64];
+
+/// Maps anonymous, zeroed, writable pages into the calling program's own space
+/// and returns the address they start at.
+///
+/// The pages belong to the process that asked: they are mapped in its root, so
+/// another process cannot reach them even if it guesses the address, which is
+/// the boundary this kernel already enforces for everything else. The window a
+/// program's pointers may name is extended to cover them, because a program
+/// that has just been handed memory must be able to pass it back to us.
+fn memory_map(bytes: usize) -> i64 {
+    use crate::files::ENOMEM;
+    if bytes == 0 {
+        return EINVAL;
+    }
+    let pages = (bytes + 4095) / 4096;
+    if pages > MAP_MAX_PAGES {
+        return ENOMEM;
+    }
+    let slot = crate::thread::current_slot();
+    if slot >= 64 {
+        return ENOMEM;
+    }
+    // SAFETY: one core, and this is the only writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(MAP_NEXT) };
+    let start = if table[slot] == 0 { HEAP_BASE } else { table[slot] };
+    let end = match start.checked_add(pages * 4096) {
+        Some(end) if end <= HEAP_LIMIT => end,
+        _ => return ENOMEM,
+    };
+    for page in 0..pages {
+        let address = start + page * 4096;
+        let frame = match crate::memory::user_frame() {
+            Ok(frame) => frame,
+            Err(_) => return ENOMEM,
+        };
+        // SAFETY: the frame is the kernel's until it is mapped, and the direct
+        // map is how the kernel writes to physical memory.
+        unsafe {
+            let at = crate::memory::direct(frame);
+            for index in 0..4096 {
+                core::ptr::write_volatile(at.add(index), 0u8);
+            }
+        }
+        if crate::memory::map_user_page_quiet(address, frame, true, false).is_err() {
+            return ENOMEM;
+        }
+    }
+    crate::memory::flush_translations();
+    table[slot] = end;
+    let (base, window_end) = crate::thread::window();
+    if end > window_end {
+        crate::thread::set_window((base, end));
+        crate::thread::record_window((base, end));
+    }
+    start as i64
 }
 
 /// Creates a file from the program's own memory: a name and the bytes to put in

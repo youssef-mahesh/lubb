@@ -22,6 +22,7 @@ pub const EBADF: i64 = -9;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
 pub const ENOSPC: i64 = -28;
+pub const ENOMEM: i64 = -12;
 pub const EIO: i64 = -5;
 
 /// Turns the writer's own answer into the number a program already knows.

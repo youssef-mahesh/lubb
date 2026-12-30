@@ -426,6 +426,19 @@ fn file_program() {
     // A write of more bytes than the volume has free: refused whole, before a
     // byte is written, so the file is exactly as it was.
     call_with_slot(35, data_page + 0x80, data_page + 0x400, page as u64, data_page + 0xB0, &mut code, &mut at);
+    // Memory the program asks for and the kernel maps into its own space: the
+    // address comes back, the first byte is written through it and printed, so
+    // the page is proved writable from ring 3 and not merely handed over.
+    emit(&[0x48, 0xC7, 0xC0], &37u32.to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xBF], &4096u64.to_le_bytes(), &mut code, &mut at);
+    emit(&[0x0F, 0x05], &[], &mut code, &mut at);
+    emit(&[0x48, 0xA3], &(data_page + 0xB8).to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xA1], &(data_page + 0xB8).to_le_bytes(), &mut code, &mut at);
+    emit(&[0xC6, 0x00, 0x7A], &[], &mut code, &mut at);
+    emit(&[0x48, 0x89, 0xC7], &[], &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC6], &1u32.to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC0], &60u32.to_le_bytes(), &mut code, &mut at);
+    emit(&[0x0F, 0x05], &[], &mut code, &mut at);
     syscall_call(0, 0, 0, data_page + 0x70, &mut code, &mut at);
     emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
 
@@ -466,7 +479,7 @@ fn file_program() {
     unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
     kernel::memory::restore_root();
     boot::debug_print("file program: back in the kernel\n");
-    let results = kernel::memory::read_frame(data_frame, 0x40, 0x78);
+    let results = kernel::memory::read_frame(data_frame, 0x40, 0x80);
     let labels = [
         "file: open returned ",
         "file: read returned ",
@@ -483,6 +496,7 @@ fn file_program() {
         "file: create of a taken name returned ",
         "file: reserved ",
         "file: write of a page returned ",
+        "file: memory map returned ",
     ];
     for (slot, chunk) in results.chunks(8).enumerate() {
         let mut value = 0u64;
