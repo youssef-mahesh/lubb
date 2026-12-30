@@ -534,6 +534,160 @@ fn tcp_send_payload(
     None
 }
 
+/// One DNS question over UDP, and the answer read back field by field.
+///
+/// Not a resolver: one question, one answer, printed. The transaction id is
+/// checked against the one we sent, because a reply accepted without it is a
+/// reply from anyone who can reach this port.
+///
+/// Sources: RFC 1035 sections 4.1 (the message format), 4.1.4 (the question)
+/// and 3.1 (the resource record), and RFC 3596 for the same layout with 28 as
+/// the address type.
+fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4]) {
+    const ID: u16 = 0x4c42;
+    let mut query = [0u8; 40];
+    put_u16(&mut query, 0, ID);
+    // Recursion desired: slirp's name server does the walking, which is what
+    // makes this a question rather than a resolver.
+    put_u16(&mut query, 2, 0x0100);
+    put_u16(&mut query, 4, 1);
+    let mut at = 12usize;
+    for label in [b"example".as_slice(), b"com".as_slice()] {
+        query[at] = label.len() as u8;
+        at += 1;
+        query[at..at + label.len()].copy_from_slice(label);
+        at += label.len();
+    }
+    query[at] = 0;
+    at += 1;
+    put_u16(&mut query, at, 1); // type A
+    put_u16(&mut query, at + 2, 1); // class IN
+    at += 4;
+
+    let mut frame = [0u8; BUFFER];
+    let total = ipv4_udp(
+        &mut frame,
+        mac,
+        gateway_mac,
+        our_ip,
+        DNS_IP,
+        53000,
+        53,
+        &query[..at],
+    );
+    if !card.send(&frame[..total]) {
+        line(b"dns: the question was not transmitted\n");
+        return;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("dns: asked ")
+        .push_u64(at as u64)
+        .push_str(" bytes for example.com A, id ")
+        .push_hex(ID as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+
+    for _ in 0..8 {
+        let received = match card.receive(&mut frame, 4_000_000) {
+            Some(received) => received,
+            None => break,
+        };
+        let (start, length, source, source_port, target_port) = match udp_of(&frame, received) {
+            Some(parts) => parts,
+            None => continue,
+        };
+        if source != DNS_IP || source_port != 53 || target_port != 53000 {
+            continue;
+        }
+        let message = &frame[start..start + length];
+        if message.len() < 12 {
+            line(b"dns: DEFECT, the answer is shorter than its header\n");
+            return;
+        }
+        let id = get_u16(message, 0);
+        let flags = get_u16(message, 2);
+        let questions = get_u16(message, 4);
+        let answers = get_u16(message, 6);
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("dns: id ")
+            .push_hex(id as u64)
+            .push_str(if id == ID { ", which is ours" } else { ", which is NOT ours" })
+            .push_str(", flags ")
+            .push_hex(flags as u64)
+            .push_str(", ")
+            .push_u64(questions as u64)
+            .push_str(" questions, ")
+            .push_u64(answers as u64)
+            .push_str(" answers, rcode ")
+            .push_u64((flags & 0xf) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        if id != ID {
+            return;
+        }
+        if flags & 0x8000 == 0 {
+            line(b"dns: that is a query, not an answer\n");
+            return;
+        }
+        if answers == 0 {
+            return;
+        }
+        // Past the question: labels until a zero length, then type and class.
+        let mut at = 12usize;
+        while at < message.len() && message[at] != 0 {
+            at += 1 + message[at] as usize;
+        }
+        at += 1 + 4;
+        if at + 12 > message.len() {
+            line(b"dns: DEFECT, the answer is cut short\n");
+            return;
+        }
+        // The answer's name is usually a pointer back to the question, two
+        // bytes with the top two bits set.
+        if message[at] & 0xc0 == 0xc0 {
+            at += 2;
+        } else {
+            while at < message.len() && message[at] != 0 {
+                at += 1 + message[at] as usize;
+            }
+            at += 1;
+        }
+        if at + 10 > message.len() {
+            line(b"dns: DEFECT, the answer is cut short\n");
+            return;
+        }
+        let kind = get_u16(message, at);
+        let class = get_u16(message, at + 2);
+        let mut ttl = 0u32;
+        for byte in 0..4 {
+            ttl = (ttl << 8) | message[at + 4 + byte] as u32;
+        }
+        let size = get_u16(message, at + 8) as usize;
+        at += 10;
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("dns: answer type ")
+            .push_u64(kind as u64)
+            .push_str(", class ")
+            .push_u64(class as u64)
+            .push_str(", ttl ")
+            .push_u64(ttl as u64)
+            .push_str(", ");
+        if kind == 1 && size == 4 && at + 4 <= message.len() {
+            let mut address = [0u8; 4];
+            address.copy_from_slice(&message[at..at + 4]);
+            text.push_str("address ").push_str(ip_text(address).as_str());
+        } else if kind == 5 {
+            text.push_str("a name, not an address");
+        } else {
+            text.push_str("rdlength ").push_u64(size as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+        return;
+    }
+    line(b"dns: no answer from the name server\n");
+}
+
 /// A TCP connection opened and closed, with every number checked: the
 /// handshake's two acknowledgements and the close's two. Nothing is sent in
 /// between, because a handshake that completes is the proof that the segment
@@ -1410,6 +1564,7 @@ pub fn start(bar: u64) {
                                 // udp, which makes it the one port on this
                                 // network that will complete a handshake.
                                 tcp_exchange(&mut card, mac, gateway_mac, address, DNS_IP, 53);
+                                dns_query(&mut card, mac, gateway_mac, address);
                                 return;
                             }
                             if kind == 6 {
