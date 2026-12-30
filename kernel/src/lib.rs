@@ -15,6 +15,7 @@ pub mod boot;
 pub mod core;
 pub mod drivers;
 pub mod fault;
+pub mod device;
 pub mod files;
 pub mod process;
 pub mod windows;
