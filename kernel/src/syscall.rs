@@ -13,6 +13,7 @@
 //! success, a negative error code on failure, so a caller checks one sign bit.
 
 use ::core::arch::asm;
+use abi::ipc::Rights;
 use abi::thread::Threads as _;
 
 // The numbered ABI: six calls, and no table of promises. The nineteen numbers
@@ -356,9 +357,9 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         FILE_OPEN => file_open(a as usize, b as usize),
         FILE_READ => file_read(a as i64, b as usize, c as usize),
-        FILE_CLOSE => crate::files::close(process(), a as i64),
+        FILE_CLOSE => file_close(a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
-        FILE_SEEK => crate::files::seek(process(), a as i64, b as i64, c as i64),
+        FILE_SEEK => file_seek(a as i64, b as i64, c as i64),
         FILE_WRITE => file_write(a as i64, b as usize, c as usize),
         FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
         MEMORY_MAP => memory_map(a as usize),
@@ -400,7 +401,7 @@ fn system() -> Option<&'static mut crate::ipc::System> {
     Some(unsafe { &mut *(address as *mut crate::ipc::System) })
 }
 
-fn error(error: abi::ipc::IpcError) -> i64 {
+pub fn error_code(error: abi::ipc::IpcError) -> i64 {
     use abi::thread::Threads as _;
 use abi::ipc::IpcError;
     match error {
@@ -419,7 +420,7 @@ fn ipc_call(handle: u32, request: u64) -> i64 {
         None => ENOSYS,
         Some(system) => match system.call(handle, request) {
             Ok(reply) => reply as i64,
-            Err(error) => self::error(error),
+            Err(error) => self::error_code(error),
         },
     }
 }
@@ -430,7 +431,7 @@ fn ipc_recv(token_out: usize) -> i64 {
         None => return ENOSYS,
         Some(system) => match system.recv() {
             Ok(pair) => pair,
-            Err(error) => return self::error(error),
+            Err(error) => return self::error_code(error),
         },
     };
     // The token has to get back to the server, and the server is the caller, so
@@ -451,7 +452,7 @@ fn ipc_reply(token: u64, reply: u64) -> i64 {
         None => ENOSYS,
         Some(system) => match system.reply(token, reply) {
             Ok(()) => 0,
-            Err(error) => self::error(error),
+            Err(error) => self::error_code(error),
         },
     }
 }
@@ -519,24 +520,78 @@ fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
     Some(unsafe { ::core::slice::from_raw_parts_mut(pointer as *mut u8, len) })
 }
 
+/// A descriptor is a handle. Opening a file installs the file as an object in
+/// the caller's table and returns the handle as the number the program uses,
+/// so everything that was true of a handle is now true of a file: it belongs to
+/// the process, it carries rights, it can be closed once, and a stale one names
+/// nothing.
 fn file_open(pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::open(process(), bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let file = match crate::files::open(bytes) {
+        Ok(file) => file,
+        Err(err) => return err,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    // A file opened for reading is readable and handable on, and nothing else.
+    match system.install_file(process(), file, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
     }
 }
 
 fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::read(process(), descriptor, bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.file_mut(process(), descriptor as u32, Rights::READ) {
+        Ok(file) => crate::files::read(file, bytes),
+        Err(err) => error_code(err),
     }
 }
 
 fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::write(process(), descriptor, bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.file_mut(process(), descriptor as u32, Rights::WRITE) {
+        Ok(file) => crate::files::write(file, bytes),
+        Err(err) => error_code(err),
+    }
+}
+
+fn file_seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.file_mut(process(), descriptor as u32, Rights::READ) {
+        Ok(file) => crate::files::seek(file, offset, whence),
+        Err(err) => error_code(err),
+    }
+}
+
+/// Closing a file is closing a handle: the object goes when the last handle to
+/// it does, which is what makes two handles to one file behave.
+fn file_close(descriptor: i64) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        Some(system) => match system.close(descriptor as u32) {
+            Ok(()) => 0,
+            Err(err) => error_code(err),
+        },
+        None => EBADF,
     }
 }
 
@@ -622,9 +677,26 @@ fn file_create(pointer: usize, len: usize, data: usize, data_len: usize) -> i64 
         Some(bytes) => path[..len].copy_from_slice(bytes),
         None => return EINVAL,
     }
-    match user_range(data, data_len) {
-        Some(bytes) => crate::files::create(process(), &path[..len], bytes),
+    let data = match user_range(data, data_len) {
+        Some(bytes) => bytes,
         None => return EINVAL,
+    };
+    let file = match crate::files::create(&path[..len], data) {
+        Ok(file) => file,
+        Err(err) => return err,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    // A created file is readable and writable by the process that made it, and
+    // by anybody it is handed to, at the rights it is handed over with.
+    match system.install_file(
+        process(),
+        file,
+        Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+    ) {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
     }
 }
 

@@ -650,21 +650,22 @@ static mut FIXTURE_BUFFER: [u8; 16384] = [0; 16384];
 /// back and what it hashed to. The hash is the point: a read that returns the
 /// right count of the wrong bytes passes every length check ever written.
 fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
-    let descriptor = kernel::files::open(0, name);
-    if descriptor < 0 {
-        boot::debug_print("fixture: DEFECT, a fixture would not open\n");
-        return;
-    }
+    let mut file = match kernel::files::open(name) {
+        Ok(file) => file,
+        Err(_) => {
+            boot::debug_print("fixture: DEFECT, a fixture would not open\n");
+            return;
+        }
+    };
     if offset > 0 {
-        kernel::files::seek(0, descriptor, offset as i64, 0);
+        kernel::files::seek(&mut file, offset as i64, 0);
     }
     // SAFETY: one core, and the buffer is this function's alone while it runs.
     let buffer: &mut [u8] = unsafe {
         let whole: &mut [u8; 16384] = &mut *core::ptr::addr_of_mut!(FIXTURE_BUFFER);
         &mut whole[..length]
     };
-    let got = kernel::files::read(0, descriptor, buffer);
-    kernel::files::close(0, descriptor);
+    let got = kernel::files::read(&mut file, buffer);
     let hash = if got > 0 { fnv1a(&buffer[..got as usize]) } else { 0 };
     let mut text = abi::fmt::Buf::new();
     text.push_str("fixture: ")

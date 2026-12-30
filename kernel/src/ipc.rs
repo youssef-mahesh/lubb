@@ -22,6 +22,7 @@ use abi::memory::{Access, Memory, MemoryObject};
 use abi::space::AddressSpace;
 use abi::thread::MAX_THREADS;
 
+use crate::files::File;
 use crate::thread::Scheduler;
 
 /// The most objects of any kind the kernel can name at once.
@@ -54,6 +55,11 @@ struct Call {
 enum Object {
     Endpoint(Endpoint),
     Memory { object: MemoryObject, access: Access, owner: u32 },
+    /// An open file. The file's own state - its position, its size - lives in
+    /// the object, so two handles to one file share one position, which is what
+    /// a descriptor means everywhere else. What a holder may do with it is the
+    /// rights on the handle, not a flag in here.
+    File { file: File, owner: u32 },
 }
 
 impl Object {
@@ -61,6 +67,7 @@ impl Object {
         match self {
             Object::Endpoint(endpoint) => endpoint.owner,
             Object::Memory { owner, .. } => *owner,
+            Object::File { owner, .. } => *owner,
         }
     }
 }
@@ -208,6 +215,41 @@ impl Ipc {
             return Err(IpcError::NotPermitted);
         }
         Ok((index, rights))
+    }
+
+    /// Installs an open file as an object this process holds by handle. The
+    /// rights are the caller's to choose; a read-only open is READ and
+    /// TRANSFER, a created file adds WRITE.
+    pub fn install_file(
+        &mut self,
+        holder: usize,
+        file: File,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        let owner = self.uid_of(holder).unwrap_or(0);
+        self.install(holder, Object::File { file, owner }, rights)
+    }
+
+    /// The file a handle names, if it names one and the handle carries every
+    /// right asked for. This is the whole of the file authorization: the handle
+    /// says what may be done, and the object says what is done to.
+    pub fn file_mut(
+        &mut self,
+        thread: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<&mut File, IpcError> {
+        let (index, held) = self.resolve_with(thread, handle)?;
+        if !held.contains(rights) {
+            return Err(IpcError::NotPermitted);
+        }
+        match self.objects.get_mut(index).and_then(|held| held.as_mut()) {
+            Some(Held {
+                object: Object::File { file, .. },
+                ..
+            }) => Ok(file),
+            _ => Err(IpcError::WrongType),
+        }
     }
 
     /// Drops one reference to the object in `index`, and frees the slot when it
@@ -606,6 +648,26 @@ impl System {
     /// looked up through this, so there is one answer to "which process".
     pub fn current_process(&self) -> usize {
         self.ipc.process_index(self.sched.current())
+    }
+
+    /// Installs an open file in a process's table and answers the handle.
+    pub fn install_file(
+        &mut self,
+        holder: usize,
+        file: File,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        self.ipc.install_file(holder, file, rights)
+    }
+
+    /// The file a handle names, if the handle carries the rights asked for.
+    pub fn file_mut(
+        &mut self,
+        thread: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<&mut File, IpcError> {
+        self.ipc.file_mut(thread, handle, rights)
     }
 
     fn token(slot: usize) -> Reply {
