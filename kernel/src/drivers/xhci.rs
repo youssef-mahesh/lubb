@@ -1594,6 +1594,25 @@ fn bulk_only(disk: &mut UsbDisk, command: &[u8], command_length: usize, data_len
         line(b"usb: DEFECT, the status wrapper is not a status wrapper\n");
         return false;
     }
+    // One line for the first transaction of the boot, so the exchange is
+    // quotable rather than implied: the tag this side chose, the lengths of the
+    // three stages, and the status byte the device answered with.
+    static BOT_PRINTED: ::core::sync::atomic::AtomicBool =
+        ::core::sync::atomic::AtomicBool::new(false);
+    if !BOT_PRINTED.swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: bot tag ")
+            .push_u64(disk.tag as u64)
+            .push_str(", cbw 31 bytes out, data ")
+            .push_u64(data_length as u64)
+            .push_str(if inward { " bytes in" } else { " bytes out" })
+            .push_str(", csw signature ")
+            .push_hex(signature as u64)
+            .push_str(", status ")
+            .push_u64(status as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
     if status != 0 {
         let mut text = abi::fmt::Buf::new();
         text.push_str("usb: DEFECT, the device refused the command, status ")
@@ -1835,6 +1854,19 @@ fn prepare_disk(
             let protocol = get_byte(buffer, at + 7);
             if class == 8 && subclass == 6 && protocol == 0x50 {
                 storage = true;
+                // The identity this driver matched on, printed rather than
+                // implied: mass storage, SCSI transparent command set, bulk-only
+                // transport. A log that says "port 1 is a disk" without these
+                // three bytes is a log that asks to be trusted.
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: interface class ")
+                    .push_u64(class as u64)
+                    .push_str(" subclass ")
+                    .push_u64(subclass as u64)
+                    .push_str(" protocol ")
+                    .push_hex(protocol as u64)
+                    .push_str(", so this is a bulk-only disk\n");
+                line(text.as_str().as_bytes());
             }
         } else if kind == 5 && storage {
             let address = get_byte(buffer, at + 2);

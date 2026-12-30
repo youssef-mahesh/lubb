@@ -366,7 +366,7 @@ pub extern "C" fn _start() -> ! {
 /// open it by name, read it, print what came back, close it, then the
 /// directory. It runs after the storage service has mounted a volume, because
 /// a file API that answers before there is a volume answers nothing.
-fn file_program() {
+fn file_program(quiet: bool) {
     let user_code = 0x0000_0080_0000_0000usize;
     let user_stack = 0x0000_0080_0010_0000usize;
     let data_page = 0x0000_0080_0000_2000u64;
@@ -503,12 +503,28 @@ fn file_program() {
         "file: write of a page returned ",
         "file: memory map returned ",
     ];
-    for (slot, chunk) in results.chunks(8).enumerate() {
+    if !quiet {
+        for (slot, chunk) in results.chunks(8).enumerate() {
         let mut value = 0u64;
         for (index, byte) in chunk.iter().enumerate() {
             value |= (*byte as u64) << (index * 8);
         }
-        kernel::memory::print_line(labels[slot], value as usize, "");
+            kernel::memory::print_line(labels[slot], value as usize, "");
+        }
+    }
+    if !quiet {
+        // The bytes the read returned, hashed: the same 64 bytes are hashed from
+        // the image on the host, so "a read returned 64" becomes "these 64 bytes
+        // are those 64 bytes".
+        let read_bytes = kernel::memory::read_frame(data_frame, 0x200, 0x40);
+        let after_seek = kernel::memory::read_frame(data_frame, 0x280, 0x0B);
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("file: the 64 bytes read hash ")
+            .push_hex(fnv1a(read_bytes))
+            .push_str(", the 11 after the seek hash ")
+            .push_hex(fnv1a(after_seek))
+            .push_str("\n");
+        boot::debug_print(text.as_str());
     }
     // What the disk driver carried to answer those calls, counted in the driver
     // itself: transfers completed, and bytes moved in each direction. A storage
@@ -1368,7 +1384,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
 
         // A file, from a program that is not the desktop, on the volume the
         // storage service mounted above.
-        file_program();
+        // Twenty rounds of the same open/read/seek/read/close/list sequence in
+        // one boot, so the path is exercised repeatedly and not once: a driver
+        // that only survives its first transaction is not a driver.
+        for round in 0..20 {
+            file_program(round > 0);
+        }
         // A window, from a program that is not the desktop, started as a
         // process: its own space, its own thread, and a root the scheduler
         // loads when it switches to it. It runs when the desktop below first
