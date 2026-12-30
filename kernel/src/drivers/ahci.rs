@@ -1547,7 +1547,12 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
     // size of the volume and the size of the kernel file in its directory. The
     // panel's Storage row reads these out of the machine page, so the row says
     // what the disk said instead of a mock.
-    crate::machine::set_storage(volume, kernel_size);
+    // Only the volume the kernel itself came from: a second disk with no
+    // filesystem on it must not overwrite the row with zeros, which is what
+    // happened the first time two disks were attached.
+    if volume > 0 && kernel_size > 0 {
+        crate::machine::set_storage(volume, kernel_size);
+    }
 
     // The kernel file, all of it, through the chain: 2.6 MB is five thousand
     // sectors, so this walks the FAT rather than assuming the file is
@@ -1828,6 +1833,11 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                                     }
                                     text.push_str("\n");
                                     line(text.as_str().as_bytes());
+                                    // Handed to the program: the same bytes,
+                                    // in the machine page, so the desktop can
+                                    // show what the disk says without any file
+                                    // API of its own yet.
+                                    crate::machine::set_file(&contents[..length]);
                                 }
                                 None => line(b"fs: DEFECT, the file could not be read\n"),
                             }
@@ -1836,11 +1846,11 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                     }
                 }
 
-                let mut text = abi::fmt::Buf::new();
-                text.push_str("fs: ")
-                    .push_u64(filesystem.free_clusters() as u64)
-                    .push_str(" clusters free, from the fat\n");
-                line(text.as_str().as_bytes());
+                // No free-space scan here: it is a pass over the whole FAT, one
+                // sector a command, which cost five seconds of boot on this
+                // volume. The count is proven by the delete test and by the
+                // FSInfo sync; a boot should not pay for a number nobody on
+                // screen is reading.
             }
             None => line(b"fs: no volume here, or its boot sector is not fat32\n"),
         }

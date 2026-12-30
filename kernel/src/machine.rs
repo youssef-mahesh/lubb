@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use abi::machine::{
     ARENA, BLUE, BYTES_PER_PIXEL, GREEN, HEARTBEAT, HEIGHT, INTERRUPTS, MEMORY_FREE, MEMORY_RESERVED,
-    MEMORY_USED, PLATFORM, STORAGE_BYTES, STORAGE_KERNEL_BYTES, NET_ADDRESS, NET_GATEWAY, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
+    MEMORY_USED, PLATFORM, FILE_CONTENT, FILE_LENGTH, FILE_SLOTS, STORAGE_BYTES, STORAGE_KERNEL_BYTES, NET_ADDRESS, NET_GATEWAY, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
     STRIDE, TIMER_LINE, UPTIME_MILLIS, WALL, WIDTH,
 };
 
@@ -69,7 +69,54 @@ static ENTRY_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Points the updater at the page the loader mapped for a program.
 pub fn publish(page: usize) {
     PAGE.store(page, Ordering::Relaxed);
+    // The load-time facts the kernel holds rather than reads from hardware: the
+    // file it read, which storage found before the program existed.
+    write_file(page);
 }
+
+/// The file the kernel read for the program, held here until there is a page to
+/// write it into: storage comes up before a program is loaded, so the write
+/// happens at publish time.
+static FILE_LENGTH_STATE: AtomicU64 = AtomicU64::new(0);
+static FILE_BYTES_STATE: [AtomicU64; FILE_SLOTS] = [const { AtomicU64::new(0) }; FILE_SLOTS];
+
+/// Publishes the bytes of one named file for the program to read. Eight bytes a
+/// slot, so the page carries 256 of them; a longer file reports its real length
+/// and delivers its first 256.
+pub fn set_file(bytes: &[u8]) {
+    let length = bytes.len().min(FILE_SLOTS * 8);
+    for index in 0..FILE_SLOTS {
+        let mut value = 0u64;
+        for byte in 0..8 {
+            let at = index * 8 + byte;
+            if at < length {
+                value |= (bytes[at] as u64) << (byte * 8);
+            }
+        }
+        FILE_BYTES_STATE[index].store(value, Ordering::Relaxed);
+    }
+    FILE_LENGTH_STATE.store(length as u64, Ordering::Relaxed);
+    let page = PAGE.load(Ordering::Relaxed);
+    if page != 0 {
+        write_file(page);
+    }
+}
+
+fn write_file(page: usize) {
+    // SAFETY: the page is the one the loader mapped for the program, one page
+    // wide, and these slots are inside it.
+    unsafe {
+        let base = page as *mut u64;
+        core::ptr::write_volatile(base.add(FILE_LENGTH), FILE_LENGTH_STATE.load(Ordering::Relaxed));
+        for index in 0..FILE_SLOTS {
+            core::ptr::write_volatile(
+                base.add(FILE_CONTENT + index),
+                FILE_BYTES_STATE[index].load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
 
 /// The clock an uptime is measured against.
 pub fn set_clock(ticks_per_millisecond: u64, entry_ticks: u64) {

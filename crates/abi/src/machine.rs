@@ -104,6 +104,18 @@ pub const NET_GATEWAY: usize = 29;
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 
+/// The file the kernel read on the program's behalf: its length in bytes, and
+/// the bytes themselves packed eight to a slot from FILE_CONTENT. One named
+/// file, read once, because a program that cannot read a file cannot be said to
+/// have a filesystem under it. Load-time.
+pub const FILE_LENGTH: usize = 30;
+/// Where the file's bytes begin. The key ring ends at 480, so this is the tail
+/// of the page and cannot collide with it.
+pub const FILE_CONTENT: usize = 480;
+/// How many slots the bytes occupy: 256 bytes. A longer file reports its true
+/// length and delivers its first 256.
+pub const FILE_SLOTS: usize = 32;
+
 /// A monotonic count of the key events the kernel has published, and the
 /// events themselves. The page is read-only in a program's map, so there is no
 /// tail here: a reader remembers how far it has read and reads forward, which
