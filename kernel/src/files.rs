@@ -149,7 +149,37 @@ const CLOSED: Open = Open {
     writable: false,
 };
 
-static mut OPEN: [Open; MAX_OPEN] = [CLOSED; MAX_OPEN];
+/// The open files of one process. Every process has its own table, so a
+/// descriptor a process holds names nothing in another: the number is only
+/// meaningful inside the process that was given it.
+#[derive(Clone, Copy)]
+struct Files {
+    open: [Open; MAX_OPEN],
+}
+
+const NO_FILES: Files = Files {
+    open: [CLOSED; MAX_OPEN],
+};
+
+/// One table per process, indexed by the kernel's process number. The count is
+/// the kernel's, not this module's, so the two cannot drift apart.
+static mut FILES: [Files; crate::ipc::MAX_PROCESSES] = [NO_FILES; crate::ipc::MAX_PROCESSES];
+
+/// The table a process's descriptors live in. A process number the kernel does
+/// not have is not a process, and a file call from it is refused rather than
+/// served out of somebody else's table.
+fn files(process: usize) -> Option<&'static mut Files> {
+    // SAFETY: one core, and the index is checked against the table's length.
+    let tables = unsafe { &mut *core::ptr::addr_of_mut!(FILES) };
+    tables.get_mut(process)
+}
+
+/// The same, for the callers that only read the table.
+fn files_ro(process: usize) -> Option<&'static Files> {
+    // SAFETY: as above; nothing here writes through the reference.
+    let tables = unsafe { &*core::ptr::addr_of!(FILES) };
+    tables.get(process)
+}
 
 /// One line for the boot log: where the volume programs use starts, whether it
 /// mounts right now, and whether a name resolves on it. A file call that fails
@@ -255,7 +285,7 @@ pub fn size_of(path: &[u8]) -> usize {
     }
 }
 
-pub fn open(path: &[u8]) -> i64 {
+pub fn open(process: usize, path: &[u8]) -> i64 {
     let text = match core::str::from_utf8(path) {
         Ok(text) => text,
         Err(_) => return EINVAL,
@@ -279,8 +309,10 @@ pub fn open(path: &[u8]) -> i64 {
     if entry.is_directory() {
         return EINVAL;
     }
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     for (index, slot) in table.iter_mut().enumerate() {
         if !slot.open {
             *slot = Open {
@@ -300,9 +332,11 @@ pub fn open(path: &[u8]) -> i64 {
 /// Reads from a descriptor into `out`, at the position the descriptor holds.
 /// Returns how many bytes were read, or a negative error. Zero means the end of
 /// the file, which is what a reader loops on.
-pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
-    // SAFETY: one core, and this is the only reader and writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+pub fn read(process: usize, descriptor: i64, out: &mut [u8]) -> i64 {
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     let slot = match table.get_mut(descriptor as usize) {
         Some(slot) if slot.open => slot,
         _ => return EBADF,
@@ -364,7 +398,7 @@ pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
 /// The data goes down before the name does, in `fs`: a name that points at a
 /// cluster holding nothing yet is a file a reader can catch half made, and a
 /// cluster holding bytes nobody names is only a leak.
-pub fn create(path: &[u8], data: &[u8]) -> i64 {
+pub fn create(process: usize, path: &[u8], data: &[u8]) -> i64 {
     let text = match core::str::from_utf8(path) {
         Ok(text) => text,
         Err(_) => return EINVAL,
@@ -382,8 +416,10 @@ pub fn create(path: &[u8], data: &[u8]) -> i64 {
         Ok(entry) => entry,
         Err(space) => return errno(space),
     };
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     for (index, slot) in table.iter_mut().enumerate() {
         if !slot.open {
             *slot = Open {
@@ -404,9 +440,11 @@ pub fn create(path: &[u8], data: &[u8]) -> i64 {
 /// or a negative error. The whole call lands or none of it does: a write that
 /// would run the volume out of space is refused before anything is written, so
 /// a caller that hears ENOSPC has a file exactly as it was.
-pub fn write(descriptor: i64, data: &[u8]) -> i64 {
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+pub fn write(process: usize, descriptor: i64, data: &[u8]) -> i64 {
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     let slot = match table.get_mut(descriptor as usize) {
         Some(slot) if slot.open => slot,
         _ => return EBADF,
@@ -431,9 +469,11 @@ pub fn write(descriptor: i64, data: &[u8]) -> i64 {
 
 /// Gives up a descriptor. A close on one that was never open is an error, not a
 /// no-op: a program that closes twice has a bug and should hear about it.
-pub fn close(descriptor: i64) -> i64 {
-    // SAFETY: as above.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+pub fn close(process: usize, descriptor: i64) -> i64 {
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     match table.get_mut(descriptor as usize) {
         Some(slot) if slot.open => {
             *slot = CLOSED;
@@ -450,9 +490,11 @@ pub fn close(descriptor: i64) -> i64 {
 /// short read that looks like the end of the file. Seeking to exactly the size
 /// is allowed, and the next read returns zero, which is how a reader finds the
 /// end.
-pub fn seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+pub fn seek(process: usize, descriptor: i64, offset: i64, whence: i64) -> i64 {
+    let table = match files(process) {
+        Some(files) => &mut files.open,
+        None => return EBADF,
+    };
     let slot = match table.get_mut(descriptor as usize) {
         Some(slot) if slot.open => slot,
         _ => return EBADF,

@@ -29,7 +29,7 @@ const MAX_OBJECTS: usize = 8;
 const MAX_CALLS: usize = 4;
 /// The most processes the kernel can have at once. One is used. The number is
 /// here so the table has a shape instead of a special case.
-const MAX_PROCESSES: usize = 4;
+pub const MAX_PROCESSES: usize = 4;
 
 struct Endpoint {
     server: usize,
@@ -121,6 +121,12 @@ impl Ipc {
             processes,
             thread_process: [0; MAX_THREADS],
         }
+    }
+
+    /// The process a thread acts for, as a number, for the parts of the kernel
+    /// that keep something per process and are not the handle table.
+    pub fn process_index(&self, thread: usize) -> usize {
+        self.thread_process.get(thread).copied().unwrap_or(0)
     }
 
     /// Who a thread acts for.
@@ -596,6 +602,12 @@ impl Memory for System {
 }
 
 impl System {
+    /// The process the running thread acts for. Everything per process is
+    /// looked up through this, so there is one answer to "which process".
+    pub fn current_process(&self) -> usize {
+        self.ipc.process_index(self.sched.current())
+    }
+
     fn token(slot: usize) -> Reply {
         slot as Reply + 1
     }

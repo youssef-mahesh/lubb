@@ -356,9 +356,9 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         FILE_OPEN => file_open(a as usize, b as usize),
         FILE_READ => file_read(a as i64, b as usize, c as usize),
-        FILE_CLOSE => crate::files::close(a as i64),
+        FILE_CLOSE => crate::files::close(process(), a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
-        FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
+        FILE_SEEK => crate::files::seek(process(), a as i64, b as i64, c as i64),
         FILE_WRITE => file_write(a as i64, b as usize, c as usize),
         FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
         MEMORY_MAP => memory_map(a as usize),
@@ -384,6 +384,12 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
 /// the table is deleted. The object they act on is named by a handle, so the
 /// authority check is the same one a capability invocation will make; what is
 /// still table-shaped is only the number that says "this is a call".
+/// The process the running thread acts for. Every per-process table is reached
+/// through this, so a syscall cannot quietly use the wrong one.
+fn process() -> usize {
+    system().map(|system| system.current_process()).unwrap_or(0)
+}
+
 fn system() -> Option<&'static mut crate::ipc::System> {
     // SAFETY: the address is written once before ring 3 runs, and a syscall is
     // the only reader. There is one core, so there is no concurrent writer.
@@ -515,21 +521,21 @@ fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
 
 fn file_open(pointer: usize, len: usize) -> i64 {
     match user_range(pointer, len) {
-        Some(bytes) => crate::files::open(bytes),
+        Some(bytes) => crate::files::open(process(), bytes),
         None => EINVAL,
     }
 }
 
 fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
     match user_range(pointer, len) {
-        Some(bytes) => crate::files::read(descriptor, bytes),
+        Some(bytes) => crate::files::read(process(), descriptor, bytes),
         None => EINVAL,
     }
 }
 
 fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
     match user_range(pointer, len) {
-        Some(bytes) => crate::files::write(descriptor, bytes),
+        Some(bytes) => crate::files::write(process(), descriptor, bytes),
         None => EINVAL,
     }
 }
@@ -617,7 +623,7 @@ fn file_create(pointer: usize, len: usize, data: usize, data_len: usize) -> i64 
         None => return EINVAL,
     }
     match user_range(data, data_len) {
-        Some(bytes) => crate::files::create(&path[..len], bytes),
+        Some(bytes) => crate::files::create(process(), &path[..len], bytes),
         None => return EINVAL,
     }
 }
