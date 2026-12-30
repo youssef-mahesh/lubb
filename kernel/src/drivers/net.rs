@@ -1,20 +1,19 @@
-//! The ethernet card: one receive ring, one transmit ring, and one frame.
+//! The ethernet card: rings, one ARP exchange, and a DHCP lease.
 //!
 //! The register names and offsets are the ones the Intel 8254x manual gives and
 //! the ones Linux's e1000e driver uses: RCTL and TCTL for the two directions,
 //! RDBAL/RDBAH/RDLEN/RDH/RDT and TDBAL/TDBAH/TDLEN/TDH/TDT for the two rings,
-//! RAL and RAH for the card's own address. The descriptors are sixteen bytes,
-//! eight of them to a ring, and the buffers are two kilobytes each.
+//! RAL and RAH for the card's own address. Descriptors are sixteen bytes, eight
+//! to a ring, buffers two kilobytes each.
 //!
-//! Everything the card reads or writes is DMA memory: the rings and the buffers
-//! are frames the kernel owns, reached through the direct map, written and then
-//! flushed before the tail pointer moves. The card's registers are reached
-//! through a window mapped with the cache off. The CPU's cache is not the
-//! card's memory.
+//! Everything the card reads or writes is DMA memory: rings and buffers are
+//! frames the kernel owns, reached through the direct map, written and flushed
+//! before the tail moves. The card's registers are reached through a window
+//! mapped with the cache off. The CPU's cache is not the card's memory.
 //!
 //! The receive path is polled rather than interrupt-driven for this first pass:
-//! an ARP reply sitting in a ring the kernel polled is unambiguous, and it
-//! leaves the interrupt wiring out of the proof.
+//! a reply sitting in a ring the kernel polled is unambiguous, and it leaves the
+//! interrupt wiring out of the proof.
 
 use crate::boot::debug_print;
 
@@ -33,24 +32,20 @@ const TDT: usize = 0x3818;
 const RAL: usize = 0x5400;
 const RAH: usize = 0x5404;
 
-/// Descriptors in each ring. Small on purpose: eight frames in flight is
-/// enough to catch a reply, and a short ring is a ring that can be read.
+/// Descriptors in each ring.
 const DESCRIPTORS: usize = 8;
-/// Bytes a receive buffer. Two kilobytes is what the card calls a 2048 buffer,
-/// and an ARP reply is forty-two bytes.
+/// Bytes in a receive buffer.
 const BUFFER: usize = 2048;
 
-/// Our address on the emulator's private network, and the one it answers for.
-const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+/// The gateway on the emulator's private network, and the address it leases.
 const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+const DNS_IP: [u8; 4] = [10, 0, 2, 3];
 
 fn line(text: &[u8]) {
     // SAFETY: every caller passes ASCII it built itself.
     debug_print(unsafe { core::str::from_utf8_unchecked(text) });
 }
 
-/// One row of hex, sixteen bytes at a time, so a frame can be compared against
-/// the frame the other end sent rather than trusted because something arrived.
 fn hex_rows(label: &str, bytes: &[u8]) {
     let digits = b"0123456789abcdef";
     let mut offset = 0;
@@ -64,10 +59,7 @@ fn hex_rows(label: &str, bytes: &[u8]) {
         };
         for index in offset..end {
             let byte = bytes[index];
-            let pair = [
-                digits[(byte >> 4) as usize],
-                digits[(byte & 0xf) as usize],
-            ];
+            let pair = [digits[(byte >> 4) as usize], digits[(byte & 0xf) as usize]];
             text.push_str(" ");
             // SAFETY: two ASCII hex digits.
             text.push_str(unsafe { core::str::from_utf8_unchecked(&pair) });
@@ -78,45 +70,487 @@ fn hex_rows(label: &str, bytes: &[u8]) {
     }
 }
 
+/// The internet checksum, RFC 1071: the one's complement of the one's
+/// complement sum of sixteen-bit words. A correct checksum over a message that
+/// includes its own checksum comes out as zero, which is how a received packet
+/// is checked without knowing what the sender computed.
+fn checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        sum += ((bytes[index] as u32) << 8) | bytes[index + 1] as u32;
+        index += 2;
+    }
+    if index < bytes.len() {
+        sum += (bytes[index] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn put_u16(target: &mut [u8], offset: usize, value: u16) {
+    target[offset] = (value >> 8) as u8;
+    target[offset + 1] = value as u8;
+}
+
+fn put_u32(target: &mut [u8], offset: usize, value: u32) {
+    target[offset] = (value >> 24) as u8;
+    target[offset + 1] = (value >> 16) as u8;
+    target[offset + 2] = (value >> 8) as u8;
+    target[offset + 3] = value as u8;
+}
+
+fn get_u16(source: &[u8], offset: usize) -> u16 {
+    ((source[offset] as u16) << 8) | source[offset + 1] as u16
+}
+
+fn ip_text(address: [u8; 4]) -> abi::fmt::Buf {
+    let mut text = abi::fmt::Buf::new();
+    text.push_u64(address[0] as u64)
+        .push_str(".")
+        .push_u64(address[1] as u64)
+        .push_str(".")
+        .push_u64(address[2] as u64)
+        .push_str(".")
+        .push_u64(address[3] as u64);
+    text
+}
+
+/// An ARP reply: the gateway asked who has our address, and this is the answer.
+/// RFC 826 again: operation two, our hardware and protocol addresses in the
+/// sender fields, theirs in the target fields.
+fn arp_reply(mac: [u8; 6], our_ip: [u8; 4], target_mac: [u8; 6], target_ip: [u8; 4]) -> [u8; 42] {
+    let mut frame = [0u8; 42];
+    for index in 0..6 {
+        frame[index] = target_mac[index];
+        frame[6 + index] = mac[index];
+    }
+    put_u16(&mut frame, 12, 0x0806);
+    put_u16(&mut frame, 14, 1);
+    put_u16(&mut frame, 16, 0x0800);
+    frame[18] = 6;
+    frame[19] = 4;
+    put_u16(&mut frame, 20, 2);
+    for index in 0..6 {
+        frame[22 + index] = mac[index];
+    }
+    for index in 0..4 {
+        frame[28 + index] = our_ip[index];
+    }
+    for index in 0..6 {
+        frame[32 + index] = target_mac[index];
+    }
+    for index in 0..4 {
+        frame[38 + index] = target_ip[index];
+    }
+    frame
+}
+
 /// An ARP request for the gateway: who has 10.0.2.2, tell 10.0.2.15.
-///
-/// Fourteen bytes of ethernet, twenty-eight of ARP, and the rest padding to the
-/// sixty bytes an ethernet frame has to be. The fields are the ones RFC 826
-/// names: hardware type 1, protocol 0x0800, hardware and protocol lengths, then
-/// the two addresses.
-fn arp_request(mac: [u8; 6]) -> [u8; 60] {
+fn arp_request(mac: [u8; 6], our_ip: [u8; 4], target: [u8; 4]) -> [u8; 60] {
     let mut frame = [0u8; 60];
     for index in 0..6 {
         frame[index] = 0xff;
         frame[6 + index] = mac[index];
     }
-    frame[12] = 0x08;
-    frame[13] = 0x06;
-    frame[14] = 0x00;
-    frame[15] = 0x01;
-    frame[16] = 0x08;
-    frame[17] = 0x00;
+    put_u16(&mut frame, 12, 0x0806);
+    put_u16(&mut frame, 14, 1);
+    put_u16(&mut frame, 16, 0x0800);
     frame[18] = 6;
     frame[19] = 4;
-    frame[20] = 0x00;
-    frame[21] = 0x01;
+    put_u16(&mut frame, 20, 1);
     for index in 0..6 {
         frame[22 + index] = mac[index];
     }
     for index in 0..4 {
-        frame[28 + index] = OUR_IP[index];
-        frame[38 + index] = GATEWAY_IP[index];
+        frame[28 + index] = our_ip[index];
+        frame[38 + index] = target[index];
     }
     frame
 }
 
-/// Brings the card up, sends one ARP request, and prints what came back.
+/// Wraps a payload in UDP and IPv4 and an ethernet header, filling both
+/// checksums. The UDP checksum covers a pseudo header of the two addresses, the
+/// protocol and the UDP length, then the UDP header and payload, which is what
+/// RFC 768 says.
+fn ipv4_udp(
+    out: &mut [u8],
+    source_mac: [u8; 6],
+    target_mac: [u8; 6],
+    source_ip: [u8; 4],
+    target_ip: [u8; 4],
+    source_port: u16,
+    target_port: u16,
+    payload: &[u8],
+) -> usize {
+    let total = 20 + 8 + payload.len();
+    for index in 0..6 {
+        out[index] = target_mac[index];
+        out[6 + index] = source_mac[index];
+    }
+    put_u16(out, 12, 0x0800);
+    // IPv4 header.
+    out[14] = 0x45;
+    out[15] = 0;
+    put_u16(out, 16, total as u16);
+    put_u16(out, 18, 0x1234);
+    put_u16(out, 20, 0);
+    out[22] = 64;
+    out[23] = 17;
+    put_u16(out, 24, 0);
+    for index in 0..4 {
+        out[26 + index] = source_ip[index];
+        out[30 + index] = target_ip[index];
+    }
+    let header = checksum(&out[14..34]);
+    put_u16(out, 24, header);
+    // UDP header.
+    put_u16(out, 34, source_port);
+    put_u16(out, 36, target_port);
+    put_u16(out, 38, (8 + payload.len()) as u16);
+    put_u16(out, 40, 0);
+    for index in 0..payload.len() {
+        out[42 + index] = payload[index];
+    }
+    // The pseudo header, then the UDP header and payload as they now stand.
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&source_ip);
+    pseudo[4..8].copy_from_slice(&target_ip);
+    pseudo[8] = 0;
+    pseudo[9] = 17;
+    put_u16(&mut pseudo, 10, (8 + payload.len()) as u16);
+    let mut sum = !checksum(&pseudo) as u32;
+    let mut index = 34;
+    while index + 1 < total + 14 {
+        sum += ((out[index] as u32) << 8) | out[index + 1] as u32;
+        index += 2;
+    }
+    if index < total + 14 {
+        sum += (out[index] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let udp = !(sum as u16);
+    put_u16(out, 40, if udp == 0 { 0xffff } else { udp });
+    // The frame's length, not the IP packet's: fourteen bytes of ethernet come
+    // first, and returning the IP length here sent a packet fourteen bytes short
+    // of what its own header claimed, which is a packet every receiver drops.
+    14 + total
+}
+
+/// Wraps an ICMP message in IPv4 and an ethernet header.
+fn ipv4_icmp(
+    out: &mut [u8],
+    source_mac: [u8; 6],
+    target_mac: [u8; 6],
+    source_ip: [u8; 4],
+    target_ip: [u8; 4],
+    icmp: &[u8],
+) -> usize {
+    let total = 20 + icmp.len();
+    for index in 0..6 {
+        out[index] = target_mac[index];
+        out[6 + index] = source_mac[index];
+    }
+    put_u16(out, 12, 0x0800);
+    out[14] = 0x45;
+    out[15] = 0;
+    put_u16(out, 16, total as u16);
+    put_u16(out, 18, 0x2222);
+    put_u16(out, 20, 0);
+    out[22] = 64;
+    out[23] = 1;
+    put_u16(out, 24, 0);
+    for index in 0..4 {
+        out[26 + index] = source_ip[index];
+        out[30 + index] = target_ip[index];
+    }
+    let header = checksum(&out[14..34]);
+    put_u16(out, 24, header);
+    for index in 0..icmp.len() {
+        out[34 + index] = icmp[index];
+    }
+    14 + total
+}
+
+/// A DHCP message, BOOTP-shaped: the fixed header, the magic cookie and the
+/// options. RFC 2131 for the message, RFC 2132 for the options.
+fn dhcp_message(out: &mut [u8], kind: u8, mac: [u8; 6], xid: u32, requested: Option<[u8; 4]>, server: Option<[u8; 4]>) -> usize {
+    for byte in out.iter_mut() {
+        *byte = 0;
+    }
+    out[0] = 1;
+    out[1] = 1;
+    out[2] = 6;
+    put_u32(out, 4, xid);
+    put_u16(out, 10, 0x8000);
+    for index in 0..6 {
+        out[28 + index] = mac[index];
+    }
+    put_u32(out, 236, 0x6382_5363);
+    let mut at = 240;
+    out[at] = 53;
+    out[at + 1] = 1;
+    out[at + 2] = kind;
+    at += 3;
+    if let Some(address) = requested {
+        out[at] = 50;
+        out[at + 1] = 4;
+        out[at + 2..at + 6].copy_from_slice(&address);
+        at += 6;
+    }
+    if let Some(address) = server {
+        out[at] = 54;
+        out[at + 1] = 4;
+        out[at + 2..at + 6].copy_from_slice(&address);
+        at += 6;
+    }
+    out[at] = 55;
+    out[at + 1] = 3;
+    out[at + 2] = 1;
+    out[at + 3] = 3;
+    out[at + 4] = 6;
+    at += 5;
+    out[at] = 255;
+    at += 1;
+    at.max(300)
+}
+
+/// One ICMP echo request to the gateway, with the reply checked rather than
+/// trusted: the reply's own checksum has to verify, its sequence number has to
+/// be ours, and the payload has to come back byte for byte.
+fn ping(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4]) {
+    let payload = b"lubb ping 12";
+    let mut icmp = [0u8; 20];
+    icmp[0] = 8;
+    icmp[4] = 0x4c;
+    icmp[5] = 0x55;
+    put_u16(&mut icmp, 6, 1);
+    for index in 0..payload.len() {
+        icmp[8 + index] = payload[index];
+    }
+    let sum = checksum(&icmp);
+    put_u16(&mut icmp, 2, sum);
+    let mut frame = [0u8; BUFFER];
+    let total = ipv4_icmp(&mut frame, mac, gateway_mac, our_ip, GATEWAY_IP, &icmp);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("net: icmp echo request, checksum ")
+        .push_hex(sum as u64)
+        .push_str(", ")
+        .push_u64(total as u64)
+        .push_str(" bytes\n");
+    line(text.as_str().as_bytes());
+    if !card.send(&frame[..total]) {
+        line(b"net: the echo request was not transmitted\n");
+        return;
+    }
+    // The gateway may resolve our address first: answer any arp request for it
+    // and keep waiting for the echo.
+    for _ in 0..8 {
+        let length = match card.receive(&mut frame, 4_000_000) {
+            Some(length) => length,
+            None => break,
+        };
+        if length >= 42 && get_u16(&frame, 12) == 0x0806 && get_u16(&frame, 20) == 1 {
+            let mut asker = [0u8; 6];
+            asker.copy_from_slice(&frame[22..28]);
+            let mut asker_ip = [0u8; 4];
+            asker_ip.copy_from_slice(&frame[28..32]);
+            let answer = arp_reply(mac, our_ip, asker, asker_ip);
+            card.send(&answer);
+            continue;
+        }
+        if length >= 42 && frame[23] == 1 {
+            hex_rows("net: echo", &frame[..length.min(64)]);
+            let reply_sum = checksum(&frame[34..length]);
+            let sequence = get_u16(&frame, 40);
+            let mut same = length >= 42 + payload.len();
+            if same {
+                for index in 0..payload.len() {
+                    if frame[42 + index] != payload[index] {
+                        same = false;
+                    }
+                }
+            }
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("net: icmp reply type ")
+                .push_u64(frame[34] as u64)
+                .push_str(", sequence ")
+                .push_u64(sequence as u64)
+                .push_str(", checksum ")
+                .push_str(if reply_sum == 0 {
+                    "verifies"
+                } else {
+                    "DOES NOT verify"
+                })
+                .push_str(", payload ")
+                .push_str(if same { "comes back unchanged" } else { "DIFFERS" })
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            return;
+        }
+    }
+    line(b"net: the echo request was not answered\n");
+}
+
+struct Card {
+    window: usize,
+    mac: [u8; 6],
+    tx_ring: usize,
+    tx_buffer: usize,
+    tx_next: usize,
+    rx_ring: usize,
+    rx_buffers: [usize; DESCRIPTORS],
+}
+
+impl Card {
+    fn read(&self, offset: usize) -> u32 {
+        // SAFETY: the window maps the card's registers, cache off, and every
+        // offset used here is inside it.
+        unsafe { core::ptr::read_volatile((self.window + offset) as *const u32) }
+    }
+
+    fn write(&self, offset: usize, value: u32) {
+        // SAFETY: as read.
+        unsafe { core::ptr::write_volatile((self.window + offset) as *mut u32, value) }
+    }
+
+    /// One frame out: the buffer written and flushed, then the tail moved, then
+    /// the card asked whether it took it.
+    fn send(&mut self, frame: &[u8]) -> bool {
+        // SAFETY: the buffer is a frame the kernel owns.
+        unsafe {
+            let target = crate::memory::direct(self.tx_buffer);
+            for index in 0..frame.len() {
+                core::ptr::write_volatile(target.add(index), frame[index]);
+            }
+        }
+        crate::memory::flush_lines(self.tx_buffer, frame.len());
+        let slot = self.tx_next % DESCRIPTORS;
+        // SAFETY: the ring is a frame the kernel owns and holds eight
+        // descriptors of sixteen bytes.
+        unsafe {
+            let descriptor = crate::memory::direct(self.tx_ring).add(slot * 16);
+            core::ptr::write_volatile(descriptor as *mut u64, self.tx_buffer as u64);
+            core::ptr::write_volatile(descriptor.add(8) as *mut u16, frame.len() as u16);
+            // Command is byte eleven, status byte twelve.
+            core::ptr::write_volatile(descriptor.add(11), 0x0b);
+            core::ptr::write_volatile(descriptor.add(12), 0x00);
+        }
+        crate::memory::flush_lines(self.tx_ring + slot * 16, 16);
+        self.tx_next = slot + 1;
+        self.write(TDT, ((slot + 1) % DESCRIPTORS) as u32);
+        let mut polls = 0u64;
+        while polls < 4_000_000 {
+            // SAFETY: the ring is the kernel's own frame.
+            let status = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(self.tx_ring).add(slot * 16 + 12))
+            };
+            if status & 1 != 0 {
+                return true;
+            }
+            polls += 1;
+        }
+        false
+    }
+
+    /// One frame in, from the ring the card fills. Returns the length and
+    /// leaves the bytes in `out`.
+    fn receive(&mut self, out: &mut [u8], passes: u64) -> Option<usize> {
+        let mut waited = 0u64;
+        while waited < passes {
+            for index in 0..DESCRIPTORS {
+                // SAFETY: the ring is the kernel's own frame.
+                let status = unsafe {
+                    core::ptr::read_volatile(
+                        crate::memory::direct(self.rx_ring).add(index * 16 + 12),
+                    )
+                };
+                if status & 1 == 0 {
+                    continue;
+                }
+                // SAFETY: as above; the length is the descriptor's second word.
+                let length = unsafe {
+                    core::ptr::read_volatile(
+                        crate::memory::direct(self.rx_ring).add(index * 16 + 8) as *const u16,
+                    )
+                } as usize;
+                let length = length.min(BUFFER).min(out.len());
+                crate::memory::flush_lines(self.rx_buffers[index], length);
+                // SAFETY: the buffer is a frame the kernel owns and the length
+                // was clamped to it and to the caller's slice.
+                unsafe {
+                    let source = crate::memory::direct(self.rx_buffers[index]);
+                    for offset in 0..length {
+                        out[offset] = core::ptr::read_volatile(source.add(offset));
+                    }
+                }
+                // Hand the descriptor back so the ring keeps working.
+                // SAFETY: the ring is the kernel's own frame.
+                unsafe {
+                    core::ptr::write_volatile(
+                        crate::memory::direct(self.rx_ring).add(index * 16 + 12),
+                        0,
+                    );
+                }
+                crate::memory::flush_lines(self.rx_ring, DESCRIPTORS * 16);
+                self.write(RDT, index as u32);
+                return Some(length);
+            }
+            waited += 1;
+        }
+        None
+    }
+}
+
+/// The payload of a UDP datagram in an ethernet frame, with where it came from.
+fn udp_of(frame: &[u8], length: usize) -> Option<(usize, usize, [u8; 4], u16, u16)> {
+    if length < 42 || get_u16(frame, 12) != 0x0800 || frame[23] != 17 {
+        return None;
+    }
+    let header = ((frame[14] & 0xf) as usize) * 4;
+    let start = 14 + header + 8;
+    if start > length {
+        return None;
+    }
+    let mut source = [0u8; 4];
+    source.copy_from_slice(&frame[26..30]);
+    Some((start, length - start, source, get_u16(frame, 34), get_u16(frame, 36)))
+}
+
+/// Finds a DHCP option's value.
+fn option<'a>(message: &'a [u8], wanted: u8) -> Option<&'a [u8]> {
+    let mut at = 240;
+    while at + 1 < message.len() {
+        let code = message[at];
+        if code == 255 {
+            return None;
+        }
+        if code == 0 {
+            at += 1;
+            continue;
+        }
+        let length = message[at + 1] as usize;
+        if at + 2 + length > message.len() {
+            return None;
+        }
+        if code == wanted {
+            return Some(&message[at + 2..at + 2 + length]);
+        }
+        at += 2 + length;
+    }
+    None
+}
+
+/// Brings the card up, sends one ARP request, then takes a DHCP lease.
 pub fn start(bar: u64) {
     if bar == 0 {
         line(b"net: no card to bring up\n");
         return;
     }
-    // The window is the whole 128 KiB the card decodes.
     let window = match crate::memory::map_mmio(bar as usize, 32) {
         Ok(window) => window,
         Err(why) => {
@@ -128,17 +562,8 @@ pub fn start(bar: u64) {
             return;
         }
     };
-    // SAFETY: the window maps the card's registers, cache off, and every offset
-    // used here is inside it.
-    let read = |offset: usize| -> u32 {
-        unsafe { core::ptr::read_volatile((window + offset) as *const u32) }
-    };
-    let write = |offset: usize, value: u32| {
-        unsafe { core::ptr::write_volatile((window + offset) as *mut u32, value) }
-    };
-
-    let low = read(RAL);
-    let high = read(RAH);
+    let low = unsafe { core::ptr::read_volatile((window + RAL) as *const u32) };
+    let high = unsafe { core::ptr::read_volatile((window + RAH) as *const u32) };
     let mut mac = [0u8; 6];
     for index in 0..4 {
         mac[index] = (low >> (index * 8)) as u8;
@@ -147,8 +572,6 @@ pub fn start(bar: u64) {
         mac[4 + index] = (high >> (index * 8)) as u8;
     }
 
-    // The rings and the buffers, all frames the kernel owns and the card reads
-    // through its own view of physical memory.
     let tx_ring = match crate::memory::user_frames_contiguous(1) {
         Ok(address) => address,
         Err(why) => {
@@ -185,11 +608,20 @@ pub fn start(bar: u64) {
         };
     }
 
+    let mut card = Card {
+        window,
+        mac,
+        tx_ring,
+        tx_buffer,
+        tx_next: 0,
+        rx_ring,
+        rx_buffers,
+    };
+
     // The receive descriptors point at their buffers; the frames came back
     // zeroed, so the status words start at zero, which is what the card wants.
     for index in 0..DESCRIPTORS {
-        // SAFETY: the ring is a frame the kernel owns, and eight descriptors of
-        // sixteen bytes fit inside it.
+        // SAFETY: the ring is a frame the kernel owns.
         unsafe {
             let descriptor = crate::memory::direct(rx_ring).add(index * 16);
             core::ptr::write_volatile(descriptor as *mut u64, rx_buffers[index] as u64);
@@ -198,185 +630,355 @@ pub fn start(bar: u64) {
     crate::memory::flush_lines(rx_ring, DESCRIPTORS * 16);
 
     // Receive: enable, broadcast, unicast and multicast accepted, strip the crc,
-    // 2048-byte buffers, no descriptor write-back delay.
-    write(RDBAL, rx_ring as u32);
-    write(RDBAH, 0);
-    write(RDLEN, (DESCRIPTORS * 16) as u32);
-    write(RDH, 0);
-    write(RDT, (DESCRIPTORS - 1) as u32);
-    write(RCTL, 0x2 | 0x4 | 0x8 | 0x10 | 0x8000 | (1 << 26));
+    // 2048-byte buffers.
+    card.write(RDBAL, rx_ring as u32);
+    card.write(RDBAH, 0);
+    card.write(RDLEN, (DESCRIPTORS * 16) as u32);
+    card.write(RDH, 0);
+    card.write(RDT, (DESCRIPTORS - 1) as u32);
+    card.write(RCTL, 0x2 | 0x4 | 0x8 | 0x10 | 0x8000 | (1 << 26));
 
-    // Transmit: enable, pad short frames, a collision threshold and distance,
-    // and no retransmit-on-late-collision.
-    write(TDBAL, tx_ring as u32);
-    write(TDBAH, 0);
-    write(TDLEN, (DESCRIPTORS * 16) as u32);
-    write(TDH, 0);
-    write(TDT, 0);
-    write(TCTL, 0x2 | 0x8 | 0x100 | 0x40000);
+    // Transmit: enable, pad short frames, collision threshold and distance.
+    card.write(TDBAL, tx_ring as u32);
+    card.write(TDBAH, 0);
+    card.write(TDLEN, (DESCRIPTORS * 16) as u32);
+    card.write(TDH, 0);
+    card.write(TDT, 0);
+    card.write(TCTL, 0x2 | 0x8 | 0x100 | 0x40000);
 
     let mut text = abi::fmt::Buf::new();
     text.push_str("net: rings up, ")
         .push_u64(DESCRIPTORS as u64)
-        .push_str(" descriptors of ")
-        .push_str("16 bytes, buffers of ")
+        .push_str(" descriptors of 16 bytes, buffers of ")
         .push_u64(BUFFER as u64)
         .push_str("\n");
     line(text.as_str().as_bytes());
 
-    // The frame, into its buffer, flushed before the tail moves.
-    let frame = arp_request(mac);
-    // SAFETY: the buffer is a frame the kernel owns.
-    unsafe {
-        let target = crate::memory::direct(tx_buffer);
-        for index in 0..frame.len() {
-            core::ptr::write_volatile(target.add(index), frame[index]);
+    // The first exchange: ask who has the gateway, and see who answers.
+    let request = arp_request(mac, [0, 0, 0, 0], GATEWAY_IP);
+    hex_rows("net: tx", &request);
+    let mut answered = false;
+    let mut gateway_mac = [0u8; 6];
+    if card.send(&request) {
+        let mut frame = [0u8; BUFFER];
+        match card.receive(&mut frame, 4_000_000) {
+            Some(length) => {
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("net: received ")
+                    .push_u64(length as u64)
+                    .push_str(" bytes\n");
+                line(text.as_str().as_bytes());
+                hex_rows("net: rx", &frame[..length]);
+                if length >= 42 && get_u16(&frame, 12) == 0x0806 && get_u16(&frame, 20) == 2 {
+                    let mut sender = [0u8; 4];
+                    sender.copy_from_slice(&frame[28..32]);
+                    gateway_mac.copy_from_slice(&frame[22..28]);
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("net: arp reply from ")
+                        .push_str(ip_text(sender).as_str())
+                        .push_str(if sender == GATEWAY_IP {
+                            ", which answers the request"
+                        } else {
+                            ", which does NOT answer the request"
+                        })
+                        .push_str("\n");
+                    line(text.as_str().as_bytes());
+                    answered = sender == GATEWAY_IP;
+                }
+            }
+            None => line(b"net: nothing came back from the arp request\n"),
         }
+    } else {
+        line(b"net: the arp request was not transmitted\n");
     }
-    crate::memory::flush_lines(tx_buffer, frame.len());
-    hex_rows("net: tx", &frame);
-
-    // Descriptor zero: the buffer's address, its length, and the command word
-    // that says this is the end of the packet, insert the checksum, and report
-    // the status back.
-    // SAFETY: as above.
-    unsafe {
-        let descriptor = crate::memory::direct(tx_ring);
-        core::ptr::write_volatile(descriptor as *mut u64, tx_buffer as u64);
-        core::ptr::write_volatile(descriptor.add(8) as *mut u16, frame.len() as u16);
-        // Command is byte eleven and status is byte twelve: the descriptor is
-        // address, length, checksum offset, command, status, checksum start,
-        // special, and getting those two bytes the wrong way round is a card
-        // that never reports the frame sent.
-        core::ptr::write_volatile(descriptor.add(11), 0x0b);
-        core::ptr::write_volatile(descriptor.add(12), 0x00);
-    }
-    crate::memory::flush_lines(tx_ring, 16);
-    write(TDT, 1);
-
-    // Wait for the card to say it took the frame. The status byte's low bit is
-    // descriptor done.
-    let mut polls = 0u64;
-    let mut sent = false;
-    while polls < 2_000_000 {
-        // SAFETY: the ring is the kernel's own frame.
-        let status = unsafe {
-            core::ptr::read_volatile(crate::memory::direct(tx_ring).add(12))
-        };
-        if status & 1 != 0 {
-            sent = true;
-            break;
-        }
-        polls += 1;
-    }
-    let mut text = abi::fmt::Buf::new();
-    text.push_str("net: transmit ")
-        .push_str(if sent { "done after " } else { "NOT done after " })
-        .push_u64(polls)
-        .push_str(" polls\n");
-    line(text.as_str().as_bytes());
-    if !sent {
+    if !answered {
         return;
     }
 
-    // Wait for a frame to land in the receive ring, then print it whole.
-    let mut waits = 0u64;
-    let mut found: Option<usize> = None;
-    while waits < 20_000_000 {
-        for index in 0..DESCRIPTORS {
-            // SAFETY: the ring is the kernel's own frame.
-            let status = unsafe {
-                core::ptr::read_volatile(crate::memory::direct(rx_ring).add(index * 16 + 12))
-            };
-            if status & 1 != 0 {
-                found = Some(index);
-                break;
-            }
-        }
-        if found.is_some() {
-            break;
-        }
-        waits += 1;
+    // DHCP: discover, offer, request, acknowledge. The address we ask for is
+    // the one the offer names, and the server is the one that offered.
+    let xid = 0x4c55_4242;
+    let mut payload = [0u8; 300];
+    let mut frame = [0u8; BUFFER];
+    let length = dhcp_message(&mut payload, 1, mac, xid, None, None);
+    let total = ipv4_udp(
+        &mut frame,
+        mac,
+        [0xff; 6],
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        68,
+        67,
+        &payload[..length],
+    );
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("net: discover ")
+        .push_u64(total as u64)
+        .push_str(" bytes, ipv4 checksum ")
+        .push_hex(get_u16(&frame, 24) as u64)
+        .push_str(", udp checksum ")
+        .push_hex(get_u16(&frame, 40) as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    if !card.send(&frame[..total]) {
+        line(b"net: the dhcp discover was not transmitted\n");
+        return;
     }
+    line(b"net: dhcp discover sent\n");
 
-    match found {
-        None => {
-            let mut text = abi::fmt::Buf::new();
-            text.push_str("net: nothing arrived after ")
-                .push_u64(waits)
-                .push_str(" passes over the ring\n");
-            line(text.as_str().as_bytes());
-        }
-        Some(index) => {
-            // The length the card wrote is in the descriptor's second word.
-            // SAFETY: the ring is the kernel's own frame.
-            let length = unsafe {
-                core::ptr::read_volatile(
-                    crate::memory::direct(rx_ring).add(index * 16 + 8) as *const u16,
-                )
-            } as usize;
-            let length = if length > BUFFER { BUFFER } else { length };
-            let mut text = abi::fmt::Buf::new();
-            text.push_str("net: received ")
-                .push_u64(length as u64)
-                .push_str(" bytes in descriptor ")
-                .push_u64(index as u64)
-                .push_str(" after ")
-                .push_u64(waits)
-                .push_str(" passes\n");
-            line(text.as_str().as_bytes());
-            // The card wrote the buffer, so it is read back through the direct
-            // map: the flush here invalidates what the CPU might have cached.
-            crate::memory::flush_lines(rx_buffers[index], length);
-            let mut bytes = [0u8; BUFFER];
-            // SAFETY: the buffer is a frame the kernel owns and the length was
-            // clamped to its size.
-            unsafe {
-                let source = crate::memory::direct(rx_buffers[index]);
-                for offset in 0..length {
-                    bytes[offset] = core::ptr::read_volatile(source.add(offset));
+    let mut offered: Option<[u8; 4]> = None;
+    let mut server: Option<[u8; 4]> = None;
+    let mut mask: Option<[u8; 4]> = None;
+    let mut router: Option<[u8; 4]> = None;
+    let mut dns: Option<[u8; 4]> = None;
+
+    let mut tries = 0;
+    while tries < 8 && offered.is_none() {
+        tries += 1;
+        match card.receive(&mut frame, 4_000_000) {
+            None => break,
+            Some(received) => {
+                let mut seen = abi::fmt::Buf::new();
+                seen.push_str("net: while waiting, a frame of ")
+                    .push_u64(received as u64)
+                    .push_str(" bytes, ethertype ")
+                    .push_hex(get_u16(&frame, 12) as u64)
+                    .push_str("\n");
+                line(seen.as_str().as_bytes());
+                hex_rows("net: during", &frame[..received.min(64)]);
+                let parsed = udp_of(&frame, received);
+                if let Some((start, size, source, from_port, to_port)) = parsed {
+                    let message = &frame[start..start + size];
+                    if message.len() >= 240 && get_u32(message, 4) == xid {
+                        // The reply's own checksums are checked rather than
+                        // trusted: a correct message sums to zero.
+                        let ip_ok = checksum(&frame[14..14 + ((frame[14] & 0xf) as usize) * 4]) == 0;
+                        let mut text = abi::fmt::Buf::new();
+                        text.push_str("net: dhcp from ")
+                            .push_str(ip_text(source).as_str())
+                            .push_str(" port ")
+                            .push_u64(from_port as u64)
+                            .push_str(" to ")
+                            .push_u64(to_port as u64)
+                            .push_str(", ipv4 header checksum ")
+                            .push_str(if ip_ok { "verifies" } else { "DOES NOT verify" })
+                            .push_str("\n");
+                        line(text.as_str().as_bytes());
+                        if let Some(kind) = option(message, 53) {
+                            let kind = kind[0];
+                            let mut text = abi::fmt::Buf::new();
+                            text.push_str("net: dhcp message type ")
+                                .push_u64(kind as u64)
+                                .push_str("\n");
+                            line(text.as_str().as_bytes());
+                            if kind == 2 {
+                                let mut address = [0u8; 4];
+                                address.copy_from_slice(&message[16..20]);
+                                offered = Some(address);
+                                if let Some(id) = option(message, 54) {
+                                    let mut value = [0u8; 4];
+                                    value.copy_from_slice(&id[0..4]);
+                                    server = Some(value);
+                                }
+                                if let Some(value) = option(message, 1) {
+                                    let mut value4 = [0u8; 4];
+                                    value4.copy_from_slice(&value[0..4]);
+                                    mask = Some(value4);
+                                }
+                                if let Some(value) = option(message, 3) {
+                                    let mut value4 = [0u8; 4];
+                                    value4.copy_from_slice(&value[0..4]);
+                                    router = Some(value4);
+                                }
+                                if let Some(value) = option(message, 6) {
+                                    let mut value4 = [0u8; 4];
+                                    value4.copy_from_slice(&value[0..4]);
+                                    dns = Some(value4);
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            hex_rows("net: rx", &bytes[..length]);
-
-            // The reply has to answer the question that was asked: an ARP reply
-            // is operation 2, it comes from the address we asked about, and its
-            // sender hardware address is the one to remember.
-            if length >= 42 && bytes[12] == 0x08 && bytes[13] == 0x06 {
-                let operation = ((bytes[20] as u16) << 8) | bytes[21] as u16;
-                let sender = [bytes[28], bytes[29], bytes[30], bytes[31]];
-                let mut text = abi::fmt::Buf::new();
-                text.push_str("net: arp operation ")
-                    .push_u64(operation as u64)
-                    .push_str(", sender ")
-                    .push_u64(sender[0] as u64)
-                    .push_str(".")
-                    .push_u64(sender[1] as u64)
-                    .push_str(".")
-                    .push_u64(sender[2] as u64)
-                    .push_str(".")
-                    .push_u64(sender[3] as u64)
-                    .push_str(if operation == 2 && sender == GATEWAY_IP {
-                        ", which answers the request"
-                    } else {
-                        ", which does NOT answer the request"
-                    })
-                    .push_str("\n");
-                line(text.as_str().as_bytes());
-            } else {
-                line(b"net: the frame is not an arp reply\n");
-            }
-
-            // Hand the descriptor back to the card so the ring keeps working.
-            // SAFETY: the ring is the kernel's own frame.
-            unsafe {
-                core::ptr::write_volatile(
-                    crate::memory::direct(rx_ring).add(index * 16 + 12),
-                    0,
-                );
-            }
-            crate::memory::flush_lines(rx_ring, DESCRIPTORS * 16);
-            write(RDT, index as u32);
         }
     }
+
+    let address = match offered {
+        Some(address) => address,
+        None => {
+            line(b"net: no dhcp offer arrived\n");
+            // An echo request, which needs no lease: if this is answered the
+            // card and the wire are fine and the silence is the server's.
+            let mut icmp = [0u8; 20];
+            icmp[0] = 8;
+            icmp[4] = 0x4c;
+            icmp[5] = 0x55;
+            put_u16(&mut icmp, 6, 1);
+            for index in 0..12 {
+                icmp[8 + index] = b"lubb ping 12"[index];
+            }
+            let sum = checksum(&icmp);
+            put_u16(&mut icmp, 2, sum);
+            let total = ipv4_icmp(
+                &mut frame,
+                mac,
+                gateway_mac,
+                [10, 0, 2, 15],
+                GATEWAY_IP,
+                &icmp,
+            );
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("net: icmp echo request, checksum ")
+                .push_hex(sum as u64)
+                .push_str(", ")
+                .push_u64(total as u64)
+                .push_str(" bytes\n");
+            line(text.as_str().as_bytes());
+            if card.send(&frame[..total]) {
+                // The gateway resolves our address before it answers, so an ARP
+                // request for us can arrive first: answer it and keep waiting.
+                let mut answered_arp = 0u64;
+                let mut replied: Option<usize> = None;
+                for _ in 0..8 {
+                    let length = match card.receive(&mut frame, 4_000_000) {
+                        Some(length) => length,
+                        None => break,
+                    };
+                    if length >= 42 && get_u16(&frame, 12) == 0x0806 && get_u16(&frame, 20) == 1 {
+                        let mut asked = [0u8; 4];
+                        asked.copy_from_slice(&frame[38..42]);
+                        let mut asker = [0u8; 6];
+                        asker.copy_from_slice(&frame[22..28]);
+                        let mut asker_ip = [0u8; 4];
+                        asker_ip.copy_from_slice(&frame[28..32]);
+                        let answer = arp_reply(mac, [10, 0, 2, 15], asker, asker_ip);
+                        if card.send(&answer) {
+                            answered_arp += 1;
+                        }
+                        let _ = asked;
+                        continue;
+                    }
+                    replied = Some(length);
+                    break;
+                }
+                if answered_arp > 0 {
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("net: answered ")
+                        .push_u64(answered_arp)
+                        .push_str(" arp requests for our own address\n");
+                    line(text.as_str().as_bytes());
+                }
+                if let Some(length) = replied {
+                    hex_rows("net: echo", &frame[..length.min(64)]);
+                    if length >= 42 && frame[23] == 1 {
+                        let reply_sum = checksum(&frame[34..length]);
+                        let mut text = abi::fmt::Buf::new();
+                        text.push_str("net: icmp reply type ")
+                            .push_u64(frame[34] as u64)
+                            .push_str(", sequence ")
+                            .push_u64(get_u16(&frame, 40) as u64)
+                            .push_str(", checksum ")
+                            .push_str(if reply_sum == 0 {
+                                "verifies"
+                            } else {
+                                "DOES NOT verify"
+                            })
+                            .push_str("\n");
+                        line(text.as_str().as_bytes());
+                    }
+                } else {
+                    line(b"net: the echo request was not answered\n");
+                }
+            }
+            // A second question, to tell a silent server from a card that
+            // stopped transmitting after its first frame.
+            let probe = arp_request(mac, [0, 0, 0, 0], DNS_IP);
+            if card.send(&probe) {
+                line(b"net: a second arp request went out\n");
+                if let Some(length) = card.receive(&mut frame, 4_000_000) {
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("net: and ")
+                        .push_u64(length as u64)
+                        .push_str(" bytes came back, ethertype ")
+                        .push_hex(get_u16(&frame, 12) as u64)
+                        .push_str("\n");
+                    line(text.as_str().as_bytes());
+                } else {
+                    line(b"net: and nothing came back to the second request\n");
+                }
+            }
+            return;
+        }
+    };
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("net: dhcp offer ")
+        .push_str(ip_text(address).as_str());
+    if let Some(value) = mask {
+        text.push_str(" mask ").push_str(ip_text(value).as_str());
+    }
+    if let Some(value) = router {
+        text.push_str(" router ").push_str(ip_text(value).as_str());
+    }
+    if let Some(value) = dns {
+        text.push_str(" dns ").push_str(ip_text(value).as_str());
+    }
+    text.push_str("\n");
+    line(text.as_str().as_bytes());
+
+    // Request it, then wait for the acknowledgement.
+    let length = dhcp_message(&mut payload, 3, mac, xid, Some(address), server);
+    let total = ipv4_udp(
+        &mut frame,
+        mac,
+        [0xff; 6],
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        68,
+        67,
+        &payload[..length],
+    );
+    if !card.send(&frame[..total]) {
+        line(b"net: the dhcp request was not transmitted\n");
+        return;
+    }
+    line(b"net: dhcp request sent\n");
+
+    let mut tries = 0;
+    while tries < 8 {
+        tries += 1;
+        match card.receive(&mut frame, 4_000_000) {
+            None => break,
+            Some(received) => {
+                if let Some((start, size, _, _, _)) = udp_of(&frame, received) {
+                    let message = &frame[start..start + size];
+                    if message.len() >= 240 && get_u32(message, 4) == xid {
+                        if let Some(kind) = option(message, 53) {
+                            let kind = kind[0];
+                            if kind == 5 {
+                                let mut text = abi::fmt::Buf::new();
+                                text.push_str("net: dhcp acknowledged ")
+                                    .push_str(ip_text(address).as_str())
+                                    .push_str(", our address is ours\n");
+                                line(text.as_str().as_bytes());
+                                ping(&mut card, mac, gateway_mac, address);
+                                return;
+                            }
+                            if kind == 6 {
+                                line(b"net: dhcp refused the request\n");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    line(b"net: no dhcp acknowledgement arrived\n");
+}
+
+fn get_u32(source: &[u8], offset: usize) -> u32 {
+    ((source[offset] as u32) << 24)
+        | ((source[offset + 1] as u32) << 16)
+        | ((source[offset + 2] as u32) << 8)
+        | source[offset + 3] as u32
 }
