@@ -857,7 +857,115 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
         })
         .push_str("\n");
     line(text.as_str().as_bytes());
+
+    // The free-space summary other systems read, brought in line with the FAT
+    // now that two files exist that did not before.
+    match fsinfo_sync(&read, &write) {
+        Some((before, after)) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("file: fsinfo free count ")
+                .push_u64(before as u64)
+                .push_str(" -> ")
+                .push_u64(after as u64)
+                .push_str(", recomputed from the fat and read back\n");
+            line(text.as_str().as_bytes());
+        }
+        None => line(b"file: DEFECT, the fsinfo sector would not update\n"),
+    }
     found && same && read_bytes == big_size
+}
+
+/// Bring the volume's FSInfo sector in line with the FAT.
+///
+/// FSInfo carries a cached free-cluster count at offset 488, and other systems
+/// read that number instead of scanning the table. mkfs.fat wrote this volume's
+/// count before it allocated the root directory's own cluster, so the hint was
+/// already one short before we touched it, and a writer that does not update it
+/// drifts further with every file it makes or removes.
+///
+/// The count is recomputed from the FAT rather than incremented, so it cannot
+/// drift: the FAT is the table and this is only a summary of it. The sector is
+/// read back through the device afterwards, because a write that was accepted
+/// and not landed looks the same as one that did.
+#[cfg(feature = "write-check")]
+fn fsinfo_sync(
+    read: &dyn Fn(u64, &mut [u8; 512]) -> bool,
+    write: &dyn Fn(u64, &[u8; 512]) -> bool,
+) -> Option<(u32, u32)> {
+    let mut boot = [0u8; 512];
+    if !read(0, &mut boot) || boot[510] != 0x55 || boot[511] != 0xaa {
+        return None;
+    }
+    let word = |offset: usize| (boot[offset] as u32) | ((boot[offset + 1] as u32) << 8);
+    let dword = |offset: usize| word(offset) | (word(offset + 2) << 16);
+    let reserved = word(14) as u64;
+    let fats = boot[16] as u64;
+    let fat_size = if word(22) != 0 { word(22) as u64 } else { dword(36) as u64 };
+    let total = if word(19) != 0 { word(19) as u64 } else { dword(32) as u64 };
+    let per_cluster = boot[13] as u64;
+    // BPB_FSInfo is a sixteen-bit sector number at offset 48, not a dword: the
+    // field after it, the backup boot sector, sits at 50.
+    let info = (word(48) as u64).max(1);
+    let clusters = total.saturating_sub(reserved + fats * fat_size) / per_cluster.max(1);
+
+    let mut free = 0u32;
+    let mut sector = [0u8; 512];
+    let mut scan = reserved;
+    while scan < reserved + fat_size {
+        if !read(scan, &mut sector) {
+            return None;
+        }
+        for entry in 0..128usize {
+            let cluster = (scan - reserved) * 128 + entry as u64;
+            if cluster < 2 || cluster >= clusters + 2 {
+                continue;
+            }
+            if sector[entry * 4] == 0
+                && sector[entry * 4 + 1] == 0
+                && sector[entry * 4 + 2] == 0
+                && sector[entry * 4 + 3] == 0
+            {
+                free += 1;
+            }
+        }
+        scan += 1;
+    }
+
+    let mut fsinfo = [0u8; 512];
+    if !read(info, &mut fsinfo) {
+        return None;
+    }
+    // 0x41615252 is the first of the three signatures FSInfo carries.
+    let signature = (fsinfo[0] as u32)
+        | ((fsinfo[1] as u32) << 8)
+        | ((fsinfo[2] as u32) << 16)
+        | ((fsinfo[3] as u32) << 24);
+    if signature != 0x4161_5252 {
+        return None;
+    }
+    let before = (fsinfo[488] as u32)
+        | ((fsinfo[489] as u32) << 8)
+        | ((fsinfo[490] as u32) << 16)
+        | ((fsinfo[491] as u32) << 24);
+    fsinfo[488] = (free & 0xff) as u8;
+    fsinfo[489] = ((free >> 8) & 0xff) as u8;
+    fsinfo[490] = ((free >> 16) & 0xff) as u8;
+    fsinfo[491] = ((free >> 24) & 0xff) as u8;
+    if !write(info, &fsinfo) {
+        return None;
+    }
+    let mut check = [0u8; 512];
+    if !read(info, &mut check) {
+        return None;
+    }
+    let after = (check[488] as u32)
+        | ((check[489] as u32) << 8)
+        | ((check[490] as u32) << 16)
+        | ((check[491] as u32) << 24);
+    if after != free {
+        return None;
+    }
+    Some((before, free))
 }
 
 /// Deletes the chain file and counts what the volume has free.
@@ -1030,6 +1138,22 @@ fn delete_file_test(command: &Command, slot: usize, data: usize) -> bool {
         .push_u64(free)
         .push_str(" clusters free\n");
     line(text.as_str().as_bytes());
+    match fsinfo_sync(&read, &write) {
+        Some((before, after)) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("delete: fsinfo free count ")
+                .push_u64(before as u64)
+                .push_str(" -> ")
+                .push_u64(after as u64)
+                .push_str(if after as u64 == free {
+                    ", which is the number the fat gives\n"
+                } else {
+                    ", which is NOT the number the fat gives\n"
+                });
+            line(text.as_str().as_bytes());
+        }
+        None => line(b"delete: DEFECT, the fsinfo sector would not update\n"),
+    }
     !still_there
 }
 
