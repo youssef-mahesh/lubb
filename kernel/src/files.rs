@@ -193,6 +193,18 @@ pub fn describe(name: &[u8]) {
             }
         }
     }
+    if matches!(disk, Disk::Usb) {
+        let (transfers, bytes_in, bytes_out) = crate::drivers::xhci::transfer_counts();
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: ")
+            .push_u64(transfers)
+            .push_str(" transfers, ")
+            .push_u64(bytes_in)
+            .push_str(" bytes in, ")
+            .push_u64(bytes_out)
+            .push_str(" bytes out\n");
+        crate::boot::debug_print(text.as_str());
+    }
     let parsed = match core::str::from_utf8(name) {
         Ok(text) => Fat32::<Volume>::name(text.trim_end_matches(['\n', '\r', '\0'])),
         Err(_) => None,

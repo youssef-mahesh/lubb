@@ -510,6 +510,20 @@ fn file_program() {
         }
         kernel::memory::print_line(labels[slot], value as usize, "");
     }
+    // What the disk driver carried to answer those calls, counted in the driver
+    // itself: transfers completed, and bytes moved in each direction. A storage
+    // path that answered six calls and moved 11 KiB is a different claim from one
+    // that says "a read returned 64".
+    let (transfers, bytes_in, bytes_out) = kernel::drivers::xhci::transfer_counts();
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: ")
+        .push_u64(transfers as u64)
+        .push_str(" transfers, ")
+        .push_u64(bytes_in)
+        .push_str(" bytes in, ")
+        .push_u64(bytes_out)
+        .push_str(" bytes out, after the file calls\n");
+    boot::debug_print(text.as_str());
 }
 
 /// The window client, as a process: a space built and filled before it runs,

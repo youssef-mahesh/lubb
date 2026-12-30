@@ -205,6 +205,23 @@ impl Rings {
 }
 
 
+/// What the disk driver has actually carried, counted rather than described: one
+/// number per transfer it completed and per byte it moved, in each direction. A
+/// claim about a storage path is a claim about how many transfers it survived.
+static TRANSFERS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+static BYTES_IN: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+static BYTES_OUT: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+
+/// The counts so far, as (transfers, bytes in, bytes out).
+pub fn transfer_counts() -> (u64, u64, u64) {
+    use ::core::sync::atomic::Ordering::Relaxed;
+    (
+        TRANSFERS.load(Relaxed),
+        BYTES_IN.load(Relaxed),
+        BYTES_OUT.load(Relaxed),
+    )
+}
+
 /// Where the driver is in the event ring, kept in one place.
 ///
 /// The controller writes into one event ring and every endpoint's completion
@@ -1663,6 +1680,13 @@ fn bulk(disk: &mut UsbDisk, inward: bool, buffer: usize, length: usize) -> bool 
                 // than was asked for and said so, which for a bulk IN is how a
                 // transfer smaller than a packet finishes.
                 if code == 1 || code == 13 {
+                    use ::core::sync::atomic::Ordering::Relaxed;
+                    TRANSFERS.fetch_add(1, Relaxed);
+                    if inward {
+                        BYTES_IN.fetch_add(length as u64, Relaxed);
+                    } else {
+                        BYTES_OUT.fetch_add(length as u64, Relaxed);
+                    }
                     return true;
                 }
                 let mut text = abi::fmt::Buf::new();
