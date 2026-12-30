@@ -82,8 +82,8 @@ MIT. The obligations are met except for one:
    magic numbers are copied from `limine-protocol/include/limine.h` version 12,
    and BSD-2-Clause requires the copyright notice, conditions and disclaimer to
    accompany a source redistribution that includes them. `NOTICE` at the root now
-   carries them and names that file. Recorded as closed in the commit that added
-   `NOTICE`; see `git log --oneline -1 -- NOTICE`.
+   carries them and names that file. Closed in `e6dece4`, the commit that added
+   `NOTICE` alongside this policy.
 2. **`crates/abi` is duplicated, and the copies differ.** This repository's copy
    lacks the `service/network.rs` module, the `NetworkService` trait and the
    `detail` field on the display info that ghimd's copy has. Same copyright
