@@ -62,6 +62,9 @@ const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_LINK: u32 = 6;
+/// The highest event TRB type the controller posts (a No-Op event). A type
+/// outside 1..=this is not an event, whatever its cycle bit says.
+const TRB_NO_OP: u32 = 37;
 /// The Device Context Index of endpoint one, IN: two times the endpoint number
 /// plus one. This is the value a doorbell takes, not the slot number.
 const DCI_OF_ENDPOINT_ONE_IN: u32 = 3;
@@ -255,6 +258,18 @@ fn next_event() -> Option<(u32, u32)> {
         let status = core::ptr::read_volatile(base.add(8) as *const u32);
         let control = core::ptr::read_volatile(base.add(12) as *const u32);
         if control & 1 != ring.cycle {
+            return None;
+        }
+        // A TRB the controller has not written is zero, and a zero TRB has a
+        // cycle bit of zero - which matches the driver's own cycle state every
+        // other lap. Reading it as an event is how this driver consumed 501
+        // events out of a sixteen-TRB ring and then reported a device that had
+        // gone quiet. The controller never writes event type zero: it is
+        // reserved. So a matching cycle with a reserved type means the position
+        // has run ahead of the controller, and the honest answer is that there
+        // is no event yet, not an event full of zeroes.
+        let kind = (control >> 10) & 0x3f;
+        if kind == 0 || kind > TRB_NO_OP {
             return None;
         }
         ring.index += 1;
