@@ -316,6 +316,25 @@ fn tcp_segment(out: &mut [u8], source_port: u16, target_port: u16, sequence: u32
     20
 }
 
+/// A segment with data after the header. The checksum covers the header and the
+/// payload together, which is what makes a payload a different problem from a
+/// handshake: a wrong length or a wrong checksum here is a segment the peer
+/// acknowledges and then throws away.
+fn tcp_segment_with(
+    out: &mut [u8],
+    source_port: u16,
+    target_port: u16,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    payload: &[u8],
+) -> usize {
+    let header = tcp_segment(out, source_port, target_port, sequence, acknowledgement, flags);
+    let length = header + payload.len();
+    out[header..length].copy_from_slice(payload);
+    length
+}
+
 /// The TCP header's fields, from a received segment.
 struct Segment {
     source_port: u16,
@@ -473,6 +492,48 @@ fn tcp_send_wait(
     None
 }
 
+/// The same, with data after the header. The reply is whatever the peer sends
+/// back, which may be an acknowledgement, data of its own, or a reset.
+#[allow(clippy::too_many_arguments)]
+fn tcp_send_payload(
+    card: &mut Card,
+    mac: [u8; 6],
+    gateway_mac: [u8; 6],
+    our_ip: [u8; 4],
+    peer: [u8; 4],
+    port: u16,
+    our_port: u16,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    payload: &[u8],
+    frame: &mut [u8],
+    segment: &mut [u8],
+) -> Option<Segment> {
+    let length = tcp_segment_with(
+        segment,
+        our_port,
+        port,
+        sequence,
+        acknowledgement,
+        flags,
+        payload,
+    );
+    let total = ipv4_tcp(frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
+    if !card.send(&frame[..total]) {
+        return None;
+    }
+    for _ in 0..8 {
+        let received = card.receive(frame, 4_000_000)?;
+        if let Some(reply) = segment_of(frame, received) {
+            if reply.source_port == port && reply.target_port == our_port {
+                return Some(reply);
+            }
+        }
+    }
+    None
+}
+
 /// A TCP connection opened and closed, with every number checked: the
 /// handshake's two acknowledgements and the close's two. Nothing is sent in
 /// between, because a handshake that completes is the proof that the segment
@@ -532,6 +593,54 @@ fn tcp_exchange(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8
         line(text.as_str().as_bytes());
     }
 
+    // The payload. Twenty bytes with PSH and ACK, and the proof that they
+    // arrived is the peer's own acknowledgement number: TCP acknowledges bytes,
+    // not segments, so an acknowledgement of our sequence plus twenty says the
+    // peer took all twenty.
+    let payload = b"lubb says hello, 20\n";
+    let payload_length = payload.len() as u32;
+    let mut payload_segment = [0u8; 64];
+    match tcp_send_payload(
+        card,
+        mac,
+        gateway_mac,
+        our_ip,
+        peer,
+        port,
+        our_port,
+        sequence,
+        peer_sequence,
+        0x18,
+        payload,
+        &mut frame,
+        &mut payload_segment,
+    ) {
+        Some(reply) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("net: tcp payload ")
+                .push_u64(payload_length as u64)
+                .push_str(" bytes, reply flags ")
+                .push_hex(reply.flags as u64)
+                .push_str(", acknowledgement ")
+                .push_u64(reply.acknowledgement as u64)
+                .push_str(", checksum ")
+                .push_str(if reply.checksum_ok { "verifies" } else { "DOES NOT verify" })
+                .push_str(if reply.acknowledgement == sequence + payload_length {
+                    ", which acknowledges every byte sent"
+                } else if reply.flags & 0x04 != 0 {
+                    ", and the peer reset the connection"
+                } else {
+                    ", which does NOT acknowledge the bytes"
+                })
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            if reply.acknowledgement == sequence + payload_length {
+                sequence += payload_length;
+            }
+        }
+        None => line(b"net: tcp payload, nothing came back\n"),
+    }
+
     // Close: our fin, their fin and ack, our ack.
     let fin = tcp_send_wait(card, mac, gateway_mac, our_ip, peer, port, our_port, sequence, peer_sequence, 0x11, &mut frame, &mut segment);
     match fin {
@@ -551,6 +660,58 @@ fn tcp_exchange(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8
                     ", which does NOT acknowledge our fin\n"
                 });
             line(text.as_str().as_bytes());
+            if reply.acknowledgement == sequence && reply.flags & 0x01 != 0 {
+                // Their fin crossed ours: it acknowledges our data and not our
+                // fin, because it was already on the wire when our fin arrived.
+                // The reply is an acknowledgement of their fin, and our own fin
+                // is then sent again, since a fin the peer has not acknowledged
+                // is a fin that may not have arrived.
+                let _ = tcp_send_wait(
+                    card,
+                    mac,
+                    gateway_mac,
+                    our_ip,
+                    peer,
+                    port,
+                    our_port,
+                    sequence,
+                    reply.sequence + 1,
+                    0x10,
+                    &mut frame,
+                    &mut segment,
+                );
+                let again = tcp_send_wait(
+                    card,
+                    mac,
+                    gateway_mac,
+                    our_ip,
+                    peer,
+                    port,
+                    our_port,
+                    sequence,
+                    reply.sequence + 1,
+                    0x11,
+                    &mut frame,
+                    &mut segment,
+                );
+                match again {
+                    Some(last) => {
+                        let mut text = abi::fmt::Buf::new();
+                        text.push_str("net: tcp simultaneous close, our fin again, flags ")
+                            .push_hex(last.flags as u64)
+                            .push_str(", acknowledgement ")
+                            .push_u64(last.acknowledgement as u64)
+                            .push_str(if last.acknowledgement == sequence + 1 {
+                                ", which closes it\n"
+                            } else {
+                                ", which leaves it open\n"
+                            });
+                        line(text.as_str().as_bytes());
+                    }
+                    None => line(b"net: tcp simultaneous close, our second fin unanswered\n"),
+                }
+                return;
+            }
             if reply.acknowledgement == sequence + 1 {
                 // Our fin is acknowledged. Their fin is a separate segment and
                 // the name server sends it when it has nothing more to say, so
