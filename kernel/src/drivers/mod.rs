@@ -7,5 +7,6 @@
 pub mod ahci;
 pub mod framebuffer;
 pub mod keyboard;
+pub mod net;
 pub mod ps2;
 pub mod xhci;

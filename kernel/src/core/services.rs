@@ -171,6 +171,9 @@ impl Services {
             );
             crate::drivers::ahci::probe(platform.ahci_bar, platform.ahci_bar_size);
         }
+        if platform.net_at != (0, 0, 0) {
+            crate::drivers::net::start(platform.net_bar);
+        }
         // The block: what machine this is and what the system did with it, in
         // one place, in order, short enough to read top to bottom. Everything
         // above it is the working; this is the answer, and it is what a person
