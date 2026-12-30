@@ -1684,8 +1684,12 @@ fn bulk_only(disk: &mut UsbDisk, command: &[u8], command_length: usize, data_len
         line(text.as_str().as_bytes());
     }
     if status != 0 {
+        // The device refused the command. That is an answer, not a defect in the
+        // driver: a read past the end of the device is refused exactly this way,
+        // and the caller is the one that knows whether what it asked for exists.
+        // So it is said once, and handed back as a failed transfer.
         let mut text = abi::fmt::Buf::new();
-        text.push_str("usb: DEFECT, the device refused the command, status ")
+        text.push_str("usb: the device refused a command, status ")
             .push_u64(status as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
