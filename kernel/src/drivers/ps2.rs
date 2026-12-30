@@ -158,6 +158,8 @@ pub struct Ps2 {
     /// How many bytes have been thrown away because they did not look like a
     /// packet: a diagnostic the desktop can print.
     pub resynchronised: u32,
+    /// How many complete packets have arrived, ever.
+    pub packets: u32,
     /// The mouse acknowledged its configuration. A controller that did not
     /// answer is reported rather than assumed.
     pub present: bool,
@@ -219,6 +221,7 @@ impl Ps2 {
             y: height / 2,
             buttons: 0,
             resynchronised: 0,
+            packets: 0,
             present: reporting,
         };
         device.x = width / 2;
@@ -238,6 +241,7 @@ impl Ps2 {
             y: height / 2,
             buttons: 0,
             resynchronised: 0,
+            packets: 0,
             present: false,
         }
     }
@@ -288,6 +292,29 @@ impl Ps2 {
         self.x = (self.x + dx).clamp(0, width - 1);
         self.y = (self.y - dy).clamp(0, height - 1);
         self.buttons = flags & 0b111;
+
+        // A pointer that does not move is either a mouse that is not there or a
+        // packet that is not arriving, and the two look identical from the
+        // screen. So the packets say so themselves: the first one, and then one
+        // in every sixty-four, with what it asked for and where the pointer went.
+        self.packets += 1;
+        if self.packets == 1 || self.packets % 64 == 0 {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("ps2: mouse packet ")
+                .push_u64(self.packets as u64)
+                .push_str(" dx ")
+                .push_u64((dx as i64 + 128) as u64)
+                .push_str(" dy ")
+                .push_u64((dy as i64 + 128) as u64)
+                .push_str(" at ")
+                .push_u64(self.x as u64)
+                .push_str(",")
+                .push_u64(self.y as u64)
+                .push_str(" buttons ")
+                .push_u64(self.buttons as u64)
+                .push_str("\n");
+            crate::boot::debug_print(text.as_str());
+        }
     }
 }
 
@@ -299,6 +326,7 @@ static mut DEVICE: Ps2 = Ps2 {
     y: 0,
     buttons: 0,
     resynchronised: 0,
+    packets: 0,
     present: false,
 };
 
