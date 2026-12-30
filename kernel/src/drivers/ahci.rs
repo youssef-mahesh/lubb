@@ -4,6 +4,7 @@
 //! kernel's own tables with the cache off, and read what the controller says
 //! about itself. Nothing here starts a command or touches a disk.
 
+use crate::fs::Blocks;
 use crate::boot::debug_print;
 
 /// Generic host control, from the start of the block.
@@ -317,6 +318,59 @@ fn run(command: &Command, slot: usize, fis: &[u8; 20]) -> bool {
 /// and ten, and the count in twelve and thirteen as sectors minus one. The
 /// count is one everywhere here, and for the EXT commands one means one: zero
 /// would mean sixty-five thousand.
+/// The disk as the filesystem sees it: one sector at a time, through the port
+/// this call brought up, read out of the window the controller wrote into.
+struct Disk<'a> {
+    command: &'a Command,
+    window: usize,
+}
+
+impl<'a> crate::fs::Blocks for Disk<'a> {
+    fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool {
+        // Slot 6: the test sequences above own slots 1 to 5.
+        if !read_lba(self.command, 6, lba) {
+            return false;
+        }
+        for index in 0..512 {
+            // SAFETY: the window is the data frame, mapped with the cache off,
+            // and 512 bytes of it were just written by the controller.
+            out[index] = unsafe { core::ptr::read_volatile((self.window + index) as *const u8) };
+        }
+        true
+    }
+}
+
+/// Mount the volume on a disk: a bare volume has its boot sector at LBA zero,
+/// and a partitioned one has it where the partition table says. The GPT header
+/// is at LBA 1 and its entry array follows at the LBA the header names; the
+/// first entry's first LBA is at offset 32 of that entry.
+fn mount_volume(command: &Command, window: usize) -> Option<crate::fs::Fat32<Disk<'_>>> {
+    let disk = Disk { command, window };
+    if let Some(filesystem) = crate::fs::Fat32::mount(Disk { command, window }, 0) {
+        return Some(filesystem);
+    }
+    let mut header = [0u8; 512];
+    if !disk.sector(1, &mut header) || &header[0..8] != b"EFI PART" {
+        return None;
+    }
+    let mut array = 0u64;
+    for byte in 0..8 {
+        array |= (header[72 + byte] as u64) << (byte * 8);
+    }
+    let mut entry = [0u8; 512];
+    if !disk.sector(array, &mut entry) {
+        return None;
+    }
+    let mut first = 0u64;
+    for byte in 0..8 {
+        first |= (entry[32 + byte] as u64) << (byte * 8);
+    }
+    if first == 0 {
+        return None;
+    }
+    crate::fs::Fat32::mount(Disk { command, window }, first)
+}
+
 fn read_lba(command: &Command, slot: usize, lba: u64) -> bool {
     let mut fis = [0u8; 20];
     fis[0] = 0x27;
@@ -1589,5 +1643,82 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
         });
     line(text.as_str().as_bytes());
 
+    // The volume through the API rather than through the tests above: mount it,
+    // list it, find a name, read the bytes. This is the path a program takes,
+    // and it is checked against the host's own view of the same image.
+    {
+        match mount_volume(&command, window_data) {
+            Some(filesystem) => {
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("fs: mounted, ")
+                    .push_u64(filesystem.cluster_count() as u64)
+                    .push_str(" clusters of ")
+                    .push_u64(filesystem.cluster_bytes() as u64)
+                    .push_str(" bytes\n");
+                line(text.as_str().as_bytes());
+                let entries = filesystem.list(|entry| {
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("fs: list ");
+                    for byte in entry.name.iter() {
+                        if *byte >= 0x20 && *byte < 0x7f {
+                            text.push_str(unsafe {
+                                core::str::from_utf8_unchecked(&[*byte])
+                            });
+                        }
+                    }
+                    text.push_str(if entry.is_directory() { " dir " } else { " file " })
+                        .push_u64(entry.size as u64)
+                        .push_str(" bytes\n");
+                    line(text.as_str().as_bytes());
+                });
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("fs: ")
+                    .push_u64(entries as u64)
+                    .push_str(" entries listed\n");
+                line(text.as_str().as_bytes());
 
+                if let Some(name) = crate::fs::Fat32::<Disk>::name("LUBB.TXT") {
+                    match filesystem.find(&name) {
+                        Some(entry) => {
+                            let mut contents = [0u8; 64];
+                            match filesystem.read(&entry, &mut contents) {
+                                Some(length) => {
+                                    let mut text = abi::fmt::Buf::new();
+                                    text.push_str("fs: LUBB.TXT by name, ")
+                                        .push_u64(entry.size as u64)
+                                        .push_str(" bytes, in cluster ")
+                                        .push_u64(entry.cluster as u64)
+                                        .push_str(", read ")
+                                        .push_u64(length as u64)
+                                        .push_str(": ");
+                                    for byte in contents[..length].iter() {
+                                        if *byte == b'\n' {
+                                            text.push_str("\\n");
+                                        } else if *byte >= 0x20 && *byte < 0x7f {
+                                            text.push_str(unsafe {
+                                                core::str::from_utf8_unchecked(&[*byte])
+                                            });
+                                        } else {
+                                            text.push_str("?");
+                                        }
+                                    }
+                                    text.push_str("\n");
+                                    line(text.as_str().as_bytes());
+                                }
+                                None => line(b"fs: DEFECT, the file could not be read\n"),
+                            }
+                        }
+                        None => line(b"fs: LUBB.TXT is not on this volume\n"),
+                    }
+                }
+
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("fs: ")
+                    .push_u64(filesystem.free_clusters() as u64)
+                    .push_str(" clusters free, from the fat\n");
+                line(text.as_str().as_bytes());
+            }
+            None => line(b"fs: no volume here, or its boot sector is not fat32\n"),
+        }
+    }
 }
