@@ -142,7 +142,20 @@ pub fn set_kernel_stack(top: u64) {
     // entry stub of the same thread.
     unsafe { KERNEL_STACK_TOP = top };
 }
-static mut KERNEL_STACK: [u8; 16 * 1024] = [0; 16 * 1024];
+/// The kernel stack, with the alignment the code that runs on it assumes.
+///
+/// A `[u8; N]` is aligned to one byte, so the top of this stack was only
+/// sixteen-byte aligned by luck: it inherited whatever the linker chose for the
+/// array's address, and the entry stub then handed the compiler a stack that
+/// could be eight bytes off. Code that copies a struct with `movaps` faults on
+/// a stack like that, which is exactly what a runner's newer compiler produced
+/// and this machine's older one never did - a fault that only shows up on
+/// somebody else's toolchain. The wrapper states the alignment instead of
+/// hoping for it.
+#[repr(align(16))]
+struct KernelStack([u8; 16 * 1024]);
+
+static mut KERNEL_STACK: KernelStack = KernelStack([0; 16 * 1024]);
 #[no_mangle]
 pub static mut LEAVING: u64 = 0;
 #[no_mangle]
@@ -190,7 +203,8 @@ fn has_syscall() -> bool {
 
 /// The kernel stack the entry stub and the TSS both use, as (bottom, top).
 pub fn kernel_stack_range() -> (usize, usize) {
-    let bottom = ::core::ptr::addr_of!(KERNEL_STACK) as usize;
+    // SAFETY: only the address is taken, and the stack outlives every use.
+    let bottom = unsafe { ::core::ptr::addr_of!(KERNEL_STACK.0) as usize };
     (bottom, bottom + 16 * 1024)
 }
 
@@ -203,7 +217,11 @@ pub fn init(window: (usize, usize)) -> Result<(), &'static str> {
         USER_WINDOW = window;
         crate::thread::set_window(window);
         crate::thread::record_window(window);
-        let stack = ::core::ptr::addr_of_mut!(KERNEL_STACK) as usize + KERNEL_STACK.len();
+        // Sixteen-byte aligned at the top, because the calls made on this stack
+        // are: the ABI puts a frame's return address at rsp and expects the
+        // stack below it to be sixteen-byte aligned, and a compiler is entitled
+        // to use an aligned store on that assumption.
+        let stack = (::core::ptr::addr_of_mut!(KERNEL_STACK.0) as usize + 16 * 1024) & !0xF;
         PER_CPU.kernel_rsp = stack as u64;
         KERNEL_STACK_TOP = stack as u64;
         crate::thread::set_boot_context(crate::memory::current_root_address(), stack as u64);
