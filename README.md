@@ -8,7 +8,7 @@ The desktop is a separate program. The kernel loads it as an ELF image into an a
 
 ## What it does today
 
-- **Boot.** Limine hands over the framebuffer and the memory map; the kernel builds its own page tables, walks them with its own code before loading CR3, and turns on a direct map.
+- **Boot.** Limine hands over the framebuffer and the memory map; the kernel builds its own page tables, walks them with its own code before loading CR3, and turns on a direct map. It boots under UEFI firmware, and only under UEFI: there is no legacy-BIOS path in this release (`docs/adr/0002-uefi-only.md`).
 - **Interrupts.** The legacy 8259 pair is masked and the local APIC runs the machine: one IOAPIC found through the firmware's own MADT, the keyboard on IRQ1 and the mouse on IRQ12, the APIC timer at 1000 Hz calibrated against the TSC.
 - **Processes.** A program is an ELF image mapped into a fresh address space, text read-execute and data read-write, with a stack, a counters page and the screen as a granted memory object. A second program cannot map the screen.
 - **IPC.** One syscall entry, objects named by handle, and a per-process handle table. The clock and the display are endpoints with a server thread behind each. The syscall table itself is still numbered: nineteen calls, and only three of them take a handle (IPC_CALL, IPC_RECV, IPC_REPLY). Files and windows are numbered calls that take a bare index. Input, storage and power are not endpoints: they are trait objects inside the kernel.
@@ -18,6 +18,7 @@ The desktop is a separate program. The kernel loads it as an ELF image into an a
 
 ## What does not work yet
 
+- **No legacy BIOS.** This release boots from UEFI firmware only. A machine that boots only in legacy/CSM mode has no path here: under a BIOS the kernel stops in its page-table self-check, because it validates the tables the firmware hands over before taking them on, and a BIOS does not leave the shape that check requires. The ISO carries no BIOS boot entry. `docs/adr/0002-uefi-only.md` records why, what relaxing the check would cost, and what it would take to support BIOS again.
 - **No TCP/IP.** The kernel has an ethernet driver that brings the card up, answers ARP, takes a DHCP lease and sends one ICMP echo when no lease arrives, and it starts when a NIC is present. `run.sh` passes `-nic none`, so a default boot has no network at all. There is no TCP, no UDP and no socket.
 - **One core, no scheduler preemption.** Threads exist; the frame loop is the only thing that runs them.
 - **No free.** The frame allocator hands out frames and does not take them back. Guard pages exist in `crates/memory` and are tested there; no stack the kernel creates uses one yet.
@@ -29,7 +30,7 @@ The desktop is a separate program. The kernel loads it as an ELF image into an a
 - `rustup` with the nightly toolchain and the `x86_64-unknown-none` target, pinned by `rust-toolchain.toml`; `rustup` installs the target for you.
 - `xorriso`, to pack the ISO.
 - Limine, the bootloader. It is vendored in `limine/`, so nothing is fetched at build time.
-- To run it: `qemu-system-x86_64` and OVMF (`ovmf` on Debian and Ubuntu) for a UEFI boot. `run.sh` finds the firmware where the common distributions put it; set `OVMF_DIR` to point somewhere else.
+- To run it: `qemu-system-x86_64` and OVMF (`ovmf` on Debian and Ubuntu) for a UEFI boot - the only kind of boot this release has. `run.sh` finds the firmware where the common distributions put it; set `OVMF_DIR` to point somewhere else.
 - To write the image on a stick: `mtools`, `dosfstools` and `util-linux` for `sfdisk`, which `tools/make-usb-image.sh` needs.
 
 Nothing outside the standard toolchain is downloaded: the tree has four libraries in it (`crates/abi`, `crates/elf`, `crates/memory`, `crates/ring`) and no crates.io dependencies.
@@ -41,6 +42,11 @@ To boot it on a real machine from a USB stick, see **[docs/boot-usb.md](docs/boo
     ./build.sh                 # builds the loader's test program, the kernel, build/kernel.iso
     ./run.sh                   # boots build/kernel.iso in QEMU
     ./tools/make-usb-image.sh  # builds build/lubb-usb.img, for a USB stick
+
+    ./tools/build-artifacts.sh ../ghimd build/artifacts
+                               # both artifacts from one build, with the proof
+                               # that they carry the same kernel and the same
+                               # build/program.elf
 
 `build.sh` needs `build/program.elf`, the program the kernel embeds and runs. The kernel embeds that one fixed path and does not know where it came from: **the program is a build output, not a source dependency.** With no such file in the tree, `build.sh` copies `prog/hello` there, which proves the loader and the boot path. To boot the real desktop, build it in ghimd and copy the result over:
 

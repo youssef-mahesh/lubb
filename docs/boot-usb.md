@@ -13,9 +13,10 @@ no USB driver. That is expected, not a crash.
 - A USB stick with nothing on it that you want to keep. Writing the image
   erases the whole stick, not just the space the image uses.
 - The image: `build/lubb-usb.img`, 64 MiB.
-- A machine that boots in UEFI mode. This image has no legacy-BIOS path: the
-  legacy path faults in the kernel's page-table self-check, so it was removed
-  rather than left to fail.
+- A machine that boots in UEFI mode. Legacy BIOS is not supported: this image
+  and the ISO carry no BIOS boot entry, and the legacy path faults in the
+  kernel's page-table self-check, so it was removed rather than left to fail.
+  `docs/adr/0002-uefi-only.md` is the record.
 
 ## Building the image
 

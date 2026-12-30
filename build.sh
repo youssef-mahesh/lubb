@@ -55,7 +55,7 @@ mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL" "$ISO_ROOT/kernel"
 cp limine.conf "$ISO_ROOT/"
-cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin "$ISO_ROOT/boot/"
+cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/"
 
 # The notices the licences require travel with the artifact, not only with the
 # repository that produced it: this ISO is what gets published, and an obligation
@@ -68,13 +68,17 @@ cp limine/LICENSE "$ISO_ROOT/LIMINE-LICENSE"
 cp assets/fonts/OFL.txt "$ISO_ROOT/OFL.txt"
 cp limine/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/"
 
+# One boot entry, and it is the EFI one. This ISO used to carry a BIOS entry as
+# well, and it was a claim the kernel could not keep: under a legacy BIOS the
+# kernel faults in its own page-table self-check, because it takes over the
+# tables the firmware left it and the ones a BIOS leaves do not have the shape
+# that check requires (see run.sh). Making that path work means building page
+# tables from scratch or relaxing the check - an architectural change, not a
+# flag. Until that is decided the ISO is UEFI-only, and it says so by not
+# advertising an entry it cannot honour.
 xorriso -as mkisofs \
-    -b boot/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
     --efi-boot boot/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
     --protective-msdos-label \
     "$ISO_ROOT" -o "$ISO"
-
-# Makes the same ISO bootable on a legacy BIOS as well. UEFI does not need it.
-./limine/limine bios-install "$ISO" > /dev/null
 
 echo "==> done: $ISO"

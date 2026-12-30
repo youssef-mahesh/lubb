@@ -27,7 +27,7 @@ not a `cargo add`.
 
 | what | where | licence | obligation | state |
 | --- | --- | --- | --- | --- |
-| Limine: `BOOTX64.EFI`, `limine`, `limine-bios.sys`, `limine-bios-cd.bin`, `limine-uefi-cd.bin` | `limine/` | BSD-2-Clause, "Copyright (C) 2019-2026 Mintsuki and contributors" | keep the copyright notice and disclaimer in source and binary redistribution | `limine/LICENSE` is present and untouched |
+| Limine: `BOOTX64.EFI`, `limine-uefi-cd.bin` (the ISO is UEFI-only; the BIOS files in `limine/` are not distributed) | `limine/` | BSD-2-Clause, "Copyright (C) 2019-2026 Mintsuki and contributors" | keep the copyright notice and disclaimer in source and binary redistribution | `limine/LICENSE` is present and untouched |
 | IBM Plex Sans / Mono, 5 `.ttf` | `assets/fonts/` | SIL OFL 1.1, "Copyright © 2017 IBM Corp. with Reserved Font Name Plex" | ship `OFL.txt`; do not sell the fonts alone; no reserved name on a modified font | `assets/fonts/OFL.txt` present; used by the fault screen and copied into the USB image as `PLEX.TTF` for the desktop |
 | Limine protocol structs, copied from `limine.h` v12 | `kernel/src/boot/mod.rs` (the comment at the top of the file says so) | BSD-2-Clause | the notice has to travel with the copied definitions, not only with the vendored binaries | `NOTICE` at the root quotes the copyright, the conditions and the disclaimer, and names the file |
 

@@ -98,7 +98,26 @@ mcopy -i "$ESP" build/startup.nsh ::/startup.nsh
 
 # Raw sectors outside the filesystem, for the block-device test: they are what a
 # read of the device itself is compared against, and no FAT32 code can reach them.
-python3 tools/make-raw-region.py --image "$IMAGE" --lba 130000 --sectors 8
+# The script refuses the sectors the GPT owns, so the backup table this image
+# ships with is the one the disk keeps: a firmware that finds no valid backup
+# header rewrites it on boot, and then the file under test is not the file in the
+# directory.
+python3 tools/make-raw-region.py --image "$IMAGE" --lba 130000 --sectors 8 \
+    --partition-start "$PART_START" --partition-sectors "$PART_SECTORS"
+
+# The partition table has to read back clean, and it has to read back clean
+# silently: sfdisk says so on stderr when the backup GPT does not match the
+# primary, which is exactly the damage a write to a reserved sector does.
+if ! sfdisk -d "$IMAGE" > /dev/null 2> build/sfdisk-readback.txt; then
+    echo "the partition table does not read back:" >&2
+    cat build/sfdisk-readback.txt >&2
+    exit 1
+fi
+if [ -s build/sfdisk-readback.txt ]; then
+    echo "the partition table is damaged after the raw sector step:" >&2
+    cat build/sfdisk-readback.txt >&2
+    exit 1
+fi
 
 # The files that must be there, listed from the image itself rather than from
 # what the script believes it did.
