@@ -38,6 +38,8 @@ pub const FILE_READ: u64 = 31;
 pub const FILE_CLOSE: u64 = 32;
 pub const FILE_LIST: u64 = 33;
 pub const FILE_SEEK: u64 = 34;
+pub const FILE_WRITE: u64 = 35;
+pub const FILE_CREATE: u64 = 36;
 /// Windows: a surface a program draws into, which the desktop composites.
 pub const WINDOW_CREATE: u64 = 40;
 pub const WINDOW_ATTACH: u64 = 41;
@@ -227,6 +229,12 @@ extern "C" {
     // a partial write to rax is what put a segment selector in a stack pointer.
     ".global syscall_entry\nsyscall_entry:\n
     swapgs\n
+    // The fourth argument of a call that has one arrives in r10, which is where
+    // the convention puts it because SYSCALL itself writes rcx and r11. It is
+    // taken out of r10 here, first thing, because the next instruction reuses
+    // r10 to hold the program's stack pointer - a call that carried its fourth
+    // argument past that point handed the kernel its own stack address instead,
+    // and a create wrote fifty bytes where the program asked for thirty-four.\n
     mov r8, r10\n
     mov r10, rsp\n
     mov rsp, qword ptr [rip + KERNEL_STACK_TOP]\n
@@ -273,7 +281,7 @@ extern "C" {
 
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
-    let _ = (d, e);
+    let _ = e;
     {
         // Said once per thread, measured rather than reasoned about: the
         // alignment the entry left the stack in before it called this.
@@ -294,6 +302,8 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         FILE_CLOSE => crate::files::close(a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
         FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
+        FILE_WRITE => file_write(a as i64, b as usize, c as usize),
+        FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
         WINDOW_CREATE => crate::windows::create(a),
         WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
         WINDOW_PRESENT => crate::windows::present(a as usize),
@@ -456,6 +466,32 @@ fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
     match user_range(pointer, len) {
         Some(bytes) => crate::files::read(descriptor, bytes),
         None => EINVAL,
+    }
+}
+
+fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
+    match user_range(pointer, len) {
+        Some(bytes) => crate::files::write(descriptor, bytes),
+        None => EINVAL,
+    }
+}
+
+/// Creates a file from the program's own memory: a name and the bytes to put in
+/// it, both in the caller's space. The name is copied out first so the two
+/// ranges are not held at once - one window, two pointers, and a checker that
+/// can only be trusted if it sees each range on its own.
+fn file_create(pointer: usize, len: usize, data: usize, data_len: usize) -> i64 {
+    if len == 0 || len > 32 {
+        return EINVAL;
+    }
+    let mut path = [0u8; 32];
+    match user_range(pointer, len) {
+        Some(bytes) => path[..len].copy_from_slice(bytes),
+        None => return EINVAL,
+    }
+    match user_range(data, data_len) {
+        Some(bytes) => crate::files::create(&path[..len], bytes),
+        None => return EINVAL,
     }
 }
 

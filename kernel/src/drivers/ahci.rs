@@ -409,6 +409,26 @@ pub fn mounted_base() -> u64 {
     unsafe { MOUNTED_BASE }
 }
 
+/// Writes one sector to the mounted volume.
+///
+/// The device write is the one the boot-time writer already proved (WRITE DMA
+/// EXT); this only gives the file layer a way to reach it, the mirror of
+/// `mounted_sector`.
+pub fn mounted_store(lba: u64, bytes: &[u8; 512]) -> bool {
+    // SAFETY: written once, in read_disk, before any program runs.
+    let command = match unsafe { MOUNTED } {
+        Some(command) => command,
+        None => return false,
+    };
+    for index in 0..512 {
+        // SAFETY: the data frame is a page the kernel owns.
+        unsafe {
+            core::ptr::write_volatile(crate::memory::direct(command.data + index), bytes[index]);
+        }
+    }
+    write_lba(&command, 6, lba)
+}
+
 /// One sector of the mounted volume, for the file layer above the filesystem.
 pub fn mounted_sector(lba: u64, out: &mut [u8; 512]) -> bool {
     // SAFETY: as above.

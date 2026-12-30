@@ -19,8 +19,21 @@ const MAX_OPEN: usize = 4;
 /// errno has seen these.
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
 pub const ENOSPC: i64 = -28;
+pub const EIO: i64 = -5;
+
+/// Turns the writer's own answer into the number a program already knows.
+fn errno(space: crate::fs::Space) -> i64 {
+    use crate::fs::Space;
+    match space {
+        Space::Full => ENOSPC,
+        Space::Exists => EEXIST,
+        Space::Invalid => EINVAL,
+        Space::Failed => EIO,
+    }
+}
 
 /// The volume the kernel mounted, as a block device for `fs` to read.
 struct Volume;
@@ -28,6 +41,10 @@ struct Volume;
 impl Blocks for Volume {
     fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool {
         crate::drivers::ahci::mounted_sector(lba, out)
+    }
+
+    fn store(&self, lba: u64, bytes: &[u8; 512]) -> bool {
+        crate::drivers::ahci::mounted_store(lba, bytes)
     }
 }
 
@@ -46,6 +63,11 @@ struct Open {
     size: u32,
     position: u32,
     open: bool,
+    /// A descriptor from `create` may be written; one from `open` may not. A
+    /// program that wants to write asks for a new file, because this interface
+    /// has no open flags and a read-only open that could write is a surprise
+    /// nobody wants.
+    writable: bool,
 }
 
 const CLOSED: Open = Open {
@@ -54,6 +76,7 @@ const CLOSED: Open = Open {
     size: 0,
     position: 0,
     open: false,
+    writable: false,
 };
 
 static mut OPEN: [Open; MAX_OPEN] = [CLOSED; MAX_OPEN];
@@ -139,6 +162,7 @@ pub fn open(path: &[u8]) -> i64 {
                 size: entry.size,
                 position: 0,
                 open: true,
+                writable: false,
             };
             return index as i64;
         }
@@ -206,6 +230,76 @@ pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
     }
     slot.position += done as u32;
     done as i64
+}
+
+/// Creates a file with `data` in it, and returns a descriptor for it.
+///
+/// The data goes down before the name does, in `fs`: a name that points at a
+/// cluster holding nothing yet is a file a reader can catch half made, and a
+/// cluster holding bytes nobody names is only a leak.
+pub fn create(path: &[u8], data: &[u8]) -> i64 {
+    let text = match core::str::from_utf8(path) {
+        Ok(text) => text,
+        Err(_) => return EINVAL,
+    };
+    let text = text.trim_end_matches(['\n', '\r', '\0']);
+    let name = match Fat32::<Volume>::name(text) {
+        Some(name) => name,
+        None => return EINVAL,
+    };
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return ENOENT,
+    };
+    let entry = match filesystem.create(name, data) {
+        Ok(entry) => entry,
+        Err(space) => return errno(space),
+    };
+    // SAFETY: one core, and this is the only writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    for (index, slot) in table.iter_mut().enumerate() {
+        if !slot.open {
+            *slot = Open {
+                name: entry.name,
+                cluster: entry.cluster,
+                size: entry.size,
+                position: entry.size,
+                open: true,
+                writable: true,
+            };
+            return index as i64;
+        }
+    }
+    ENOSPC
+}
+
+/// Writes at the descriptor's position and moves it. Returns the bytes written,
+/// or a negative error. The whole call lands or none of it does: a write that
+/// would run the volume out of space is refused before anything is written, so
+/// a caller that hears ENOSPC has a file exactly as it was.
+pub fn write(descriptor: i64, data: &[u8]) -> i64 {
+    // SAFETY: one core, and this is the only writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    let slot = match table.get_mut(descriptor as usize) {
+        Some(slot) if slot.open => slot,
+        _ => return EBADF,
+    };
+    if !slot.writable {
+        return EBADF;
+    }
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return ENOENT,
+    };
+    match filesystem.write_at(slot.name, slot.cluster, slot.size, slot.position, data) {
+        Ok((cluster, size)) => {
+            slot.cluster = cluster;
+            slot.size = size;
+            slot.position = size;
+            data.len() as i64
+        }
+        Err(space) => errno(space),
+    }
 }
 
 /// Gives up a descriptor. A close on one that was never open is an error, not a

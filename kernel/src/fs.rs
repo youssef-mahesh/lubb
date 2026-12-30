@@ -1,6 +1,6 @@
 //! A filesystem the rest of the kernel can use.
 //!
-//! Read only, FAT32, one directory deep, short names. That is deliberately
+//! FAT32, one directory deep, short names, read and write. That is deliberately
 //! narrow: it is the smallest thing that lets a program ask for a file by name
 //! and get its bytes, and it is built over a `Blocks` trait so the same code
 //! runs against a real disk and against an image file in a test.
@@ -15,6 +15,12 @@
 /// Anything that can produce one 512-byte sector.
 pub trait Blocks {
     fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool;
+
+    /// Writes one sector. A device that cannot write says so here rather than
+    /// pretending: the default is the honest answer for a read-only source.
+    fn store(&self, _lba: u64, _bytes: &[u8; 512]) -> bool {
+        false
+    }
 
     /// Several sectors in one go, for the passes that walk a whole table. A
     /// device that can do more than one sector a command should say so here:
@@ -46,6 +52,24 @@ const ENTRY_ATTRIBUTE: usize = 11;
 /// disks made by different tools use different members of the range.
 const END_OF_CHAIN: u32 = 0x0fff_fff8;
 const BAD_CLUSTER: u32 = 0x0fff_fff7;
+
+/// The most clusters one call may grow a file by, so a single write either
+/// lands whole or not at all.
+const MAX_GROW: u32 = 64;
+
+/// Why a write or a create did not happen. The layer above turns these into the
+/// errno values a program already knows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Space {
+    /// The volume has no free cluster for what was asked.
+    Full,
+    /// The name is already on the volume.
+    Exists,
+    /// The request itself is not one this writer makes.
+    Invalid,
+    /// The disk refused a sector.
+    Failed,
+}
 
 fn word(bytes: &[u8; 512], at: usize) -> u32 {
     bytes[at] as u32 | ((bytes[at + 1] as u32) << 8)
@@ -88,6 +112,7 @@ pub struct Fat32<B: Blocks> {
     fats: u32,
     fat_sectors: u32,
     clusters: u32,
+    root: u32,
 }
 
 impl<B: Blocks> Fat32<B> {
@@ -138,7 +163,14 @@ impl<B: Blocks> Fat32<B> {
             fats,
             fat_sectors,
             clusters,
+            root: dword(&boot, 44),
         })
+    }
+
+    /// The volume's root directory cluster, which is where every name lives:
+    /// one directory deep means the root is the whole namespace.
+    pub fn root_cluster(&self) -> u32 {
+        self.root
     }
 
     pub fn cluster_count(&self) -> u32 {
@@ -394,6 +426,311 @@ impl<B: Blocks> Fat32<B> {
         }
         self.clusters.saturating_sub(used)
     }
+    /// One entry of the FAT, set in every copy of the table.
+    ///
+    /// Both copies are written because a checker or a repair tool may read
+    /// either one, and a volume whose copies disagree is a volume that will be
+    /// "repaired" into losing a file.
+    fn fat_set(&self, cluster: u32, value: u32) -> bool {
+        let per_sector = SECTOR as u32 / 4;
+        let sector_index = cluster / per_sector;
+        let within = (cluster % per_sector) as usize * 4;
+        if sector_index >= self.fat_sectors {
+            return false;
+        }
+        for copy in 0..self.fats {
+            let lba = self.base
+                + self.reserved as u64
+                + (copy * self.fat_sectors) as u64
+                + sector_index as u64;
+            let mut sector = [0u8; SECTOR];
+            if !self.blocks.sector(lba, &mut sector) {
+                return false;
+            }
+            sector[within..within + 4].copy_from_slice(&value.to_le_bytes());
+            if !self.blocks.store(lba, &sector) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The first free cluster at or after `from`, and the table sector it was
+    /// found in as a hint for the next call. Scanning from the hint rather than
+    /// from the start is what keeps a run of small writes from costing a walk of
+    /// the whole table each time.
+    fn free_cluster(&self, from: u32) -> Option<u32> {
+        let per_sector = SECTOR as u32 / 4;
+        let mut sector = [0u8; SECTOR];
+        let mut index = from / per_sector;
+        while index < self.fat_sectors {
+            let lba = self.base + self.reserved as u64 + index as u64;
+            if !self.blocks.sector(lba, &mut sector) {
+                return None;
+            }
+            for entry in 0..per_sector as usize {
+                let cluster = index * per_sector + entry as u32;
+                if cluster < 2 || cluster >= self.clusters + 2 {
+                    continue;
+                }
+                let at = entry * 4;
+                if sector[at] == 0 && sector[at + 1] == 0 && sector[at + 2] == 0 && sector[at + 3] == 0
+                {
+                    return Some(cluster);
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// The cluster a position falls in, walking the chain from its start.
+    fn cluster_at(&self, first: u32, offset: u32) -> Option<u32> {
+        let mut cluster = first;
+        let mut skip = offset / self.cluster_bytes();
+        while skip > 0 {
+            cluster = self.next_cluster(cluster)?;
+            skip -= 1;
+        }
+        Some(cluster)
+    }
+
+    /// Writes `data` into one cluster, at `within`, zero-filling the rest of
+    /// every sector it touches. A cluster that held an old file must not hand
+    /// its tail to the new one: a file whose last sector carries somebody
+    /// else's bytes is how a filesystem leaks what it deleted.
+    fn write_cluster(&self, cluster: u32, within: usize, data: &[u8]) -> bool {
+        let first = match self.cluster_sector(cluster) {
+            Some(lba) => lba,
+            None => return false,
+        };
+        let mut sector = [0u8; SECTOR];
+        let mut done = 0usize;
+        let mut offset = within;
+        while done < data.len() {
+            let index = (offset / SECTOR) as u64;
+            let inside = offset % SECTOR;
+            // A sector written whole needs no read; a partial one keeps the
+            // bytes before the write.
+            if inside != 0 || data.len() - done < SECTOR {
+                if !self.blocks.sector(first + index, &mut sector) {
+                    return false;
+                }
+            }
+            let take = (SECTOR - inside).min(data.len() - done);
+            sector[inside..inside + take].copy_from_slice(&data[done..done + take]);
+            if !self.blocks.store(first + index, &sector) {
+                return false;
+            }
+            done += take;
+            offset += take;
+        }
+        true
+    }
+
+    /// Grows a file's chain so it covers `end` bytes, writing `data` at
+    /// `position` first and linking each new cluster only after the bytes it
+    /// holds are on the disk.
+    ///
+    /// The order is the one the boot-time writer proved and this keeps: data,
+    /// then the chain, then the name's size. A power cut between any two leaves
+    /// either a lost cluster or a file whose size has not yet grown - never a
+    /// name that points at a cluster holding somebody else's bytes.
+    pub fn write_at(
+        &self,
+        name: [u8; 11],
+        cluster: u32,
+        size: u32,
+        position: u32,
+        data: &[u8],
+    ) -> Result<(u32, u32), Space> {
+        let cluster_bytes = self.cluster_bytes();
+        let end = position as u64 + data.len() as u64;
+        if end > u32::MAX as u64 {
+            return Err(Space::Invalid);
+        }
+        let end = end as u32;
+        let needed = if end == 0 { 0 } else { (end + cluster_bytes - 1) / cluster_bytes };
+        let have = if size == 0 { 0 } else { (size + cluster_bytes - 1) / cluster_bytes };
+        let grow = needed.saturating_sub(have);
+        if grow > MAX_GROW {
+            // A single call either lands whole or not at all; a caller with more
+            // to write calls again.
+            return Err(Space::Invalid);
+        }
+        if grow > 0 && grow > self.free_clusters() {
+            return Err(Space::Full);
+        }
+
+        let mut first = cluster;
+        let mut last = cluster;
+        if have > 0 {
+            last = match self.cluster_at(cluster, (have - 1) * cluster_bytes) {
+                Some(cluster) => cluster,
+                None => return Err(Space::Failed),
+            };
+        }
+
+        // The bytes, into the clusters that will hold them.
+        let mut done = 0usize;
+        let mut at = position;
+        while done < data.len() {
+            let index = at / cluster_bytes;
+            let within = (at % cluster_bytes) as usize;
+            let take = (cluster_bytes as usize - within).min(data.len() - done);
+            let target = if index < have {
+                match self.cluster_at(cluster, index * cluster_bytes) {
+                    Some(cluster) => cluster,
+                    None => return Err(Space::Failed),
+                }
+            } else {
+                let fresh = match self.free_cluster(last.saturating_sub(1)) {
+                    Some(fresh) => fresh,
+                    None => return Err(Space::Full),
+                };
+                // Marked used at once so the next cluster in this same call does
+                // not pick it again; the chain that reaches it is written below,
+                // after the data it holds.
+                if !self.fat_set(fresh, END_OF_CHAIN) {
+                    return Err(Space::Failed);
+                }
+                if have > 0 || first >= 2 {
+                    if !self.fat_set(last, fresh) {
+                        return Err(Space::Failed);
+                    }
+                } else {
+                    first = fresh;
+                }
+                last = fresh;
+                fresh
+            };
+            if !self.write_cluster(target, within, &data[done..done + take]) {
+                return Err(Space::Failed);
+            }
+            done += take;
+            at += take as u32;
+        }
+        let new_size = size.max(end);
+        if !self.entry_write(name, first, new_size) {
+            return Err(Space::Failed);
+        }
+        let _ = self.fsinfo_set(self.free_clusters());
+        Ok((first, new_size))
+    }
+
+    /// Creates an empty file, or one with `data` already in it. A name that is
+    /// already on the volume is refused: replacing a file is a different
+    /// operation with a different answer, and a program that meant to create
+    /// should hear that the name was taken.
+    pub fn create(&self, name: [u8; 11], data: &[u8]) -> Result<Entry, Space> {
+        if self.find(&name).is_some() {
+            return Err(Space::Exists);
+        }
+        if data.len() > MAX_GROW as usize * self.cluster_bytes() as usize {
+            return Err(Space::Invalid);
+        }
+        if data.is_empty() {
+            let entry = Entry {
+                name,
+                attributes: 0x20,
+                cluster: 0,
+                size: 0,
+            };
+            if !self.entry_write(name, 0, 0) {
+                return Err(Space::Failed);
+            }
+            return Ok(entry);
+        }
+        let (cluster, size) = self.write_at(name, 0, 0, 0, data)?;
+        Ok(Entry {
+            name,
+            attributes: 0x20,
+            cluster,
+            size,
+        })
+    }
+
+    /// Writes a name into the root directory, or updates the one already there:
+    /// the cluster and the size. Returns false when the directory is full or a
+    /// sector would not read or write.
+    fn entry_write(&self, name: [u8; 11], cluster: u32, size: u32) -> bool {
+        let mut sector = [0u8; SECTOR];
+        let mut free_slot: Option<(u64, usize)> = None;
+        let mut at_cluster = self.root;
+        loop {
+            let first = match self.cluster_sector(at_cluster) {
+                Some(lba) => lba,
+                None => return false,
+            };
+            for index in 0..self.sectors_per_cluster as u64 {
+                let lba = first + index;
+                if !self.blocks.sector(lba, &mut sector) {
+                    return false;
+                }
+                for slot in 0..SECTOR / 32 {
+                    let base = slot * 32;
+                    if sector[base] == 0x00 || sector[base] == 0xe5 {
+                        if free_slot.is_none() {
+                            free_slot = Some((lba, base));
+                        }
+                        continue;
+                    }
+                    if sector[base..base + 11] == name {
+                        sector[base + ENTRY_HIGH] = ((cluster >> 16) & 0xffff) as u8;
+                        sector[base + ENTRY_HIGH + 1] = ((cluster >> 24) & 0xffff) as u8;
+                        sector[base + ENTRY_LOW] = (cluster & 0xffff) as u8;
+                        sector[base + ENTRY_LOW + 1] = ((cluster >> 8) & 0xffff) as u8;
+                        sector[base + ENTRY_SIZE..base + ENTRY_SIZE + 4]
+                            .copy_from_slice(&size.to_le_bytes());
+                        return self.blocks.store(lba, &sector);
+                    }
+                }
+            }
+            match self.next_cluster(at_cluster) {
+                Some(next) => at_cluster = next,
+                None => break,
+            }
+        }
+        let (lba, base) = match free_slot {
+            Some(slot) => slot,
+            None => return false,
+        };
+        if !self.blocks.sector(lba, &mut sector) {
+            return false;
+        }
+        for byte in sector[base..base + 32].iter_mut() {
+            *byte = 0;
+        }
+        sector[base..base + 11].copy_from_slice(&name);
+        sector[base + ENTRY_ATTRIBUTE] = 0x20;
+        sector[base + ENTRY_HIGH] = ((cluster >> 16) & 0xffff) as u8;
+        sector[base + ENTRY_HIGH + 1] = ((cluster >> 24) & 0xffff) as u8;
+        sector[base + ENTRY_LOW] = (cluster & 0xffff) as u8;
+        sector[base + ENTRY_LOW + 1] = ((cluster >> 8) & 0xffff) as u8;
+        sector[base + ENTRY_SIZE..base + ENTRY_SIZE + 4].copy_from_slice(&size.to_le_bytes());
+        self.blocks.store(lba, &sector)
+    }
+
+    /// The FSInfo sector's cached free count, brought in line with the table.
+    /// It is a hint: written after the change, never believed before it.
+    fn fsinfo_set(&self, free: u32) -> bool {
+        let mut boot = [0u8; SECTOR];
+        if !self.blocks.sector(self.base, &mut boot) {
+            return false;
+        }
+        let info = word(&boot, 48) as u64;
+        if info == 0 {
+            return false;
+        }
+        let lba = self.base + info;
+        let mut sector = [0u8; SECTOR];
+        if !self.blocks.sector(lba, &mut sector) {
+            return false;
+        }
+        sector[488..492].copy_from_slice(&free.to_le_bytes());
+        self.blocks.store(lba, &sector)
+    }
+
 }
 
 fn read_entry(sector: &[u8; 512], base: usize) -> Entry {

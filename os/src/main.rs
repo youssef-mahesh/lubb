@@ -62,6 +62,30 @@ fn print_slot(pointer: u64, len_slot: u64, code: &mut [u8; 4096], at: &mut usize
 }
 
 /// A syscall whose first argument comes from a word in memory.
+/// A call with four arguments: the two a program's `create` needs, a name and
+/// the bytes to put in it, both in the caller's own memory.
+fn syscall_call4(
+    number: u32,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    slot: u64,
+    code: &mut [u8; 4096],
+    at: &mut usize,
+) {
+    emit(&[0x48, 0xC7, 0xC0], &number.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBF], &a.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBE], &b.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBA], &c.to_le_bytes(), code, at);
+    // The fourth argument travels in r10, which is where Linux puts it for the
+    // same reason: the SYSCALL instruction itself writes rcx and r11, so rcx
+    // cannot carry an argument across the gate.
+    emit(&[0x49, 0xBA], &d.to_le_bytes(), code, at);
+    emit(&[0x0F, 0x05], &[], code, at);
+    emit(&[0x48, 0xA3], &slot.to_le_bytes(), code, at);
+}
+
 fn call_with_slot(number: u32, slot: u64, second: u64, third: u64, out: u64, code: &mut [u8; 4096], at: &mut usize) {
     // movabs rax, slot; mov rdi, [rax]
     emit(&[0x48, 0xB8], &slot.to_le_bytes(), code, at);
@@ -342,6 +366,18 @@ fn file_program() {
     let user_stack = 0x0000_0080_0010_0000usize;
     let data_page = 0x0000_0080_0000_2000u64;
     let name = b"LIMINE~1.CON";
+    // A name and a line for the writer to put on the volume, and a length for
+    // the refusal: larger than any volume this system will be handed, so the
+    // answer cannot depend on how much happens to be free.
+    let written_name = b"NOTE.TXT";
+    let written_text = b"lubb wrote this through a syscall\n";
+    // A page of bytes, which is what the program has mapped to write from. On a
+    // volume with room it lands; on one with less free space than that, the
+    // writer must refuse it whole.
+    // 3 KiB, not a page: the bytes come from the program's data page, and a
+    // range that ran past it would be refused by the pointer check instead of
+    // reaching the writer.
+    let page = 3072usize;
     kernel::files::describe(name);
     let mut code = [0u8; 4096];
     let mut at = 0usize;
@@ -358,6 +394,38 @@ fn file_program() {
     call_with_slot(32, data_page + 0x40, 0, 0, data_page + 0x60, &mut code, &mut at);
     syscall_call(33, data_page + 0x300, 200, data_page + 0x68, &mut code, &mut at);
     print_slot(data_page + 0x300, data_page + 0x68, &mut code, &mut at);
+    // The writer, through the same interface a browser would use: create a file
+    // with bytes in it, open it again by name, read it back and print it, then
+    // the two refusals - a name that is already taken, and a write that would
+    // run the volume out of space.
+    syscall_call4(
+        36,
+        data_page + 0x180,
+        written_name.len() as u64,
+        data_page + 0x1A0,
+        written_text.len() as u64,
+        data_page + 0x80,
+        &mut code,
+        &mut at,
+    );
+    syscall_call(30, data_page + 0x180, written_name.len() as u64, data_page + 0x88, &mut code, &mut at);
+    call_with_slot(31, data_page + 0x88, data_page + 0x400, 64, data_page + 0x90, &mut code, &mut at);
+    print_slot(data_page + 0x400, data_page + 0x90, &mut code, &mut at);
+    call_with_slot(32, data_page + 0x88, 0, 0, data_page + 0x98, &mut code, &mut at);
+    // The same name again: the writer must refuse it rather than replace it.
+    syscall_call4(
+        36,
+        data_page + 0x180,
+        written_name.len() as u64,
+        data_page + 0x1A0,
+        written_text.len() as u64,
+        data_page + 0xA0,
+        &mut code,
+        &mut at,
+    );
+    // A write of more bytes than the volume has free: refused whole, before a
+    // byte is written, so the file is exactly as it was.
+    call_with_slot(35, data_page + 0x80, data_page + 0x400, page as u64, data_page + 0xB0, &mut code, &mut at);
     syscall_call(0, 0, 0, data_page + 0x70, &mut code, &mut at);
     emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
 
@@ -372,6 +440,12 @@ fn file_program() {
         let base = kernel::memory::direct(data_frame);
         for (index, byte) in name.iter().enumerate() {
             base.add(0x100 + index).write_volatile(*byte);
+        }
+        for (index, byte) in written_name.iter().enumerate() {
+            base.add(0x180 + index).write_volatile(*byte);
+        }
+        for (index, byte) in written_text.iter().enumerate() {
+            base.add(0x1A0 + index).write_volatile(*byte);
         }
     }
     let space = kernel::memory::build_kernel_space().expect("a space for the file program");
@@ -392,7 +466,7 @@ fn file_program() {
     unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
     kernel::memory::restore_root();
     boot::debug_print("file program: back in the kernel\n");
-    let results = kernel::memory::read_frame(data_frame, 0x40, 0x38);
+    let results = kernel::memory::read_frame(data_frame, 0x40, 0x78);
     let labels = [
         "file: open returned ",
         "file: read returned ",
@@ -401,6 +475,14 @@ fn file_program() {
         "file: close returned ",
         "file: list returned ",
         "file: exit ",
+        "file: reserved ",
+        "file: create returned ",
+        "file: open of the new name returned ",
+        "file: read back returned ",
+        "file: close of the new name returned ",
+        "file: create of a taken name returned ",
+        "file: reserved ",
+        "file: write of a page returned ",
     ];
     for (slot, chunk) in results.chunks(8).enumerate() {
         let mut value = 0u64;
