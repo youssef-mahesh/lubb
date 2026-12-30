@@ -337,6 +337,31 @@ fn read_lba(command: &Command, slot: usize, lba: u64) -> bool {
     run(command, slot, &fis)
 }
 
+/// Writes one sector from the command's data frame to an LBA.
+///
+/// The same FIS as the read, with the command byte 0x35 instead of 0x25: WRITE
+/// DMA EXT. The data is flushed before the command is issued, because the
+/// device reads the frame and the CPU's cache is not the device's memory.
+fn write_lba(command: &Command, slot: usize, lba: u64) -> bool {
+    let mut fis = [0u8; 20];
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = 0x35;
+    fis[3] = 0;
+    fis[4] = (lba & 0xff) as u8;
+    fis[5] = ((lba >> 8) & 0xff) as u8;
+    fis[6] = ((lba >> 16) & 0xff) as u8;
+    fis[7] = 0x40;
+    fis[8] = ((lba >> 24) & 0xff) as u8;
+    fis[9] = ((lba >> 32) & 0xff) as u8;
+    fis[10] = ((lba >> 40) & 0xff) as u8;
+    fis[11] = 0;
+    fis[12] = 1;
+    fis[13] = 0;
+    crate::memory::flush_lines(command.data, 512);
+    run(command, slot, &fis)
+}
+
 /// Identifies the device on a port and prints its model, then reads sector zero
 /// and prints what came back.
 pub fn read_disk(window: usize, index: usize) {
@@ -648,6 +673,64 @@ pub fn read_disk(window: usize, index: usize) {
         }
     } else {
         line(b"fat: DEFECT, the root directory did not come back\n");
+    }
+
+    // The write test, behind the deep-check feature because a boot should not
+    // write to a disk it was not asked to write to. The sector is past the end
+    // of the partition the filesystem lives in - the partition ends at 129023
+    // and this is 130000 - so nothing that reads the filesystem can see it, and
+    // the pattern carries its own LBA so a sector written somewhere else says
+    // so.
+    #[cfg(feature = "deep-check")]
+    {
+        const SCRATCH: u64 = 130_000;
+        // SAFETY: the data frame is a frame the kernel owns.
+        unsafe {
+            let frame = crate::memory::direct(data);
+            for offset in 0..512 {
+                core::ptr::write_volatile(frame.add(offset), 0x5au8);
+            }
+            for byte in 0..8 {
+                core::ptr::write_volatile(frame.add(byte), (SCRATCH >> (byte * 8)) as u8);
+            }
+        }
+        let wrote = write_lba(&command, 5, SCRATCH);
+        // The read fills the same frame, so the comparison is against what the
+        // device gave back rather than what we meant to write.
+        let read = read_lba(&command, 5, SCRATCH);
+        let mut identical = true;
+        let mut first_difference = 0usize;
+        // SAFETY: the frame is the kernel's own.
+        unsafe {
+            let frame = crate::memory::direct(data);
+            for offset in 0..512 {
+                let byte = core::ptr::read_volatile(frame.add(offset));
+                let expected = if offset < 8 {
+                    (SCRATCH >> (offset * 8)) as u8
+                } else {
+                    0x5a
+                };
+                if byte != expected {
+                    identical = false;
+                    first_difference = offset;
+                }
+            }
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("storage: wrote 512 bytes at lba ")
+            .push_u64(SCRATCH)
+            .push_str(if !wrote { ", the write command FAILED" } else if !read {
+                ", the read back FAILED"
+            } else if identical {
+                ", read them back, identical"
+            } else {
+                ", read them back, DIFFERENT"
+            });
+        if wrote && read && !identical {
+            text.push_str(" at byte ").push_u64(first_difference as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
     }
 
     // What the desktop shows about storage, published rather than printed: the
