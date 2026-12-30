@@ -300,6 +300,23 @@ impl<B: Blocks> Fat32<B> {
         (true, u32::MAX)
     }
 
+
+    /// Read a file on behalf of a user.
+    ///
+    /// FAT32 has no field for an owner: the directory entry is a name, a size
+    /// and a date, and nothing about who may read it. So the rule here is the
+    /// only one this filesystem can carry - every file on the volume belongs to
+    /// the user the system booted as, uid zero, and another user is refused.
+    /// That is a real refusal and a thin one, and it is thin because the format
+    /// is: a permission model that survives a second filesystem needs a
+    /// filesystem that can store an owner.
+    pub fn read_as(&self, uid: u32, entry: &Entry, out: &mut [u8]) -> Option<usize> {
+        if uid != 0 {
+            return None;
+        }
+        self.read(entry, out)
+    }
+
     /// A path as an 8.3 entry name: "LUBB.TXT" becomes "LUBB    TXT".
     pub fn name(path: &str) -> Option<[u8; 11]> {
         let bytes = path.as_bytes();

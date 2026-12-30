@@ -694,8 +694,33 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // The same right, offered to a thread in another process, is refused by
         // name: a handle that crossed without a message would have to be found
         // in the receiver's table by guessing, and there is no message yet.
+        // An object owned by uid zero, put into the other process's table by
+        // the kernel alone, before that process exists to use it. The handle is
+        // real in both tables and the object is real; what the second process
+        // does not have is the right to it. This is the ownership rule with a
+        // handle in hand, which is the only way to tell it apart from a handle
+        // that simply is not there.
+        let (owned_frame, _) = kernel::syscall::kernel_stack_range();
+        let owned = system
+            .create_object(&[owned_frame as u64], abi::memory::Access::ReadOnly)
+            .expect("an object to refuse");
         let stranger = system.sched.spawn(ipc_stranger, address).expect("a slot for the stranger");
-        system.ipc.new_process(stranger).expect("a second process");
+        // The second process is a different user, which is what makes ownership
+        // a thing that can be checked rather than a number nobody compares.
+        system
+            .ipc
+            .new_process(stranger, 1)
+            .expect("a second process");
+        // The handle, in the other user's table, put there by the kernel.
+        let boot_thread = system.sched.current();
+        match system.ipc.alias_into(boot_thread, stranger, owned) {
+            Ok(handle) => unsafe { FORBIDDEN = handle },
+            Err(error) => kernel::memory::print_line(
+                "users: DEFECT, the handle could not be placed ",
+                error_code(error),
+                "",
+            ),
+        }
         match system.grant(endpoint, stranger) {
             Ok(_) => boot::debug_print("ipc: DEFECT, a handle crossed into another process\n"),
             Err(error) => kernel::memory::print_line(
@@ -1126,8 +1151,17 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     use abi::thread::Threads;
     let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
     let me = system.sched.current();
+    // The one handle in this table is the one the kernel put there to prove the
+    // ownership rule: a handle that crossed without a message, so that the
+    // refusal that follows is about the right and not about the number.
     match system.ipc.first_handle(me) {
         None => boot::debug_print("stranger: its own table is empty, as it should be\n"),
+        // SAFETY: written by the boot thread before this one could run.
+        Some(handle) if handle == unsafe { FORBIDDEN } => kernel::memory::print_line(
+            "stranger: it holds only the handle the kernel placed: ",
+            handle as usize,
+            "",
+        ),
         Some(handle) => kernel::memory::print_line(
             "stranger: DEFECT, it holds a handle it was never given: ",
             handle as usize,
@@ -1161,7 +1195,21 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     if mapped_any {
         boot::debug_print("stranger: DEFECT, it mapped a frame it does not hold\n");
     } else {
-        boot::debug_print("stranger: no handle maps, its table is empty\n");
+        boot::debug_print("stranger: no handle of its own maps, only the placed one\n");
+    }
+    // The handle another user owns, which is in this process's table: the
+    // number resolves, the object exists, and the right is not here.
+    // SAFETY: written by the boot thread before this one could run.
+    let forbidden = unsafe { FORBIDDEN };
+    if forbidden != u32::MAX {
+        match system.map_object(forbidden, 0) {
+            Ok(_) => boot::debug_print("stranger: DEFECT, it mapped another user's object\n"),
+            Err(error) => kernel::memory::print_line(
+                "stranger: another user's object, refused ",
+                error_code(error),
+                "",
+            ),
+        }
     }
     // Its own address space is empty too, so the screen's address names nothing
     // in it even when the address is the right one.
@@ -1177,6 +1225,10 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
 /// The framebuffer's address, written once before the threads that ask about
 /// it can run.
 static mut SCREEN_BASE: usize = 0;
+
+/// The handle the kernel placed in the second process's table, naming an object
+/// that process does not own.
+static mut FORBIDDEN: u32 = u32::MAX;
 
 /// The display's real format, packed as the counters page carries it: a
 /// program that hand-builds a format from memory is a program that draws red
@@ -1322,5 +1374,6 @@ fn error_code(error: abi::ipc::IpcError) -> usize {
         abi::ipc::IpcError::NoRoom => 5,
         abi::ipc::IpcError::CrossProcess => 6,
         abi::ipc::IpcError::WrongType => 7,
+        abi::ipc::IpcError::NotPermitted => 8,
     }
 }

@@ -115,6 +115,9 @@ pub enum IpcError {
     /// The handle names an object of the wrong kind: a memory object handed to
     /// a call, or an endpoint handed to a map.
     WrongType,
+    /// The handle names an object this process does not own. The handle is
+    /// real and the object is real; the right to use it is not there.
+    NotPermitted,
 }
 
 /// The kernel's side of the ABI for endpoints. The syscall layer calls this.

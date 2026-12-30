@@ -34,6 +34,9 @@ const MAX_PROCESSES: usize = 4;
 struct Endpoint {
     server: usize,
     waiting: bool,
+    /// The uid of the process that made it. A handle is a right, and a right
+    /// belongs to somebody.
+    owner: u32,
 }
 
 struct Call {
@@ -50,13 +53,26 @@ struct Call {
 /// What a handle can name. The table does not care which; the kernel does.
 enum Object {
     Endpoint(Endpoint),
-    Memory { object: MemoryObject, access: Access },
+    Memory { object: MemoryObject, access: Access, owner: u32 },
+}
+
+impl Object {
+    fn owner(&self) -> u32 {
+        match self {
+            Object::Endpoint(endpoint) => endpoint.owner,
+            Object::Memory { owner, .. } => *owner,
+        }
+    }
 }
 
 /// What a process holds. A process is one handle table until there are address
 /// spaces to put in it.
 #[derive(Clone, Copy)]
 struct Process {
+    /// Who this process acts for. One user on this machine, uid zero, and a
+    /// second process that is not that user: a permission with only one user is
+    /// a rule nobody can break, which is a rule nobody can prove.
+    uid: u32,
     handles: HandleTable,
     /// What this process can name by address. The mechanism is the ABI's; this
     /// is the kernel keeping one per process, which is what the page tables
@@ -83,6 +99,7 @@ impl Ipc {
     pub const fn new() -> Ipc {
         let mut processes = [None; MAX_PROCESSES];
         processes[0] = Some(Process {
+            uid: 0,
             handles: HandleTable::new(),
             space: AddressSpace::new(0),
         });
@@ -92,6 +109,11 @@ impl Ipc {
             processes,
             thread_process: [0; MAX_THREADS],
         }
+    }
+
+    /// Who a thread acts for.
+    fn uid_of(&self, thread: usize) -> Option<u32> {
+        self.process_of(thread).map(|process| process.uid)
     }
 
     /// The process a thread acts for.
@@ -111,13 +133,16 @@ impl Ipc {
             .process_of(thread)
             .and_then(|process| process.handles.resolve(handle))
             .ok_or(IpcError::BadHandle)?;
-        if self
-            .objects
-            .get(index)
-            .map(|object| object.is_none())
-            .unwrap_or(true)
-        {
-            return Err(IpcError::BadHandle);
+        let object = match self.objects.get(index).and_then(|object| object.as_ref()) {
+            Some(object) => object,
+            None => return Err(IpcError::BadHandle),
+        };
+        // The one place a handle is resolved, so the one place ownership is
+        // checked. A check in each operation is a check somebody forgets in the
+        // operation they add next.
+        let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
+        if object.owner() != uid {
+            return Err(IpcError::NotPermitted);
         }
         Ok(index)
     }
@@ -158,7 +183,7 @@ impl Ipc {
     /// with it, so this is a second handle table and nothing else: it exists so
     /// that a handle which would have to cross a process boundary can be
     /// refused by something that has actually tried it.
-    pub fn new_process(&mut self, thread: usize) -> Result<usize, IpcError> {
+    pub fn new_process(&mut self, thread: usize, uid: u32) -> Result<usize, IpcError> {
         if thread >= MAX_THREADS {
             return Err(IpcError::BadHandle);
         }
@@ -166,6 +191,7 @@ impl Ipc {
             .find(|process| self.processes[*process].is_none())
             .ok_or(IpcError::NoRoom)?;
         self.processes[process] = Some(Process {
+            uid,
             handles: HandleTable::new(),
             space: AddressSpace::new(process),
         });
@@ -174,6 +200,19 @@ impl Ipc {
     }
 
     /// A free object slot, and the handle that names it in `holder`'s process.
+    /// Puts an object a thread already holds into another thread's process,
+    /// with no message. A program has no way to do this; the kernel test uses it
+    /// to hand a process a handle it has no right to, so that the refusal at
+    /// resolve is a refusal of ownership rather than of a missing number.
+    pub fn alias_into(&mut self, from: usize, to: usize, handle: Handle) -> Result<Handle, IpcError> {
+        let index = self.resolve(from, handle)?;
+        self.process_of_mut(to)
+            .ok_or(IpcError::BadHandle)?
+            .handles
+            .insert(index)
+            .ok_or(IpcError::NoRoom)
+    }
+
     fn install(&mut self, holder: usize, object: Object) -> Result<Handle, IpcError> {
         let index = (0..MAX_OBJECTS)
             .find(|index| self.objects[*index].is_none())
@@ -192,11 +231,13 @@ impl Ipc {
         if server >= MAX_THREADS {
             return Err(IpcError::NoRoom);
         }
+        let owner = self.uid_of(creator).unwrap_or(0);
         self.install(
             creator,
             Object::Endpoint(Endpoint {
                 server,
                 waiting: false,
+                owner,
             }),
         )
     }
@@ -213,7 +254,8 @@ impl Ipc {
                 return Err(IpcError::NoRoom);
             }
         }
-        self.install(creator, Object::Memory { object, access })
+        let owner = self.uid_of(creator).unwrap_or(0);
+        self.install(creator, Object::Memory { object, access, owner })
     }
 }
 
@@ -438,7 +480,7 @@ impl Memory for System {
         // would have to unpick.
         let _ = space;
         let (base, access) = match self.ipc.objects[index] {
-            Some(Object::Memory { object, access }) => object
+            Some(Object::Memory { object, access, .. }) => object
                 .frames()
                 .first()
                 .map(|frame| (*frame as usize, access))

@@ -1916,6 +1916,14 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                                     // show what the disk says without any file
                                     // API of its own yet.
                                     crate::machine::set_file(&contents[..length]);
+                                    // The same read on behalf of a user who is
+                                    // not the one the system booted as: refused,
+                                    // and printed, because a rule nobody has
+                                    // tried to break is a rule nobody knows.
+                                    match filesystem.read_as(1, &entry, &mut contents) {
+                                        Some(_) => line(b"file: DEFECT, another user read it\n"),
+                                        None => line(b"file: read as another user, refused\n"),
+                                    }
                                 }
                                 None => line(b"fs: DEFECT, the file could not be read\n"),
                             }

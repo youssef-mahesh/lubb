@@ -15,6 +15,14 @@
 //! a reply sitting in a ring the kernel polled is unambiguous, and it leaves the
 //! interrupt wiring out of the proof.
 
+//! One card, by design, and it is the one the emulator gave us: the driver
+//! matches 8086:10d3, the Intel 82574L that QEMU's e1000e emulates. A real
+//! machine most likely has an I219 (a different device with a PHY to bring up)
+//! or a Realtek part (a different register set entirely), and on that machine
+//! this layer would find no card and report none. A second driver is not
+//! written here because there is no machine to prove it on, and an unproven
+//! driver is the thing this project has refused all night.
+
 use crate::boot::debug_print;
 
 const RCTL: usize = 0x0100;

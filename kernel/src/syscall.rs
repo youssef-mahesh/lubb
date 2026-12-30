@@ -36,6 +36,10 @@ pub const ENOSYS: i64 = -38;
 /// The right exists but this thread may not use it here: a grant that would
 /// cross a process boundary, which the first version does not do.
 pub const EPERM: i64 = -1;
+/// Not permitted: the handle names something this process does not own. Linux
+/// uses the same number for the same refusal, and a program that has seen one
+/// errno has seen both.
+pub const EACCES: i64 = -13;
 
 static mut USER_WINDOW: (usize, usize) = (0, 0);
 
@@ -198,6 +202,7 @@ fn error(error: abi::ipc::IpcError) -> i64 {
         IpcError::NoRoom => EAGAIN,
         IpcError::NotServer | IpcError::NoCall | IpcError::AlreadyAnswered => EINVAL,
         IpcError::CrossProcess => EPERM,
+        IpcError::NotPermitted => EACCES,
         IpcError::WrongType => EINVAL,
     }
 }
