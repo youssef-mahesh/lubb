@@ -231,6 +231,30 @@ pub fn describe(name: &[u8]) {
 }
 
 /// Opens a file by path. Returns a descriptor, or a negative error.
+/// The size of a file in bytes, from its directory entry, or zero when the name
+/// is not there. A reader needs to know where a file ends before it asks for a
+/// range, and the directory already knows: asking the filesystem rather than
+/// reading until a short read is what lets a test name the last sixteen bytes of
+/// a file instead of guessing at them.
+pub fn size_of(path: &[u8]) -> usize {
+    let text = match core::str::from_utf8(path) {
+        Ok(text) => text,
+        Err(_) => return 0,
+    };
+    let name = match Fat32::<Volume>::name(text.trim_end_matches(['\n', '\r', '\0'])) {
+        Some(name) => name,
+        None => return 0,
+    };
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return 0,
+    };
+    match filesystem.find(&name) {
+        Some(entry) => entry.size as usize,
+        None => 0,
+    }
+}
+
 pub fn open(path: &[u8]) -> i64 {
     let text = match core::str::from_utf8(path) {
         Ok(text) => text,

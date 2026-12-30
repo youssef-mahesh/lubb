@@ -70,6 +70,14 @@ if [ -f build/PLEX.TTF ]; then
     mcopy -i "$ESP" build/PLEX.TTF ::/PLEX.TTF
 fi
 
+# The fixture files the read tests use: deterministic contents, sizes chosen for
+# the boundaries a read has to cross. Generated here rather than committed, so
+# what the tests compare against and what is on the image cannot drift apart.
+python3 tools/make-fixtures.py --directory build/fixtures > /dev/null
+for fixture in build/fixtures/*.BIN; do
+    mcopy -i "$ESP" "$fixture" "::/$(basename "$fixture")"
+done
+
 # A startup script, so the stick boots on a firmware that finds no boot entry.
 # A machine with an NVRAM entry never reads this file; a machine that has never
 # seen the stick, or a virtual one whose variables were reset, drops to the UEFI

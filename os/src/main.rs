@@ -642,6 +642,85 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+
+/// A buffer for the fixture reads, big enough for the largest fixture.
+static mut FIXTURE_BUFFER: [u8; 16384] = [0; 16384];
+
+/// Reads one range of one fixture through the filesystem, and prints what came
+/// back and what it hashed to. The hash is the point: a read that returns the
+/// right count of the wrong bytes passes every length check ever written.
+fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
+    let descriptor = kernel::files::open(name);
+    if descriptor < 0 {
+        boot::debug_print("fixture: DEFECT, a fixture would not open\n");
+        return;
+    }
+    if offset > 0 {
+        kernel::files::seek(descriptor, offset as i64, 0);
+    }
+    // SAFETY: one core, and the buffer is this function's alone while it runs.
+    let buffer: &mut [u8] = unsafe {
+        let whole: &mut [u8; 16384] = &mut *core::ptr::addr_of_mut!(FIXTURE_BUFFER);
+        &mut whole[..length]
+    };
+    let got = kernel::files::read(descriptor, buffer);
+    kernel::files::close(descriptor);
+    let hash = if got > 0 { fnv1a(&buffer[..got as usize]) } else { 0 };
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("fixture: ")
+        .push_str(unsafe { core::str::from_utf8_unchecked(name) })
+        .push_str(" ")
+        .push_str(label)
+        .push_str(" offset ")
+        .push_u64(offset as u64)
+        .push_str(" length ")
+        .push_u64(length as u64)
+        .push_str(" got ")
+        .push_u64(got as u64)
+        .push_str(" hash ")
+        .push_hex(hash)
+        .push_str("\n");
+    boot::debug_print(text.as_str());
+}
+
+/// The read cases: the whole file, its first bytes, a range that crosses a
+/// sector boundary, one that crosses a cluster boundary, its last bytes, a read
+/// that runs past the end, and a read that starts at the end. Each is hashed, so
+/// the expected bytes and the bytes the driver returned are compared as bytes.
+fn fixture_tests() {
+    let names: [&[u8]; 8] = [
+        b"FIXEMPTY.BIN",
+        b"FIX1.BIN",
+        b"FIX100.BIN",
+        b"FIX511.BIN",
+        b"FIX512.BIN",
+        b"FIX513.BIN",
+        b"FIX4096.BIN",
+        b"FIX9000.BIN",
+    ];
+    for name in names {
+        // The whole file first: its length is what the other cases are built on.
+        fixture_read(name, "whole", 0, 16384);
+        let size = kernel::files::size_of(name);
+        if size == 0 {
+            continue;
+        }
+        for (label, offset, length) in [
+            ("first64", 0usize, 64usize),
+            ("cross_sector", 480, 64),
+            ("cross_cluster", 992, 64),
+            ("last16", size.saturating_sub(16), 16),
+            ("past_eof", size.saturating_sub(8), 16),
+            ("at_eof", size, 16),
+        ] {
+            if offset >= size && label != "at_eof" {
+                continue;
+            }
+            fixture_read(name, label, offset, length);
+        }
+    }
+}
+
 fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let screen = &handover.framebuffer;
     fault::set_screen(screen);
@@ -1390,6 +1469,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         for round in 0..20 {
             file_program(round > 0);
         }
+        fixture_tests();
         // A window, from a program that is not the desktop, started as a
         // process: its own space, its own thread, and a root the scheduler
         // loads when it switches to it. It runs when the desktop below first
