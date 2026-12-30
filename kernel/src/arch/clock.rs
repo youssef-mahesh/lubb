@@ -70,6 +70,39 @@ pub fn wall_now() -> Option<WallClock> {
     })
 }
 
+/// The date, from the same CMOS the time comes from: day, month and year, in
+/// the order the FAT directory entry wants them. The year is the full one -
+/// the register holds two digits and the century is this one.
+pub fn date_now() -> Option<(u16, u8, u8)> {
+    let status_b = cmos(0x0b);
+    if cmos(0x0a) & 0x80 != 0 {
+        return None;
+    }
+    let binary = status_b & 0x04 != 0;
+    let convert = |value: u8| -> u8 {
+        if binary {
+            value
+        } else {
+            bcd_to_binary(value)
+        }
+    };
+    let mut previous = (cmos(0x07), cmos(0x08), cmos(0x09));
+    for _ in 0..4 {
+        let current = (cmos(0x07), cmos(0x08), cmos(0x09));
+        if current == previous {
+            let day = convert(current.0);
+            let month = convert(current.1);
+            let year = convert(current.2) as u16 + 2000;
+            if (1..=31).contains(&day) && (1..=12).contains(&month) {
+                return Some((year, month, day));
+            }
+            return None;
+        }
+        previous = current;
+    }
+    None
+}
+
 fn cmos(register: u8) -> u8 {
     unsafe {
         asm!("out dx, al", in("dx") 0x70u16, in("al") register, options(nomem, nostack, preserves_flags));

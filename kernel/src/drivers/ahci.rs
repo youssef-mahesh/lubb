@@ -552,6 +552,29 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
     root[slot_offset + 26] = (free_cluster & 0xff) as u8;
     root[slot_offset + 27] = ((free_cluster >> 8) & 0xff) as u8;
     root[slot_offset + 28] = content.len() as u8;
+    // The date and time the entry is stamped with, from the same CMOS the panel
+    // reads. The FAT's date is year-1980 in bits 15-9, month in 8-5, day in 4-0;
+    // its time is hours in 15-11, minutes in 10-5, and seconds over two in 4-0.
+    let (year, month, day) = crate::arch::clock::date_now().unwrap_or((1980, 1, 1));
+    let (hours, minutes, seconds) = crate::arch::clock::wall_now()
+        .map(|wall| (wall.hours, wall.minutes, wall.seconds))
+        .unwrap_or((0, 0, 0));
+    let fat_date: u16 = (((year.saturating_sub(1980)) & 0x7f) << 9)
+        | (((month as u16) & 0x0f) << 5)
+        | ((day as u16) & 0x1f);
+    let fat_time: u16 = (((hours as u16) & 0x1f) << 11)
+        | (((minutes as u16) & 0x3f) << 5)
+        | (((seconds / 2) as u16) & 0x1f);
+    root[slot_offset + 14] = (fat_time & 0xff) as u8;
+    root[slot_offset + 15] = (fat_time >> 8) as u8;
+    root[slot_offset + 16] = (fat_date & 0xff) as u8;
+    root[slot_offset + 17] = (fat_date >> 8) as u8;
+    root[slot_offset + 18] = (fat_date & 0xff) as u8;
+    root[slot_offset + 19] = (fat_date >> 8) as u8;
+    root[slot_offset + 22] = (fat_time & 0xff) as u8;
+    root[slot_offset + 23] = (fat_time >> 8) as u8;
+    root[slot_offset + 24] = (fat_date & 0xff) as u8;
+    root[slot_offset + 25] = (fat_date >> 8) as u8;
     if !write(cluster_lba(root_cluster as u64), &root) {
         line(b"file: DEFECT, the directory entry would not write\n");
         return false;
