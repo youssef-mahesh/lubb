@@ -37,6 +37,12 @@ pub struct Platform {
     /// An NVMe controller: class 0x01, subclass 0x08, programming interface
     /// 0x02.
     pub nvme: bool,
+    /// An HD Audio controller: class 0x04, subclass 0x03, and where its
+    /// register block is.
+    pub sound: bool,
+    pub sound_bar: u64,
+    pub sound_size: u64,
+    pub sound_at: (u8, u8, u8),
     /// Where the xHCI controller's register block is, as a physical address
     /// from its first base address register, and which bus/device/function it
     /// answered at. Zero when there is no controller.
@@ -67,6 +73,10 @@ static mut FOUND: Platform = Platform {
     xhci: false,
     ahci: false,
     nvme: false,
+    sound: false,
+    sound_bar: 0,
+    sound_size: 0,
+    sound_at: (0, 0, 0),
     ahci_bar: 0,
         net_at: (0, 0, 0),
         net_bar: 0,
@@ -303,6 +313,10 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
         xhci: false,
         ahci: false,
         nvme: false,
+        sound: false,
+        sound_bar: 0,
+        sound_size: 0,
+        sound_at: (0, 0, 0),
         ahci_bar: 0,
         net_at: (0, 0, 0),
         net_bar: 0,
@@ -350,6 +364,16 @@ pub fn probe(ps2: bool, screen: (usize, usize, usize, usize)) -> Platform {
                         }
                     }
                     (0x01, 0x08, 0x02) => platform.nvme = true,
+                    (0x04, 0x03, _) => {
+                        // Multimedia audio, HD Audio subclass. The interface
+                        // byte says 0 for a controller the driver talks to.
+                        platform.sound = true;
+                        if platform.sound_at == (0, 0, 0) {
+                            platform.sound_at = (bus, device, function);
+                            platform.sound_bar = base_address(bus, device, function);
+                            platform.sound_size = bar_size(bus, device, function, 0);
+                        }
+                    }
                     (0x02, _, _) => {
                         // Base class only: the vendor and device id decide which
                         // driver it is, and the subclass and prog-if on a real

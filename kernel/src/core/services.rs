@@ -174,6 +174,22 @@ impl Services {
         if platform.net_at != (0, 0, 0) {
             crate::drivers::net::start(platform.net_bar);
         }
+        if platform.sound {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("hda: controller at ")
+                .push_u64(platform.sound_at.0 as u64)
+                .push_str(":")
+                .push_u64(platform.sound_at.1 as u64)
+                .push_str(".")
+                .push_u64(platform.sound_at.2 as u64)
+                .push_str(", bar ")
+                .push_hex(platform.sound_bar)
+                .push_str(" of ")
+                .push_u64(platform.sound_size)
+                .push_str(" bytes\n");
+            crate::boot::debug_print(text.as_str());
+            crate::drivers::hda::play(platform.sound_bar, platform.sound_size);
+        }
         // The block: what machine this is and what the system did with it, in
         // one place, in order, short enough to read top to bottom. Everything
         // above it is the working; this is the answer, and it is what a person

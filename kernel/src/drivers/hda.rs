@@ -1,0 +1,481 @@
+//! The Intel HD Audio controller: one stream out, one known tone.
+//!
+//! The register names, offsets and verbs are the ones the Intel High Definition
+//! Audio specification (1.0a) gives, and the order below is the order Linux's
+//! `snd_hda_intel` and SerenityOS's HDA driver both use: reset the controller,
+//! find which codec addresses answered, set up the command ring, ask the codec
+//! what it is, walk from the output pin back to a converter, program the
+//! converter's format, then start a stream descriptor with a buffer list.
+//!
+//! Nothing here is a mixer, a second stream or a recording path. One tone out of
+//! one pin, because a sound that can be measured in a file is proof and a driver
+//! that merely does not crash is not.
+
+
+const GCAP: usize = 0x00;
+const GCTL: usize = 0x08;
+const STATESTS: usize = 0x0e;
+// The command and response ring registers, at the offsets the specification
+// gives them. These were wrong by one register each on the first pass - the
+// command ring's base was written into the size register and its write pointer
+// into the response pointer's neighbour - and the symptom was a controller that
+// accepted every write and answered nothing, which reads like a dead codec
+// rather than a wrong offset.
+const CORBLBASE: usize = 0x38;
+const CORBUBASE: usize = 0x3c;
+const CORBSIZE: usize = 0x40;
+const CORBRP: usize = 0x44;
+const CORBCTL: usize = 0x48;
+const CORBSTS: usize = 0x4a;
+const CORBWP: usize = 0x4c;
+const RIRBLBASE: usize = 0x50;
+const RIRBUBASE: usize = 0x54;
+const RIRBSIZE: usize = 0x58;
+const RIRBRP: usize = 0x5a;
+const RIRBCTL: usize = 0x5c;
+const RIRBSTS: usize = 0x5d;
+const RIRBWP: usize = 0x5e;
+const SD_OUT_BASE: usize = 0x80;
+const SD_STRIDE: usize = 0x20;
+
+/// The controller's reset bit, in the global control register.
+const GCTL_RESET: u32 = 1 << 0;
+
+fn line(text: &[u8]) {
+    crate::boot::debug_print(unsafe { core::str::from_utf8_unchecked(text) });
+}
+
+fn say(parts: &[&[u8]]) {
+    let mut text = abi::fmt::Buf::new();
+    for part in parts {
+        text.push_str(unsafe { core::str::from_utf8_unchecked(part) });
+    }
+    text.push_str("\n");
+    line(text.as_str().as_bytes());
+}
+
+struct Registers {
+    window: usize,
+}
+
+impl Registers {
+    fn read16(&self, offset: usize) -> u16 {
+        // SAFETY: the window is the controller's register block, cache off.
+        unsafe { core::ptr::read_volatile((self.window + offset) as *const u16) }
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((self.window + offset) as *mut u16, value) }
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: as above.
+        unsafe { core::ptr::read_volatile((self.window + offset) as *const u32) }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((self.window + offset) as *mut u32, value) }
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        // SAFETY: as above.
+        unsafe { core::ptr::read_volatile((self.window + offset) as *const u8) }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((self.window + offset) as *mut u8, value) }
+    }
+}
+
+/// The command ring and its responses.
+struct Ring {
+    corb: usize,
+    rirb: usize,
+    entries: usize,
+    write: u16,
+    read: u16,
+}
+
+impl Ring {
+    /// The codec's answer to one command, or None when it never came.
+    fn command(&mut self, registers: &Registers, codec: u8, node: u8, verb: u16, payload: u16) -> Option<u32> {
+        let word = ((codec as u32) << 28) | ((node as u32) << 20) | ((verb as u32) << 8) | payload as u32;
+        // SAFETY: the ring is a frame the kernel owns, reached through the
+        // direct map, and `write` is inside its entry count.
+        unsafe {
+            let entry = crate::memory::direct(self.corb + self.write as usize * 4) as *mut u32;
+            entry.write_volatile(word);
+        }
+        crate::memory::flush_lines(self.corb + self.write as usize * 4, 4);
+        self.write = (self.write + 1) % self.entries as u16;
+        registers.write16(CORBWP, self.write);
+        // The codec raises the response write pointer; the response is the
+        // entry before it.
+        for _ in 0..100_000 {
+            let pointer = registers.read16(RIRBWP) & 0xff;
+            if pointer != self.read {
+                self.read = pointer;
+                let index = ((pointer as usize + self.entries - 1) % self.entries) as usize;
+                // SAFETY: as above; the controller wrote this entry.
+                let response = unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(self.rirb + index * 8) as *const u32)
+                };
+                return Some(response);
+            }
+        }
+        None
+    }
+}
+
+fn parameter(ring: &mut Ring, registers: &Registers, codec: u8, node: u8, id: u16) -> u32 {
+    ring.command(registers, codec, node, 0x0f00, id).unwrap_or(0xffff_ffff)
+}
+
+/// Plays one tone: reset, find the codec, walk to a converter, program the
+/// format, and start a stream.
+pub fn play(bar: u64, size: u64) {
+    let pages = ((size as usize + 4095) / 4096).max(1).min(64);
+    let window = match crate::memory::map_mmio(bar as usize, pages) {
+        Ok(window) => window,
+        Err(why) => {
+            say(&[b"hda: DEFECT, the registers would not map: ", why.as_bytes()]);
+            return;
+        }
+    };
+    let registers = Registers { window };
+    let capability = registers.read16(GCAP);
+    let mut text = abi::fmt::Buf::new();
+    // The capability word, raw: bits 15-12 count output streams, 11-8 count
+    // input streams, and the rest is version and the 64-bit address bit. The
+    // raw word goes in the log beside the two numbers so a wrong decode is
+    // visible rather than plausible.
+    text.push_str("hda: capability ")
+        .push_hex(capability as u64)
+        .push_str(", ")
+        .push_u64(((capability >> 12) & 0xf) as u64)
+        .push_str(" output streams, ")
+        .push_u64(((capability >> 8) & 0xf) as u64)
+        .push_str(" input streams\n");
+    line(text.as_str().as_bytes());
+
+    // Reset: clear the reset bit, wait for the controller to say it is out of
+    // reset, then set it and wait for it to say it is in.
+    registers.write32(GCTL, registers.read32(GCTL) & !GCTL_RESET);
+    for _ in 0..10_000 {
+        if registers.read32(GCTL) & GCTL_RESET == 0 {
+            break;
+        }
+    }
+    registers.write32(GCTL, registers.read32(GCTL) | GCTL_RESET);
+    let mut ready = false;
+    for _ in 0..100_000 {
+        if registers.read32(GCTL) & GCTL_RESET != 0 {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        line(b"hda: DEFECT, the controller never came out of reset\n");
+        return;
+    }
+    let states = registers.read16(STATESTS);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("hda: after reset, codec states ")
+        .push_hex(states as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    if states == 0 {
+        line(b"hda: no codec answered, so there is nothing to play to\n");
+        return;
+    }
+    let codec = states.trailing_zeros() as u8;
+
+    // The command ring: one frame of entries and one frame of responses, both
+    // reached through the direct map. 256 entries is what CORBSIZE says when
+    // its low bits are 0b10.
+    let corb = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let rirb = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    registers.write8(CORBSIZE, 0x02);
+    registers.write32(CORBLBASE, (corb as u32) & !0x7f);
+    registers.write32(CORBUBASE, (corb >> 32) as u32);
+    registers.write16(CORBRP, 0);
+    registers.write16(CORBRP, 0x8000);
+    registers.write16(CORBWP, 0);
+    registers.write8(RIRBSIZE, 0x02);
+    registers.write32(RIRBLBASE, (rirb as u32) & !0x7f);
+    registers.write32(RIRBUBASE, (rirb >> 32) as u32);
+    registers.write16(RIRBWP, 0x8000);
+    // Both rings have to be told to run: CORBCTL bit 1 starts the command ring
+    // and RIRBCTL bit 1 lets the controller write responses. Without the second
+    // one every command goes out and nothing comes back, which reads exactly
+    // like a codec that answers 0xffffffff to everything.
+    registers.write8(CORBCTL, 0x02);
+    registers.write8(RIRBCTL, 0x02);
+    let mut ring = Ring {
+        corb,
+        rirb,
+        entries: 256,
+        write: 0,
+        read: 0,
+    };
+
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: before any command the response pointer reads ")
+            .push_u64(registers.read16(RIRBWP) as u64)
+            .push_str(", corb read pointer ")
+            .push_u64(registers.read16(CORBRP) as u64)
+            .push_str(", corb write pointer ")
+            .push_u64(registers.read16(CORBWP) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    let vendor = parameter(&mut ring, &registers, codec, 0, 0x00);
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: after one command, the controller's read pointer is ")
+            .push_u64((registers.read16(CORBRP) & 0xff) as u64)
+            .push_str(" and its response pointer is ")
+            .push_u64((registers.read16(RIRBWP) & 0xff) as u64)
+            .push_str(", corb status ")
+            .push_hex(registers.read8(CORBSTS) as u64)
+            .push_str(", rirb status ")
+            .push_hex(registers.read8(RIRBSTS) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    let subsystem = parameter(&mut ring, &registers, codec, 0, 0x01);
+    let nodes = parameter(&mut ring, &registers, codec, 0, 0x04);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("hda: codec ")
+        .push_u64(codec as u64)
+        .push_str(" vendor ")
+        .push_hex(vendor as u64)
+        .push_str(" subsystem ")
+        .push_hex(subsystem as u64)
+        .push_str(", root nodes ")
+        .push_hex(nodes as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    if vendor == 0xffff_ffff {
+        line(b"hda: DEFECT, the command ring never answered\n");
+        return;
+    }
+
+    // Walk every node the root names, and print what each one says it is. The
+    // converter is the one whose widget capability says audio output, and the
+    // pin is the one that says pin complex; the path between them is the
+    // connection list.
+    let mut converter = 0u8;
+    let mut pin = 0u8;
+    let mut start = nodes & 0xff;
+    let mut count = (nodes >> 16) & 0xff;
+    while count > 0 {
+        let at = start as u8;
+        let capability = parameter(&mut ring, &registers, codec, at, 0x09);
+        let kind = (capability >> 20) & 0xf;
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: node ")
+            .push_u64(at as u64)
+            .push_str(" type ")
+            .push_u64(kind as u64)
+            .push_str(" caps ")
+            .push_hex(capability as u64);
+        if kind == 0 && converter == 0 {
+            converter = at;
+            text.push_str(", which is an output converter");
+        }
+        if kind == 4 && pin == 0 {
+            pin = at;
+            text.push_str(", which is a pin complex");
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+        // The subordinate nodes, when the widget is a function group.
+        let below = parameter(&mut ring, &registers, codec, at, 0x04);
+        if below != 0 && below != 0xffff_ffff && kind == 0 {
+            let first = (below & 0xff) as u8;
+            let many = ((below >> 16) & 0xff) as u8;
+            start = first as u32;
+            count = many as u32;
+            continue;
+        }
+        start += 1;
+        count -= 1;
+    }
+    if converter == 0 || pin == 0 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: DEFECT, no path to a pin: converter ")
+            .push_u64(converter as u64)
+            .push_str(", pin ")
+            .push_u64(pin as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        return;
+    }
+
+    // The path from the pin back to the converter, one step at a time, so the
+    // amplifiers in between are unmuted rather than assumed to be.
+    let mut path = [0u8; 8];
+    let mut length = 0usize;
+    let mut at = pin;
+    while length < path.len() {
+        path[length] = at;
+        length += 1;
+        if at == converter {
+            break;
+        }
+        let connections = parameter(&mut ring, &registers, codec, at, 0x0e);
+        let count = (connections & 0x7f) as u8;
+        if count == 0 {
+            break;
+        }
+        let list = parameter(&mut ring, &registers, codec, at, 0x0e);
+        let _ = list;
+        at = ((connections >> 8) & 0xff) as u8;
+    }
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: the path from the pin ");
+        for index in 0..length {
+            if index > 0 {
+                text.push_str(" <- ");
+            }
+            text.push_u64(path[index] as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+
+    // Every widget on the path: power on, unmute the output amplifier, and set
+    // a gain that is not silence. The pin also has to be told to drive its
+    // output.
+    for index in 0..length {
+        let node = path[index];
+        ring.command(&registers, codec, node, 0x705, 0);
+        ring.command(&registers, codec, node, 0x300, 0xb000);
+        if node == pin {
+            ring.command(&registers, codec, node, 0x707, 0x40);
+            ring.command(&registers, codec, node, 0x70c, 0x02);
+        }
+    }
+
+    // The converter's format: 48 kHz, 16 bits, two channels. The format word is
+    // the spec's: channels minus one in bits 0-3, bits per sample in 4-6 (1 is
+    // sixteen), base rate 48 kHz with no multiplier.
+    let format: u16 = 0x0011;
+    ring.command(&registers, codec, converter, 0x200, format);
+    ring.command(&registers, codec, converter, 0x706, 0x10);
+    let echo = parameter(&mut ring, &registers, codec, converter, 0x0a);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("hda: converter ")
+        .push_u64(converter as u64)
+        .push_str(" says its format is ")
+        .push_hex(echo as u64)
+        .push_str(if echo as u16 == format { ", which is the one asked for\n" } else { ", which is NOT the one asked for\n" });
+    line(text.as_str().as_bytes());
+
+    // The tone: a quarter of a second of 440 Hz at 48 kHz, sixteen bits, two
+    // channels, in a frame the controller can read.
+    let samples = match crate::memory::user_frames_contiguous(16) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    let rate = 48_000u32;
+    let total = (rate / 4) as usize;
+    for index in 0..total {
+        // A sine by a small table-free approximation: the phase steps by
+        // 440/48000 of a cycle each sample and the value is a triangle rounded
+        // towards the sine by the square of the phase, which is close enough to
+        // be measured as a frequency and cheap enough to compute here.
+        let phase = (index as u32 * 440) % rate;
+        let half = (phase as i64 * 2) as i64 / (rate as i64 / 2) - 2;
+        let triangle = if half < 0 { -half } else { half } - 1;
+        let value = (triangle * 8000) as i16;
+        let bytes = value.to_le_bytes();
+        let at = index * 4;
+        // SAFETY: the frame is ours and `at` is inside it: total is 12000
+        // samples of four bytes, which is 48000 bytes of the sixteen frames.
+        unsafe {
+            let base = crate::memory::direct(samples + at);
+            base.write_volatile(bytes[0]);
+            base.add(1).write_volatile(bytes[1]);
+            base.add(2).write_volatile(bytes[0]);
+            base.add(3).write_volatile(bytes[1]);
+        }
+    }
+    crate::memory::flush_lines(samples, total * 4);
+
+    // The buffer descriptor list: one entry, the samples, and the length.
+    let bdl = match crate::memory::user_frames_contiguous(1) {
+        Ok(frame) => frame,
+        Err(_) => return,
+    };
+    // SAFETY: the frame is ours.
+    unsafe {
+        let entry = crate::memory::direct(bdl) as *mut u64;
+        entry.write_volatile(samples as u64);
+        entry.add(1).write_volatile(0);
+        let length = (total * 4) as u64;
+        (entry as *mut u32).add(4).write_volatile(length as u32);
+        (entry as *mut u32).add(5).write_volatile(0);
+        // Interrupt on completion, so the status word says it played.
+        (entry as *mut u32).add(6).write_volatile(1);
+        (entry as *mut u32).add(7).write_volatile(0);
+    }
+    crate::memory::flush_lines(bdl, 32);
+
+    // The stream descriptor for output stream 0.
+    let stream = SD_OUT_BASE;
+    registers.write8(stream + 0x00, 0); // stop
+    registers.write32(stream + 0x18, (bdl as u32) & !0x7f);
+    registers.write32(stream + 0x1c, (bdl >> 32) as u32);
+    registers.write32(stream + 0x08, (total * 4) as u32);
+    registers.write16(stream + 0x0c, 0); // last valid entry: the first
+    registers.write16(stream + 0x12, format);
+    registers.write8(stream + 0x00, 0x02); // run
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("hda: stream running, ")
+        .push_u64((total * 4) as u64)
+        .push_str(" bytes, status ")
+        .push_hex(registers.read8(stream + 0x03) as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+
+    // Let it play out: a quarter of a second is 250 milliseconds, and the
+    // controller's own position register is what says how far it got.
+    for _ in 0..40 {
+        let position = registers.read32(stream + 0x04);
+        if position >= (total * 4) as u32 {
+            break;
+        }
+        // Ten milliseconds of spinning on the time stamp counter: the clock
+        // rate is not known here and a fixed count is enough to let a quarter
+        // of a second of samples drain.
+        let start = crate::boot::rdtsc();
+        while crate::boot::rdtsc() - start < 30_000_000 {
+            core::hint::spin_loop();
+        }
+    }
+    let position = registers.read32(stream + 0x04);
+    let status = registers.read8(stream + 0x03);
+    registers.write8(stream + 0x00, 0);
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("hda: played to position ")
+        .push_u64(position as u64)
+        .push_str(" of ")
+        .push_u64((total * 4) as u64)
+        .push_str(", status ")
+        .push_hex(status as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+}
