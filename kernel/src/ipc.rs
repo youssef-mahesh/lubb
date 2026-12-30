@@ -17,7 +17,7 @@
 //! dispatch is a match. A memory object handed to a call is refused by name
 //! rather than read as an endpoint index.
 
-use abi::ipc::{Endpoints, Handle, HandleTable, IpcError, Reply};
+use abi::ipc::{Endpoints, Handle, HandleTable, IpcError, Reply, Rights};
 use abi::memory::{Access, Memory, MemoryObject};
 use abi::space::AddressSpace;
 use abi::thread::MAX_THREADS;
@@ -65,6 +65,18 @@ impl Object {
     }
 }
 
+/// One object and the count of handles naming it.
+///
+/// The count lives with the object, not in the tables, because the object is
+/// what has to outlive them: two processes holding the same endpoint are two
+/// handles over one object, and the object goes away when the second one does.
+struct Held {
+    object: Object,
+    /// How many handles name this object across every process. Never zero
+    /// while the slot is occupied: a slot at zero is freed in the same step.
+    refs: u32,
+}
+
 /// What a process holds. A process is one handle table until there are address
 /// spaces to put in it.
 #[derive(Clone, Copy)]
@@ -81,7 +93,7 @@ struct Process {
 }
 
 pub struct Ipc {
-    objects: [Option<Object>; MAX_OBJECTS],
+    objects: [Option<Held>; MAX_OBJECTS],
     calls: [Option<Call>; MAX_CALLS],
     processes: [Option<Process>; MAX_PROCESSES],
     /// The process each thread acts for. A thread the kernel has not placed is
@@ -141,7 +153,7 @@ impl Ipc {
         // checked. A check in each operation is a check somebody forgets in the
         // operation they add next.
         let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
-        if object.owner() != uid {
+        if object.object.owner() != uid {
             return Err(IpcError::NotPermitted);
         }
         Ok(index)
@@ -152,23 +164,57 @@ impl Ipc {
     /// between a program's bug and a program's guess.
     fn resolve_endpoint(&self, thread: usize, handle: Handle) -> Result<usize, IpcError> {
         let index = self.resolve(thread, handle)?;
-        match self.objects[index] {
+        match self.objects[index].as_ref().map(|held| &held.object) {
             Some(Object::Endpoint(_)) => Ok(index),
             _ => Err(IpcError::WrongType),
         }
     }
 
     fn endpoint(&self, index: usize) -> Option<&Endpoint> {
-        match self.objects.get(index)? {
-            Some(Object::Endpoint(endpoint)) => Some(endpoint),
+        match self.objects.get(index)?.as_ref()?.object {
+            Object::Endpoint(ref endpoint) => Some(endpoint),
             _ => None,
         }
     }
 
     fn endpoint_mut(&mut self, index: usize) -> Option<&mut Endpoint> {
-        match self.objects.get_mut(index)? {
-            Some(Object::Endpoint(endpoint)) => Some(endpoint),
+        match self.objects.get_mut(index)?.as_mut()?.object {
+            Object::Endpoint(ref mut endpoint) => Some(endpoint),
             _ => None,
+        }
+    }
+
+    /// The object a handle names, with the rights the handle carries. The one
+    /// place a handle is resolved, so the one place a generation is checked and
+    /// the one place ownership is checked: a check in each operation is a check
+    /// somebody forgets in the operation they add next.
+    fn resolve_with(&self, thread: usize, handle: Handle) -> Result<(usize, Rights), IpcError> {
+        let (index, rights) = self
+            .process_of(thread)
+            .and_then(|process| process.handles.entry(handle))
+            .ok_or(IpcError::BadHandle)?;
+        let object = match self.objects.get(index).and_then(|held| held.as_ref()) {
+            Some(held) => &held.object,
+            None => return Err(IpcError::BadHandle),
+        };
+        let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
+        if object.owner() != uid {
+            return Err(IpcError::NotPermitted);
+        }
+        Ok((index, rights))
+    }
+
+    /// Drops one reference to the object in `index`, and frees the slot when it
+    /// was the last one. The slot is what a handle number names, so freeing it
+    /// here is what makes the next object take a different slot rather than
+    /// inherit a name a program still holds.
+    fn release(&mut self, index: usize) {
+        let Some(held) = self.objects.get_mut(index).and_then(|held| held.as_mut()) else {
+            return;
+        };
+        held.refs = held.refs.saturating_sub(1);
+        if held.refs == 0 {
+            self.objects[index] = None;
         }
     }
 
@@ -205,15 +251,25 @@ impl Ipc {
     /// to hand a process a handle it has no right to, so that the refusal at
     /// resolve is a refusal of ownership rather than of a missing number.
     pub fn alias_into(&mut self, from: usize, to: usize, handle: Handle) -> Result<Handle, IpcError> {
-        let index = self.resolve(from, handle)?;
-        self.process_of_mut(to)
+        let (index, rights) = self.resolve_with(from, handle)?;
+        let inserted = self
+            .process_of_mut(to)
             .ok_or(IpcError::BadHandle)?
             .handles
-            .insert(index)
-            .ok_or(IpcError::NoRoom)
+            .insert(index, rights)
+            .ok_or(IpcError::NoRoom)?;
+        // A second handle is a second reference. Without this the object would
+        // be freed when the first of the two is closed.
+        if let Some(held) = self.objects[index].as_mut() {
+            held.refs = held.refs.saturating_add(1);
+        }
+        Ok(inserted)
     }
 
-    fn install(&mut self, holder: usize, object: Object) -> Result<Handle, IpcError> {
+    /// A free object slot, the handle that names it in `holder`'s process, and
+    /// one reference to the object. The handle is installed before the object
+    /// is, so a table with no room leaves no object behind.
+    fn install(&mut self, holder: usize, object: Object, rights: Rights) -> Result<Handle, IpcError> {
         let index = (0..MAX_OBJECTS)
             .find(|index| self.objects[*index].is_none())
             .ok_or(IpcError::NoRoom)?;
@@ -221,9 +277,9 @@ impl Ipc {
             .process_of_mut(holder)
             .ok_or(IpcError::BadHandle)?
             .handles
-            .insert(index)
+            .insert(index, rights)
             .ok_or(IpcError::NoRoom)?;
-        self.objects[index] = Some(object);
+        self.objects[index] = Some(Held { object, refs: 1 });
         Ok(handle)
     }
 
@@ -232,6 +288,9 @@ impl Ipc {
             return Err(IpcError::NoRoom);
         }
         let owner = self.uid_of(creator).unwrap_or(0);
+        // An endpoint's holder may call it and receive from it, and may hand it
+        // on. Nothing else: control of an endpoint belongs to the thread that
+        // serves it, which is a different handle this version does not make.
         self.install(
             creator,
             Object::Endpoint(Endpoint {
@@ -239,6 +298,7 @@ impl Ipc {
                 waiting: false,
                 owner,
             }),
+            Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
         )
     }
 
@@ -255,7 +315,13 @@ impl Ipc {
             }
         }
         let owner = self.uid_of(creator).unwrap_or(0);
-        self.install(creator, Object::Memory { object, access, owner })
+        // The rights follow the access the creator asked for: a read-only
+        // object is not handed out with a writable mapping right.
+        let mut rights = Rights::MAP_READ.union(Rights::TRANSFER);
+        if access.may_write() {
+            rights = rights.union(Rights::MAP_WRITE).union(Rights::WRITE);
+        }
+        self.install(creator, Object::Memory { object, access, owner }, rights)
     }
 }
 
@@ -420,11 +486,14 @@ impl Endpoints for System {
 
     fn close(&mut self, handle: Handle) -> Result<(), IpcError> {
         let me = self.sched.current();
-        self.ipc
+        let index = self
+            .ipc
             .process_of_mut(me)
             .and_then(|process| process.handles.remove(handle))
-            .map(|_| ())
-            .ok_or(IpcError::BadHandle)
+            .ok_or(IpcError::BadHandle)?;
+        // The handle is gone; the object goes when the last handle to it does.
+        self.ipc.release(index);
+        Ok(())
     }
 }
 
@@ -444,7 +513,7 @@ impl Memory for System {
         let index = self.ipc.resolve(caller, handle)?;
         // A handle to an endpoint is not a memory object, and saying so beats
         // reading the endpoint as frames.
-        match self.ipc.objects[index] {
+        match self.ipc.objects[index].as_ref().map(|held| &held.object) {
             Some(Object::Memory { access: held, .. }) => {
                 if !held.covers(access) {
                     // The holder cannot give away a wider right than it has.
@@ -465,7 +534,7 @@ impl Memory for System {
     fn object_frames(&self, handle: Handle) -> Result<usize, IpcError> {
         let me = self.sched.current();
         let index = self.ipc.resolve(me, handle)?;
-        match self.ipc.objects[index] {
+        match self.ipc.objects[index].as_ref().map(|held| &held.object) {
             Some(Object::Memory { object, .. }) => Ok(object.len()),
             _ => Err(IpcError::WrongType),
         }
@@ -479,20 +548,20 @@ impl Memory for System {
         // purpose: a map with no space in its signature is the thing stage 3
         // would have to unpick.
         let _ = space;
-        let (base, access) = match self.ipc.objects[index] {
-            Some(Object::Memory { object, access, .. }) => object
-                .frames()
-                .first()
-                .map(|frame| (*frame as usize, access))
-                .ok_or(IpcError::BadHandle)?,
+        // Copied out of the object before the space is borrowed: the object
+        // table and the process table are two fields of the same struct, and
+        // holding a reference into one while writing the other is exactly the
+        // borrow this reads around.
+        let (base, access, pages) = match self.ipc.objects[index].as_ref().map(|held| &held.object) {
+            Some(Object::Memory { object, access, .. }) => {
+                let base = object
+                    .frames()
+                    .first()
+                    .map(|frame| *frame as usize)
+                    .ok_or(IpcError::BadHandle)?;
+                (base, *access, object.len().max(1))
+            }
             _ => return Err(IpcError::WrongType),
-        };
-        // The map is recorded in the caller's own space, which is what makes
-        // the address nameable afterwards and what a second process does not
-        // have. One page per frame named; a run of frames is stage 3's job.
-        let pages = match self.ipc.objects[index] {
-            Some(Object::Memory { object, .. }) => object.len().max(1),
-            _ => 1,
         };
         if let Some(process) = self.ipc.process_of_mut(me) {
             // A space is measured in pages, so the range is recorded from the
@@ -519,8 +588,8 @@ impl Memory for System {
     fn object_access(&self, handle: Handle) -> Result<Access, IpcError> {
         let me = self.sched.current();
         let index = self.ipc.resolve(me, handle)?;
-        match self.ipc.objects[index] {
-            Some(Object::Memory { access, .. }) => Ok(access),
+        match self.ipc.objects[index].as_ref().map(|held| &held.object) {
+            Some(Object::Memory { access, .. }) => Ok(*access),
             _ => Err(IpcError::WrongType),
         }
     }
