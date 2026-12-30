@@ -428,6 +428,26 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
         .push_str("\n");
     line(text.as_str().as_bytes());
 
+    // A file of this name may already be there, from an earlier run. It is
+    // replaced in place rather than duplicated: the same directory slot and the
+    // same first cluster, so a second run does not fill the volume with copies
+    // of the same name.
+    let mut root_scan = [0u8; 512];
+    let mut existing_cluster = 0u64;
+    let mut existing_slot = usize::MAX;
+    let wanted = b"LUBB    TXT";
+    if read(cluster_lba(root_cluster as u64), &mut root_scan) {
+        for entry in 0..16usize {
+            if &root_scan[entry * 32..entry * 32 + 11] == wanted {
+                existing_slot = entry * 32;
+                existing_cluster = (((root_scan[entry * 32 + 20] as u32) << 16)
+                    | ((root_scan[entry * 32 + 21] as u32) << 24)
+                    | (root_scan[entry * 32 + 26] as u32)
+                    | ((root_scan[entry * 32 + 27] as u32) << 8)) as u64;
+            }
+        }
+    }
+
     // A free cluster, from the first FAT.
     let mut free_cluster = 0u64;
     let mut fat_sector = reserved;
@@ -449,6 +469,14 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
             }
         }
         fat_sector += 1;
+    }
+    if existing_cluster >= 2 {
+        free_cluster = existing_cluster;
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("file: LUBB.TXT is already there, replacing it in cluster ")
+            .push_u64(free_cluster)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
     }
     if free_cluster == 0 {
         line(b"file: DEFECT, the volume has no free cluster\n");
@@ -499,12 +527,14 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
         line(b"file: DEFECT, the root directory did not read\n");
         return false;
     }
-    let mut slot_offset = usize::MAX;
-    for entry in 0..16usize {
-        let first = root[entry * 32];
-        if first == 0x00 || first == 0xe5 {
-            slot_offset = entry * 32;
-            break;
+    let mut slot_offset = existing_slot;
+    if slot_offset == usize::MAX {
+        for entry in 0..16usize {
+            let first = root[entry * 32];
+            if first == 0x00 || first == 0xe5 {
+                slot_offset = entry * 32;
+                break;
+            }
         }
     }
     if slot_offset == usize::MAX {
@@ -566,7 +596,191 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
     if !found {
         line(b"file: DEFECT, the file did not read back\n");
     }
-    found
+
+    // A file that does not fit in one cluster, because a chain of one is not a
+    // chain. Three clusters, 1500 bytes, and the same ordering: every data
+    // sector, then every FAT entry, then the entry that names the first one.
+    let mut chain = [0u64; 3];
+    let mut found_clusters = 0usize;
+    // The same rule as the first file: a BIG.TXT that is already there is
+    // replaced in place, walking the chain the volume holds rather than adding a
+    // second file with the same name.
+    let big_wanted = b"BIG     TXT";
+    let mut big_slot = usize::MAX;
+    let mut root_now = [0u8; 512];
+    if read(cluster_lba(root_cluster as u64), &mut root_now) {
+        for entry in 0..16usize {
+            if &root_now[entry * 32..entry * 32 + 11] == big_wanted {
+                big_slot = entry * 32;
+                let mut cluster = (((root_now[entry * 32 + 20] as u32) << 16)
+                    | ((root_now[entry * 32 + 21] as u32) << 24)
+                    | (root_now[entry * 32 + 26] as u32)
+                    | ((root_now[entry * 32 + 27] as u32) << 8)) as u64;
+                while found_clusters < chain.len() && cluster >= 2 {
+                    chain[found_clusters] = cluster;
+                    found_clusters += 1;
+                    let entry_sector = reserved + (cluster * 4) / 512;
+                    let entry_offset = ((cluster * 4) % 512) as usize;
+                    if !read(entry_sector, &mut fat_bytes) {
+                        break;
+                    }
+                    let next = (fat_bytes[entry_offset] as u32)
+                        | ((fat_bytes[entry_offset + 1] as u32) << 8)
+                        | ((fat_bytes[entry_offset + 2] as u32) << 16)
+                        | ((fat_bytes[entry_offset + 3] as u32) << 24);
+                    cluster = if next >= 0x0fff_fff8 { 0 } else { next as u64 };
+                }
+            }
+        }
+    }
+    let mut scan = reserved;
+    while scan < reserved + fat_size && found_clusters < chain.len() {
+        if !read(scan, &mut fat_bytes) {
+            break;
+        }
+        for entry in 0..128usize {
+            let value = (fat_bytes[entry * 4] as u32)
+                | ((fat_bytes[entry * 4 + 1] as u32) << 8)
+                | ((fat_bytes[entry * 4 + 2] as u32) << 16)
+                | ((fat_bytes[entry * 4 + 3] as u32) << 24);
+            let cluster = scan.saturating_sub(reserved) * 128 + entry as u64;
+            if cluster >= 2 && value == 0 && found_clusters < chain.len() {
+                chain[found_clusters] = cluster;
+                found_clusters += 1;
+            }
+        }
+        scan += 1;
+    }
+    if found_clusters < chain.len() {
+        line(b"file: DEFECT, not enough free clusters for the chain\n");
+        return found;
+    }
+    let big_size = 1500usize;
+    let mut written = 0usize;
+    for (index, cluster) in chain.iter().enumerate() {
+        let mut sector = [0u8; 512];
+        for offset in 0..512 {
+            if written < big_size {
+                sector[offset] = b"abcdefghijklmnopqrstuvwxyz"[written % 26];
+                written += 1;
+            }
+        }
+        if !write(cluster_lba(*cluster), &sector) {
+            line(b"file: DEFECT, a chain sector would not write\n");
+            return found;
+        }
+        let _ = index;
+    }
+    for (index, cluster) in chain.iter().enumerate() {
+        let entry_sector = reserved + (cluster * 4) / 512;
+        let entry_offset = ((cluster * 4) % 512) as usize;
+        for copy in 0..fats {
+            if !read(entry_sector + copy * fat_size, &mut fat_bytes) {
+                return found;
+            }
+            let next: u32 = if index + 1 < chain.len() {
+                chain[index + 1] as u32
+            } else {
+                0x0fff_ffff
+            };
+            fat_bytes[entry_offset] = (next & 0xff) as u8;
+            fat_bytes[entry_offset + 1] = ((next >> 8) & 0xff) as u8;
+            fat_bytes[entry_offset + 2] = ((next >> 16) & 0xff) as u8;
+            fat_bytes[entry_offset + 3] = ((next >> 24) & 0xff) as u8;
+            if !write(entry_sector + copy * fat_size, &fat_bytes) {
+                line(b"file: DEFECT, a chain fat entry would not write\n");
+                return found;
+            }
+        }
+    }
+    // The directory entry for the chain, in the next free slot.
+    let mut root = [0u8; 512];
+    if !read(cluster_lba(root_cluster as u64), &mut root) {
+        return found;
+    }
+    let mut slot_offset = big_slot;
+    if slot_offset == usize::MAX {
+        for entry in 0..16usize {
+            let first = root[entry * 32];
+            if first == 0x00 || first == 0xe5 {
+                slot_offset = entry * 32;
+                break;
+            }
+        }
+    }
+    if slot_offset == usize::MAX {
+        line(b"file: DEFECT, no room for the second file\n");
+        return found;
+    }
+    let big_name = b"BIG     TXT";
+    for index in 0..11 {
+        root[slot_offset + index] = big_name[index];
+    }
+    root[slot_offset + 11] = 0x20;
+    root[slot_offset + 20] = ((chain[0] >> 16) & 0xff) as u8;
+    root[slot_offset + 21] = ((chain[0] >> 24) & 0xff) as u8;
+    root[slot_offset + 26] = (chain[0] & 0xff) as u8;
+    root[slot_offset + 27] = ((chain[0] >> 8) & 0xff) as u8;
+    root[slot_offset + 28] = (big_size & 0xff) as u8;
+    root[slot_offset + 29] = ((big_size >> 8) & 0xff) as u8;
+    if !write(cluster_lba(root_cluster as u64), &root) {
+        line(b"file: DEFECT, the second directory entry would not write\n");
+        return found;
+    }
+
+    // Read it back by walking the chain the FAT now holds, not the one we
+    // remember, and compare every byte.
+    let mut read_bytes = 0usize;
+    let mut same = true;
+    let mut cluster = chain[0];
+    let mut guard = 0;
+    while read_bytes < big_size && guard < 64 {
+        let mut sector = [0u8; 512];
+        if !read(cluster_lba(cluster), &mut sector) {
+            same = false;
+            break;
+        }
+        for offset in 0..512 {
+            if read_bytes < big_size {
+                let expected = b"abcdefghijklmnopqrstuvwxyz"[read_bytes % 26];
+                if sector[offset] != expected {
+                    same = false;
+                }
+                read_bytes += 1;
+            }
+        }
+        let entry_sector = reserved + (cluster * 4) / 512;
+        let entry_offset = ((cluster * 4) % 512) as usize;
+        if !read(entry_sector, &mut fat_bytes) {
+            same = false;
+            break;
+        }
+        let next = (fat_bytes[entry_offset] as u32)
+            | ((fat_bytes[entry_offset + 1] as u32) << 8)
+            | ((fat_bytes[entry_offset + 2] as u32) << 16)
+            | ((fat_bytes[entry_offset + 3] as u32) << 24);
+        if next >= 0x0fff_fff8 {
+            break;
+        }
+        cluster = next as u64;
+        guard += 1;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("file: BIG.TXT in clusters ")
+        .push_u64(chain[0])
+        .push_str("-")
+        .push_u64(chain[2])
+        .push_str(", ")
+        .push_u64(read_bytes as u64)
+        .push_str(" bytes walked through the fat, ")
+        .push_str(if same && read_bytes == big_size {
+            "identical"
+        } else {
+            "DIFFERENT"
+        })
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    found && same && read_bytes == big_size
 }
 
 /// Identifies the device on a port and prints its model, then reads sector zero
