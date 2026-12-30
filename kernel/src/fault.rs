@@ -583,6 +583,10 @@ pub static USER_FRAME: ::core::sync::atomic::AtomicU64 =
     ::core::sync::atomic::AtomicU64::new(0);
 
 #[no_mangle]
+/// Set once, so a bad frame is reported once rather than sixty times a second.
+static REPORTED_FRAME: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
 pub extern "C" fn irq_handle(frame: *mut Frame) {
     // SAFETY: the stub built this frame on the stack the CPU switched to.
     let vector = unsafe { (*frame).vector } as u8;
@@ -595,6 +599,27 @@ pub extern "C" fn irq_handle(frame: *mut Frame) {
     if from_user {
         USER_INTERRUPTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
         USER_FRAME.store(frame as usize as u64, ::core::sync::atomic::Ordering::Relaxed);
+        // What the frame says it will return to, checked before the iretq uses
+        // it. A return to ring 3 with a segment that is not the user's is a
+        // general protection fault inside the return, three instructions later,
+        // with the numbers already lost - which is exactly how one machine
+        // failed this kernel while two others booted it. Printing the frame here
+        // costs a comparison per interrupt and turns that mystery into a line.
+        let cs = unsafe { (*frame).cs };
+        let ss = unsafe { (*frame).ss };
+        if (cs != 0x33 || ss != 0x2B) && !REPORTED_FRAME.swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("irq: DEFECT, a frame returns to ring 3 with cs ")
+                .push_hex(cs)
+                .push_str(" ss ")
+                .push_hex(ss)
+                .push_str(" rip ")
+                .push_hex(unsafe { (*frame).rip })
+                .push_str(" rsp ")
+                .push_hex(unsafe { (*frame).rsp })
+                .push_str("\n");
+            crate::boot::debug_print(text.as_str());
+        }
     }
     crate::core::interrupts::dispatch(vector);
 }

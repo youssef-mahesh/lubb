@@ -301,9 +301,30 @@ extern "C" {
     // program's own stack address.\n
     mov rdx, qword ptr [rsp]\n
     add rsp, 16\n
-    mov rsp, rdx\n
+    // The user's data segments, put back. The entry loaded the kernel's so the
+    // kernel could touch its own memory; leaving them there runs ring 3 with a
+    // DPL-0 data segment, which the next ordinary memory access faults on.\n
+    mov r8d, 0x2B\n
+    mov ds, r8w\n
+    mov es, r8w\n
+    // Back to ring 3 with an iretq and the selectors written out, not with
+    // SYSRET. SYSRET builds CS and SS from STAR by arithmetic, and a machine
+    // whose processor answers that arithmetic differently returns a frame whose
+    // SS is not the user's - which is a General Protection fault three
+    // instructions later, inside the next interrupt's return, with the numbers
+    // already lost. A frame with 0x2B and 0x33 in it is the same on every
+    // processor, and this path is not hot enough for the cycles to matter.\n
+    // Interrupts off while the frame is built: the top of this stack is the one
+    // the CPU switches to for an interrupt from ring 3, so a tick between the
+    // pushes would land on the frame.\n
+    cli\n
+    push 0x2B\n
+    push rdx\n
+    push 0x202\n
+    push 0x33\n
+    push rcx\n
     swapgs\n
-    sysretq\n
+    iretq\n
 2:  mov rsp, qword ptr [rip + RETURN_RSP]\n
     mov rbx, qword ptr [rip + SAVED + 0]\n
     mov rbp, qword ptr [rip + SAVED + 8]\n
