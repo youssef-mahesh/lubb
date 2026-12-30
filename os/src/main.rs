@@ -1471,6 +1471,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             handle,
         }
     };
+    // What the device seam costs, on the machine: the same request answered by
+    // a call through the trait and by a message to a server thread. Run here,
+    // with the drivers probed and the machine otherwise idle, so the numbers
+    // are of the seam and not of whatever the desktop is doing.
+    kernel::device_bench::run();
+
     // The glass rebuild's cost, measured around the loop that does it. It is on
     // the panel as well as in the boot line, because the boot line is a
     // snapshot and this is the number that will move.
