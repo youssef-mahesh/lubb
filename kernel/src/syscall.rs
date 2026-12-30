@@ -363,10 +363,10 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         FILE_WRITE => file_write(a as i64, b as usize, c as usize),
         FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
         MEMORY_MAP => memory_map(a as usize),
-        WINDOW_CREATE => crate::windows::create(a),
-        WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
-        WINDOW_PRESENT => crate::windows::present(a as usize),
-        WINDOW_INFO => window_info(a as usize, b as usize),
+        WINDOW_CREATE => window_create(),
+        WINDOW_ATTACH => window_attach(a as u32, b != 0),
+        WINDOW_PRESENT => window_present(a as u32),
+        WINDOW_INFO => window_info(a as u32, b as usize),
         WINDOW_COUNT => crate::windows::count() as i64,
         EXIT => exit(a as i32),
         YIELD => yield_now(),
@@ -711,7 +711,54 @@ fn file_list(pointer: usize, len: usize) -> i64 {
 /// memory: width, height, and whether a frame has been presented. A program
 /// that had to be told these at build time could not use a window it did not
 /// open itself.
-fn window_info(index: usize, pointer: usize) -> i64 {
+/// A window is made for the process the kernel says is running, never for a
+/// process the program names. The argument is still accepted so the syscall
+/// number keeps its shape, and it is deliberately not read.
+fn window_create() -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.create_window() {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
+    }
+}
+
+/// Mapping a surface is a capability decision: the handle must carry MAP_READ,
+/// and a writable map also needs MAP_WRITE. A compositor holds a read-only
+/// handle and cannot write a client's pixels even if it asks.
+fn window_attach(handle: u32, writable: bool) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let mut rights = Rights::MAP_READ;
+    if writable {
+        rights = rights.union(Rights::MAP_WRITE);
+    }
+    match system.window(handle, rights) {
+        Ok(index) => crate::windows::attach(index, writable),
+        Err(err) => error_code(err),
+    }
+}
+
+fn window_present(handle: u32) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.window(handle, Rights::CONTROL) {
+        Ok(index) => crate::windows::present(index),
+        Err(err) => error_code(err),
+    }
+}
+
+fn window_info(handle: u32, pointer: usize) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let index = match system.window(handle, Rights::MAP_READ) {
+        Ok(index) => index,
+        Err(err) => return error_code(err),
+    };
     let facts = match crate::windows::info(index) {
         Some(facts) => facts,
         None => return EBADF,

@@ -55,6 +55,9 @@ struct Call {
 enum Object {
     Endpoint(Endpoint),
     Memory { object: MemoryObject, access: Access, owner: u32 },
+    /// A window's surface. The index is the window table's, and the owner is
+    /// the kernel's record of which process made it - not an argument.
+    Window { index: usize, owner: u32 },
     /// An open file. The file's own state - its position, its size - lives in
     /// the object, so two handles to one file share one position, which is what
     /// a descriptor means everywhere else. What a holder may do with it is the
@@ -68,6 +71,7 @@ impl Object {
             Object::Endpoint(endpoint) => endpoint.owner,
             Object::Memory { owner, .. } => *owner,
             Object::File { owner, .. } => *owner,
+            Object::Window { owner, .. } => *owner,
         }
     }
 }
@@ -250,6 +254,75 @@ impl Ipc {
             }) => Ok(file),
             _ => Err(IpcError::WrongType),
         }
+    }
+
+    /// Makes a window for the calling process and installs it as an object.
+    /// The owner is the process the thread acts for: a program cannot name
+    /// another process as the owner of a surface it made.
+    pub fn create_window(&mut self, thread: usize) -> Result<Handle, IpcError> {
+        let owner = self.uid_of(thread).unwrap_or(0);
+        let index = crate::windows::create(owner as u64);
+        if index < 0 {
+            return Err(IpcError::NoRoom);
+        }
+        // The maker gets every right there is over its own surface: read it,
+        // write it, and say a frame is ready.
+        self.install(
+            thread,
+            Object::Window {
+                index: index as usize,
+                owner,
+            },
+            Rights::MAP_READ
+                .union(Rights::MAP_WRITE)
+                .union(Rights::CONTROL),
+        )
+    }
+
+    /// The window a handle names, if it names one and carries every right
+    /// asked for. A compositor maps a window with MAP_READ and never gets
+    /// MAP_WRITE, which is the whole of the boundary between the two.
+    pub fn window(&self, thread: usize, handle: Handle, rights: Rights) -> Result<usize, IpcError> {
+        let (index, held) = self.resolve_with(thread, handle)?;
+        if !held.contains(rights) {
+            return Err(IpcError::NotPermitted);
+        }
+        match self.objects.get(index).and_then(|held| held.as_ref()) {
+            Some(Held {
+                object: Object::Window { index, .. },
+                ..
+            }) => Ok(*index),
+            _ => Err(IpcError::WrongType),
+        }
+    }
+
+    /// A second handle to the object `handle` names, carrying at most the
+    /// rights the first one carries. This is attenuation: the new handle's
+    /// rights are the intersection of what the caller holds and what it asks
+    /// for, so a holder can hand itself or another a narrower handle and can
+    /// never widen one. The object gains a reference, because there are now two
+    /// handles naming it.
+    pub fn attenuate(
+        &mut self,
+        thread: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        let (index, held) = self.resolve_with(thread, handle)?;
+        let narrowed = held.intersect(rights);
+        if narrowed.is_empty() {
+            return Err(IpcError::NotPermitted);
+        }
+        let installed = self
+            .process_of_mut(thread)
+            .ok_or(IpcError::BadHandle)?
+            .handles
+            .insert(index, narrowed)
+            .ok_or(IpcError::NoRoom)?;
+        if let Some(held) = self.objects[index].as_mut() {
+            held.refs = held.refs.saturating_add(1);
+        }
+        Ok(installed)
     }
 
     /// Drops one reference to the object in `index`, and frees the slot when it
@@ -658,6 +731,18 @@ impl System {
         rights: Rights,
     ) -> Result<Handle, IpcError> {
         self.ipc.install_file(holder, file, rights)
+    }
+
+    /// Makes a window for the calling process and answers its handle.
+    pub fn create_window(&mut self) -> Result<Handle, IpcError> {
+        let thread = self.sched.current();
+        self.ipc.create_window(thread)
+    }
+
+    /// The window a handle names, if the handle carries the rights asked for.
+    pub fn window(&self, handle: Handle, rights: Rights) -> Result<usize, IpcError> {
+        let thread = self.sched.current();
+        self.ipc.window(thread, handle, rights)
     }
 
     /// The file a handle names, if the handle carries the rights asked for.

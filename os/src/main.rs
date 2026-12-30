@@ -690,6 +690,7 @@ fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
 /// the expected bytes and the bytes the driver returned are compared as bytes.
 fn fixture_tests() {
     file_rights_check();
+    window_rights_check();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -723,6 +724,53 @@ fn fixture_tests() {
     }
 }
 
+
+/// Proves the window boundary: a surface is an object, its owner is the
+/// process the kernel says is running rather than an argument, and mapping it
+/// writable needs the right to write it. A handle narrowed to MAP_READ maps the
+/// window for reading and is refused a writable map with EACCES.
+fn window_rights_check() {
+    let mut ipc = kernel::ipc::Ipc::new();
+    let handle = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("window: DEFECT, the surface was not made\n");
+            return;
+        }
+    };
+    let read_only = match ipc.attenuate(0, handle, abi::ipc::Rights::MAP_READ) {
+        Ok(narrowed) => narrowed,
+        Err(_) => {
+            boot::debug_print("window: DEFECT, the handle was not narrowed\n");
+            return;
+        }
+    };
+    let refused = match ipc.window(0, read_only, abi::ipc::Rights::MAP_WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "window: a writable map through a MAP_READ handle, -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let allowed = match ipc.window(0, read_only, abi::ipc::Rights::MAP_READ) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    };
+    kernel::memory::print_line("window: a read map through the same handle ", allowed, "");
+    // A handle one generation on from a real one: the same slot, and not the
+    // number this table issued. This is what guessing a handle looks like.
+    let guessed = match ipc.window(0, handle.wrapping_add(1 << 4), abi::ipc::Rights::MAP_READ) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "window: a handle this process does not hold, -9 is EBADF ",
+        guessed as usize,
+        "",
+    );
+}
 
 /// Proves that the authority to write a file is the rights on the handle and not
 /// a flag in the filesystem, and it runs here because here the volume is known
