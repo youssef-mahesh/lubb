@@ -662,16 +662,12 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         let code_frame_two = kernel::memory::user_frame().expect("a frame for the second code");
         let stack_frame_two = kernel::memory::user_frame().expect("a frame for the second stack");
         kernel::memory::fill_frame(code_frame_two, &second);
-        let mut probe_before = 0u64;
-        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
-            probe_before |= (*byte as u64) << (index * 8);
+        say_frame("point a: before the switch,", data_frame);
+        match kernel::memory::leaf_phys(space, data_page as usize) {
+            Some(frame) => kernel::memory::print_line("point a: the first space maps that address to frame ", frame, ""),
+            None => boot::debug_print("point a: the first space maps that address to nothing\n"),
         }
-        kernel::memory::print_line("probe: the first page before the second space ", probe_before as usize, "");
-        let mut probe_after = 0u64;
-        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
-            probe_after |= (*byte as u64) << (index * 8);
-        }
-        kernel::memory::print_line("probe: after building the root ", probe_after as usize, "");
+        say_frame("point b: after building the root,", data_frame);
         kernel::memory::switch_to_root(space_two);
         kernel::memory::print_line("boundary: the second process has root ", space_two, "");
         if let Err(error) = kernel::memory::map_user_page(second_code, code_frame_two, false, true) {
@@ -696,11 +692,7 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // SAFETY: written here, read after the ring 3 excursion, both on the
         // boot thread.
         unsafe { BEFORE_WORD = before };
-        let mut probe_mapped = 0u64;
-        for (index, byte) in kernel::memory::read_frame(data_frame, 0, 8).iter().enumerate() {
-            probe_mapped |= (*byte as u64) << (index * 8);
-        }
-        kernel::memory::print_line("probe: after mapping its pages ", probe_mapped as usize, "");
+        say_frame("point c: on the second space's root,", data_frame);
         kernel::fault::RECOVER.store(true, ::core::sync::atomic::Ordering::Relaxed);
         boot::debug_print("boundary: the second process enters ring 3 and writes to the first one's page\n");
         // SAFETY: its code and stack are mapped for ring 3 in its own space,
@@ -732,6 +724,13 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             });
         boot::debug_print(text.as_str());
         kernel::memory::restore_root();
+        say_frame("point e: back on the kernel's own root,", data_frame);
+        value = frame_word(data_frame);
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("point e: the word is ")
+            .push_hex(value)
+            .push_str("\n");
+        boot::debug_print(text.as_str());
         boot::debug_print("boundary: back on the kernel's own root\n");
     }
     // The boundary probe masked interrupts to swap the GDT. The desktop below
@@ -1471,6 +1470,29 @@ extern "C" fn display_server(arg: usize) -> ! {
             system.sched.finish()
         }
     }
+}
+
+/// Reads eight bytes of a frame through the kernel's own map and returns them
+/// as a word.
+fn frame_word(frame: usize) -> u64 {
+    let mut value = 0u64;
+    for (index, byte) in kernel::memory::read_frame(frame, 0, 8).iter().enumerate() {
+        value |= (*byte as u64) << (index * 8);
+    }
+    value
+}
+
+/// Says what a frame holds, with the frame's own address in front of it, so a
+/// reading can be tied to the memory it came from.
+fn say_frame(label: &str, frame: usize) {
+    let mut text = abi::fmt::Buf::new();
+    text.push_str(label)
+        .push_str(" frame ")
+        .push_hex(frame as u64)
+        .push_str(" holds ")
+        .push_hex(frame_word(frame))
+        .push_str("\n");
+    boot::debug_print(text.as_str());
 }
 
 fn error_code(error: abi::ipc::IpcError) -> usize {
