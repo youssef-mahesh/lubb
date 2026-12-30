@@ -960,6 +960,7 @@ pub fn start(bar: u64) {
                                     .push_str(ip_text(address).as_str())
                                     .push_str(", our address is ours\n");
                                 line(text.as_str().as_bytes());
+                                crate::machine::set_network(address, GATEWAY_IP);
                                 ping(&mut card, mac, gateway_mac, address);
                                 return;
                             }

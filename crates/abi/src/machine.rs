@@ -95,6 +95,12 @@ pub const STORAGE_BYTES: usize = 26;
 /// The kernel file's size, from the directory entry on that volume. Load-time.
 pub const STORAGE_KERNEL_BYTES: usize = 27;
 
+/// The address a lease gave us and the gateway that handed it out, four bytes
+/// each in the low half of the slot. Zero when no lease was taken. Load-time.
+pub const NET_ADDRESS: usize = 28;
+/// The gateway's address, four bytes in the low half. Load-time.
+pub const NET_GATEWAY: usize = 29;
+
 /// How many slots the page holds.
 pub const SLOTS: usize = 24;
 

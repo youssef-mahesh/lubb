@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use abi::machine::{
     ARENA, BLUE, BYTES_PER_PIXEL, GREEN, HEARTBEAT, HEIGHT, INTERRUPTS, MEMORY_FREE, MEMORY_RESERVED,
-    MEMORY_USED, PLATFORM, STORAGE_BYTES, STORAGE_KERNEL_BYTES, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
+    MEMORY_USED, PLATFORM, STORAGE_BYTES, STORAGE_KERNEL_BYTES, NET_ADDRESS, NET_GATEWAY, POINTER_BUTTONS, POINTER_X, POINTER_Y, POLL_TICKS, POLL_WORST, RED, SLOTS,
     STRIDE, TIMER_LINE, UPTIME_MILLIS, WALL, WIDTH,
 };
 
@@ -44,6 +44,20 @@ pub fn set_platform(bits: u64) {
 /// own directory entry states. Zero when no volume answered.
 static STORAGE_BYTES_STATE: AtomicU64 = AtomicU64::new(0);
 static STORAGE_KERNEL_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// The lease: our address and the gateway's, four bytes each in the low half.
+static NET_ADDRESS_STATE: AtomicU64 = AtomicU64::new(0);
+static NET_GATEWAY_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes the lease once the network has one.
+pub fn set_network(address: [u8; 4], gateway: [u8; 4]) {
+    let pack = |value: [u8; 4]| -> u64 {
+        (value[0] as u64) | ((value[1] as u64) << 8) | ((value[2] as u64) << 16)
+            | ((value[3] as u64) << 24)
+    };
+    NET_ADDRESS_STATE.store(pack(address), Ordering::Relaxed);
+    NET_GATEWAY_STATE.store(pack(gateway), Ordering::Relaxed);
+}
 
 /// Publishes what storage turned out to be, once, when the volume answers.
 pub fn set_storage(bytes: u64, kernel_bytes: u64) {
@@ -86,7 +100,7 @@ pub fn update() {
         Some(wall) => (wall.hours as u64) << 16 | (wall.minutes as u64) << 8 | wall.seconds as u64,
         None => 0,
     };
-    let live: [(usize, u64); 16] = [
+    let live: [(usize, u64); 18] = [
         (INTERRUPTS, interrupts),
         (
             TIMER_LINE,
@@ -106,6 +120,8 @@ pub fn update() {
         // can tell a live page from one the loader filled and left.
         (PLATFORM, PLATFORM_BITS.load(Ordering::Relaxed)),
         (STORAGE_BYTES, STORAGE_BYTES_STATE.load(Ordering::Relaxed)),
+        (NET_ADDRESS, NET_ADDRESS_STATE.load(Ordering::Relaxed)),
+        (NET_GATEWAY, NET_GATEWAY_STATE.load(Ordering::Relaxed)),
         (STORAGE_KERNEL_BYTES, STORAGE_KERNEL_STATE.load(Ordering::Relaxed)),
         (HEARTBEAT, interrupts | 1),
     ];
