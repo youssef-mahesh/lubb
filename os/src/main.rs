@@ -256,7 +256,20 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     // so the range registered is the whole of it, not just the image: a
     // program that could only pass pointers into its text could not write
     // a buffer it built.
-    if let Err(error) = kernel::syscall::init((image.base as usize, image.stack_top as usize)) {
+    // The window a program's pointers may name is everything it was granted:
+    // the image, the stack, the surfaces and the arena the loader mapped for
+    // it. Registering only the image and the stack made a program's own buffer
+    // in its own arena an invalid pointer, which is a rule nobody could obey.
+    // The end is the further of the two: the stack sits high, the arena below
+    // it, and a window that stopped at the arena would refuse the program's own
+    // stack.
+    let arena_end = ARENA_BASE + ARENA_PAGES * elf::PAGE as usize;
+    let window_end = if image.stack_top as usize > arena_end {
+        image.stack_top as usize
+    } else {
+        arena_end
+    };
+    if let Err(error) = kernel::syscall::init((image.base as usize, window_end)) {
         boot::debug_print(error);
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
     }

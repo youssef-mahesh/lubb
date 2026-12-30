@@ -27,7 +27,13 @@ pub const PAGES: usize = (BYTES + 4095) / 4096;
 const SURFACE_PAGES: usize = 64;
 /// Where a surface is mapped into a program's space. The kernel chooses it and
 /// returns it, so a program never names an address the kernel has to trust.
-pub const AT: usize = 0x0000_0000_7000_0000;
+///
+/// 0x68000000 is chosen against the loader's map: the arena ends at 0x62000000
+/// and the machine page sits at 0x70000000, and the first version of this
+/// constant was 0x70000000 - which mapped the client's pixels over the desktop's
+/// own counters, so the desktop read 0x5a5a5a5a where its frame time should have
+/// been. A window at an address something else already uses is not a window.
+pub const AT: usize = 0x0000_0000_6800_0000;
 
 #[derive(Clone, Copy)]
 struct Window {

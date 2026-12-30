@@ -42,6 +42,7 @@ pub const WINDOW_CREATE: u64 = 40;
 pub const WINDOW_ATTACH: u64 = 41;
 pub const WINDOW_PRESENT: u64 = 42;
 pub const WINDOW_INFO: u64 = 43;
+pub const WINDOW_COUNT: u64 = 44;
 
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
@@ -206,6 +207,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
         WINDOW_PRESENT => crate::windows::present(a as usize),
         WINDOW_INFO => window_info(a as usize, b as usize),
+        WINDOW_COUNT => crate::windows::count() as i64,
         EXIT => exit(a as i32),
         YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),
