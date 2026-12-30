@@ -241,6 +241,126 @@ fn ipv4_udp(
     14 + total
 }
 
+/// Wraps a TCP segment in IPv4 and an ethernet header, filling both checksums.
+/// The TCP checksum covers the same pseudo header UDP's does, with protocol six,
+/// then the segment: RFC 793.
+fn ipv4_tcp(
+    out: &mut [u8],
+    source_mac: [u8; 6],
+    target_mac: [u8; 6],
+    source_ip: [u8; 4],
+    target_ip: [u8; 4],
+    segment: &[u8],
+) -> usize {
+    let total = 20 + segment.len();
+    for index in 0..6 {
+        out[index] = target_mac[index];
+        out[6 + index] = source_mac[index];
+    }
+    put_u16(out, 12, 0x0800);
+    out[14] = 0x45;
+    out[15] = 0;
+    put_u16(out, 16, total as u16);
+    put_u16(out, 18, 0x3333);
+    put_u16(out, 20, 0);
+    out[22] = 64;
+    out[23] = 6;
+    put_u16(out, 24, 0);
+    for index in 0..4 {
+        out[26 + index] = source_ip[index];
+        out[30 + index] = target_ip[index];
+    }
+    let header = checksum(&out[14..34]);
+    put_u16(out, 24, header);
+    for index in 0..segment.len() {
+        out[34 + index] = segment[index];
+    }
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&source_ip);
+    pseudo[4..8].copy_from_slice(&target_ip);
+    pseudo[8] = 0;
+    pseudo[9] = 6;
+    put_u16(&mut pseudo, 10, segment.len() as u16);
+    let mut sum = !checksum(&pseudo) as u32;
+    let mut index = 34;
+    while index + 1 < total + 14 {
+        sum += ((out[index] as u32) << 8) | out[index + 1] as u32;
+        index += 2;
+    }
+    if index < total + 14 {
+        sum += (out[index] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let tcp = !(sum as u16);
+    put_u16(out, 50, if tcp == 0 { 0xffff } else { tcp });
+    14 + total
+}
+
+/// One TCP segment: the twenty-byte header and no payload, which is enough for
+/// a handshake and a close. Flags are the header's byte thirteen.
+fn tcp_segment(out: &mut [u8], source_port: u16, target_port: u16, sequence: u32, acknowledgement: u32, flags: u8) -> usize {
+    for byte in out.iter_mut() {
+        *byte = 0;
+    }
+    put_u16(out, 0, source_port);
+    put_u16(out, 2, target_port);
+    put_u32(out, 4, sequence);
+    put_u32(out, 8, acknowledgement);
+    out[12] = 5 << 4;
+    out[13] = flags;
+    put_u16(out, 14, 8192);
+    put_u16(out, 16, 0);
+    put_u16(out, 18, 0);
+    20
+}
+
+/// The TCP header's fields, from a received segment.
+struct Segment {
+    source_port: u16,
+    target_port: u16,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    checksum_ok: bool,
+}
+
+fn segment_of(frame: &[u8], length: usize) -> Option<Segment> {
+    if length < 54 || get_u16(frame, 12) != 0x0800 || frame[23] != 6 {
+        return None;
+    }
+    let header = ((frame[14] & 0xf) as usize) * 4;
+    let start = 14 + header;
+    if start + 20 > length {
+        return None;
+    }
+    let tcp_length = get_u16(frame, 16) as usize - header;
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&frame[30..34]);
+    pseudo[4..8].copy_from_slice(&frame[26..30]);
+    pseudo[8] = 0;
+    pseudo[9] = 6;
+    put_u16(&mut pseudo, 10, tcp_length as u16);
+    let mut sum = !checksum(&pseudo) as u32;
+    let mut index = start;
+    while index + 1 < start + tcp_length {
+        sum += ((frame[index] as u32) << 8) | frame[index + 1] as u32;
+        index += 2;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    Some(Segment {
+        source_port: get_u16(frame, start),
+        target_port: get_u16(frame, start + 2),
+        sequence: get_u32(frame, start + 4),
+        acknowledgement: get_u32(frame, start + 8),
+        flags: frame[start + 13],
+        checksum_ok: !(sum as u16) == 0,
+    })
+}
+
 /// Wraps an ICMP message in IPv4 and an ethernet header.
 fn ipv4_icmp(
     out: &mut [u8],
@@ -317,6 +437,169 @@ fn dhcp_message(out: &mut [u8], kind: u8, mac: [u8; 6], xid: u32, requested: Opt
     out[at] = 255;
     at += 1;
     at.max(300)
+}
+
+/// One segment out, one segment in, with the reply's fields returned. The
+/// buffers come from the caller so the closure that used to be here could stop
+/// borrowing them twice.
+#[allow(clippy::too_many_arguments)]
+fn tcp_send_wait(
+    card: &mut Card,
+    mac: [u8; 6],
+    gateway_mac: [u8; 6],
+    our_ip: [u8; 4],
+    peer: [u8; 4],
+    port: u16,
+    our_port: u16,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    frame: &mut [u8],
+    segment: &mut [u8],
+) -> Option<Segment> {
+    let length = tcp_segment(segment, our_port, port, sequence, acknowledgement, flags);
+    let total = ipv4_tcp(frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
+    if !card.send(&frame[..total]) {
+        return None;
+    }
+    for _ in 0..8 {
+        let received = card.receive(frame, 4_000_000)?;
+        if let Some(reply) = segment_of(frame, received) {
+            if reply.source_port == port && reply.target_port == our_port {
+                return Some(reply);
+            }
+        }
+    }
+    None
+}
+
+/// A TCP connection opened and closed, with every number checked: the
+/// handshake's two acknowledgements and the close's two. Nothing is sent in
+/// between, because a handshake that completes is the proof that the segment
+/// path works and a payload would only add a second thing that could be wrong.
+fn tcp_exchange(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4], peer: [u8; 4], port: u16) {
+    let our_port: u16 = 40000;
+    let mut sequence: u32 = 1000;
+    let mut frame = [0u8; BUFFER];
+    let mut segment = [0u8; 20];
+
+    let syn = tcp_send_wait(card, mac, gateway_mac, our_ip, peer, port, our_port, sequence, 0, 0x02, &mut frame, &mut segment);
+    let syn = match syn {
+        Some(syn) => syn,
+        None => {
+            line(b"net: tcp, no answer to the syn\n");
+            return;
+        }
+    };
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("net: tcp syn/ack flags ")
+        .push_hex(syn.flags as u64)
+        .push_str(", sequence ")
+        .push_u64(syn.sequence as u64)
+        .push_str(", acknowledgement ")
+        .push_u64(syn.acknowledgement as u64)
+        .push_str(", checksum ")
+        .push_str(if syn.checksum_ok { "verifies" } else { "DOES NOT verify" })
+        .push_str(if syn.flags & 0x12 == 0x12 && syn.acknowledgement == sequence + 1 {
+            ", which completes the handshake"
+        } else {
+            ", which does NOT complete the handshake"
+        })
+        .push_str("\n");
+    line(text.as_str().as_bytes());
+    if syn.flags & 0x12 != 0x12 || syn.acknowledgement != sequence + 1 {
+        return;
+    }
+
+    // The third segment of the handshake, then the close.
+    sequence += 1;
+    let peer_sequence = syn.sequence + 1;
+    // The third segment is an acknowledgement on its own, and an
+    // acknowledgement is never answered: that is what TCP does, not a fault.
+    let length = tcp_segment(&mut segment, our_port, port, sequence, peer_sequence, 0x10);
+    let total = ipv4_tcp(&mut frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
+    if !card.send(&frame[..total]) {
+        line(b"net: tcp, the handshake's third segment was not transmitted\n");
+        return;
+    }
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("net: tcp established, acknowledging ")
+            .push_u64(peer_sequence as u64)
+            .push_str(" after their ")
+            .push_u64(syn.sequence as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+
+    // Close: our fin, their fin and ack, our ack.
+    let fin = tcp_send_wait(card, mac, gateway_mac, our_ip, peer, port, our_port, sequence, peer_sequence, 0x11, &mut frame, &mut segment);
+    match fin {
+        Some(reply) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("net: tcp close, flags ")
+                .push_hex(reply.flags as u64)
+                .push_str(", sequence ")
+                .push_u64(reply.sequence as u64)
+                .push_str(", acknowledgement ")
+                .push_u64(reply.acknowledgement as u64)
+                .push_str(", checksum ")
+                .push_str(if reply.checksum_ok { "verifies" } else { "DOES NOT verify" })
+                .push_str(if reply.acknowledgement == sequence + 1 {
+                    ", which acknowledges our fin\n"
+                } else {
+                    ", which does NOT acknowledge our fin\n"
+                });
+            line(text.as_str().as_bytes());
+            if reply.acknowledgement == sequence + 1 {
+                // Our fin is acknowledged. Their fin is a separate segment and
+                // the name server sends it when it has nothing more to say, so
+                // wait for it rather than assume it.
+                let theirs = tcp_send_wait(
+                    card,
+                    mac,
+                    gateway_mac,
+                    our_ip,
+                    peer,
+                    port,
+                    our_port,
+                    sequence + 1,
+                    reply.sequence + 1,
+                    0x10,
+                    &mut frame,
+                    &mut segment,
+                );
+                match theirs {
+                    Some(fin) if fin.flags & 0x01 != 0 => {
+                        let mut text = abi::fmt::Buf::new();
+                        text.push_str("net: tcp closed by the peer, flags ")
+                            .push_hex(fin.flags as u64)
+                            .push_str(", sequence ")
+                            .push_u64(fin.sequence as u64)
+                            .push_str("\n");
+                        line(text.as_str().as_bytes());
+                        let _ = tcp_send_wait(
+                            card,
+                            mac,
+                            gateway_mac,
+                            our_ip,
+                            peer,
+                            port,
+                            our_port,
+                            sequence + 2,
+                            fin.sequence + 1,
+                            0x10,
+                            &mut frame,
+                            &mut segment,
+                        );
+                        line(b"net: tcp closed, both sides acknowledged\n");
+                    }
+                    _ => line(b"net: tcp, our fin acknowledged, theirs still open\n"),
+                }
+            }
+        }
+        None => line(b"net: tcp, the fin went unanswered\n"),
+    }
 }
 
 /// One ICMP echo request to the gateway, with the reply checked rather than
@@ -962,6 +1245,10 @@ pub fn start(bar: u64) {
                                 line(text.as_str().as_bytes());
                                 crate::machine::set_network(address, GATEWAY_IP);
                                 ping(&mut card, mac, gateway_mac, address);
+                                // The name server answers on tcp 53 as well as
+                                // udp, which makes it the one port on this
+                                // network that will complete a handshake.
+                                tcp_exchange(&mut card, mac, gateway_mac, address, DNS_IP, 53);
                                 return;
                             }
                             if kind == 6 {
