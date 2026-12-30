@@ -317,6 +317,11 @@ impl<B: Blocks> Fat32<B> {
         self.read(entry, out)
     }
 
+    /// One sector, for a reader that walks a chain itself.
+    pub fn sector_into(&self, lba: u64, out: &mut [u8; 512]) -> bool {
+        self.blocks.sector(lba, out)
+    }
+
     /// A path as an 8.3 entry name: "LUBB.TXT" becomes "LUBB    TXT".
     pub fn name(path: &str) -> Option<[u8; 11]> {
         let bytes = path.as_bytes();

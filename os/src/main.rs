@@ -49,6 +49,30 @@ fn syscall_call(number: u32, pointer: u64, len: u64, slot: u64, code: &mut [u8; 
     emit(&[0x48, 0xA3], &slot.to_le_bytes(), code, at);
 }
 
+/// One syscall whose length comes from a word in the program's memory, so a
+/// program can print what a read returned instead of guessing a length.
+fn print_slot(pointer: u64, len_slot: u64, code: &mut [u8; 4096], at: &mut usize) {
+    // movabs rax, len_slot; mov rsi, [rax] - absolute disp32 cannot reach the
+    // program's page at 0x8000002000, and truncating it faults on a low address.
+    emit(&[0x48, 0xB8], &len_slot.to_le_bytes(), code, at);
+    emit(&[0x48, 0x8B, 0x30], &[], code, at);
+    emit(&[0x48, 0xC7, 0xC0], &60u32.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBF], &pointer.to_le_bytes(), code, at);
+    emit(&[0x0F, 0x05], &[], code, at);
+}
+
+/// A syscall whose first argument comes from a word in memory.
+fn call_with_slot(number: u32, slot: u64, second: u64, third: u64, out: u64, code: &mut [u8; 4096], at: &mut usize) {
+    // movabs rax, slot; mov rdi, [rax]
+    emit(&[0x48, 0xB8], &slot.to_le_bytes(), code, at);
+    emit(&[0x48, 0x8B, 0x38], &[], code, at);
+    emit(&[0x48, 0xC7, 0xC0], &number.to_le_bytes(), code, at);
+    emit(&[0x48, 0xBE], &second.to_le_bytes(), code, at);
+    emit(&[0x48, 0xC7, 0xC2], &(third as u32).to_le_bytes(), code, at);
+    emit(&[0x0F, 0x05], &[], code, at);
+    emit(&[0x48, 0xA3], &out.to_le_bytes(), code, at);
+}
+
 /// Loads one image and runs it: a fresh root, the segments where the file says
 /// and with the flags the file asks for, a stack at the image's stack top, the
 /// counters page, and the entry point in ring 3. The same function for every
@@ -296,6 +320,77 @@ pub extern "C" fn _start() -> ! {
 /// hash printed at boot can be compared with the one printed at build time: a
 /// frame that does not carry a change is not evidence about the change, and a
 /// stale program image has already cost one wrong conclusion.
+/// A program that is not the desktop, doing what a program does with a file:
+/// open it by name, read it, print what came back, close it, then the
+/// directory. It runs after the storage service has mounted a volume, because
+/// a file API that answers before there is a volume answers nothing.
+fn file_program() {
+    let user_code = 0x0000_0080_0000_0000usize;
+    let user_stack = 0x0000_0080_0010_0000usize;
+    let data_page = 0x0000_0080_0000_2000u64;
+    let name = b"LIMINE~1.CON";
+    kernel::files::describe(name);
+    let mut code = [0u8; 4096];
+    let mut at = 0usize;
+    // open(name, length) -> descriptor, read(descriptor, buffer, 64) -> bytes,
+    // print the bytes, close(descriptor), list(buffer, 200) -> bytes, print.
+    syscall_call(30, data_page + 0x100, name.len() as u64, data_page + 0x40, &mut code, &mut at);
+    call_with_slot(31, data_page + 0x40, data_page + 0x200, 64, data_page + 0x48, &mut code, &mut at);
+    print_slot(data_page + 0x200, data_page + 0x48, &mut code, &mut at);
+    call_with_slot(32, data_page + 0x40, 0, 0, data_page + 0x58, &mut code, &mut at);
+    syscall_call(33, data_page + 0x300, 200, data_page + 0x50, &mut code, &mut at);
+    print_slot(data_page + 0x300, data_page + 0x50, &mut code, &mut at);
+    syscall_call(0, 0, 0, data_page + 0x60, &mut code, &mut at);
+    emit(&[0x0F, 0x0B], &[], &mut code, &mut at);
+
+    let code_frame = kernel::memory::user_frame().expect("a frame for the file program's code");
+    let data_frame = kernel::memory::user_frame().expect("a frame for the file program's data");
+    let stack_frame = kernel::memory::user_frame().expect("a frame for the file program's stack");
+    kernel::memory::fill_frame(code_frame, &code);
+    // The name lives in the program's own page: the kernel is handed a pointer
+    // into the program's memory, not a string of its own.
+    // SAFETY: the data frame is the kernel's until the program runs.
+    unsafe {
+        let base = kernel::memory::direct(data_frame);
+        for (index, byte) in name.iter().enumerate() {
+            base.add(0x100 + index).write_volatile(*byte);
+        }
+    }
+    let space = kernel::memory::build_kernel_space().expect("a space for the file program");
+    kernel::memory::switch_to_root(space);
+    for (address, frame, write, execute) in [
+        (user_code, code_frame, false, true),
+        (data_page as usize, data_frame, true, false),
+        (user_stack, stack_frame, true, false),
+    ] {
+        if let Err(error) = kernel::memory::map_user_page(address, frame, write, execute) {
+            boot::debug_print(error);
+            // SAFETY: a mapping failure here is a kernel defect, not a program's.
+            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+    boot::debug_print("file program: a program that is not the desktop enters ring 3\n");
+    // SAFETY: its code, data and stack are mapped for ring 3 in its own space.
+    unsafe { kernel::syscall::enter_user(user_code, user_stack + 4096 - 16) };
+    kernel::memory::restore_root();
+    boot::debug_print("file program: back in the kernel\n");
+    let results = kernel::memory::read_frame(data_frame, 0x40, 0x28);
+    let labels = [
+        "file: open returned ",
+        "file: read returned ",
+        "file: list returned ",
+        "file: close returned ",
+        "file: exit ",
+    ];
+    for (slot, chunk) in results.chunks(8).enumerate() {
+        let mut value = 0u64;
+        for (index, byte) in chunk.iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+        kernel::memory::print_line(labels[slot], value as usize, "");
+    }
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut index = 0;
@@ -573,7 +668,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let user_code = 0x0000_0080_0000_0000usize;
     let user_stack = 0x0000_0080_0010_0000usize;
     let data_page = 0x0000_0080_0000_2000u64;
-    if let Err(error) = kernel::syscall::init((user_code, user_code + 0x2000)) {
+    // The window covers the code page and the data page after it: a program
+    // that can be handed a pointer must be able to hand one back.
+    if let Err(error) = kernel::syscall::init((user_code, user_code + 0x3000)) {
         boot::debug_print(error);
         boot::debug_print("\n");
         unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
@@ -1044,6 +1141,10 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
                 kernel::memory::print_line("loader: a torn segment was refused, reason ", fault.code() as usize, "")
             }
         }
+
+        // A file, from a program that is not the desktop, on the volume the
+        // storage service mounted above.
+        file_program();
 
         // Two images, loaded the same way: the small one that proves the
         // loader, and the desktop's own.

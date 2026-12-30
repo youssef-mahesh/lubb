@@ -28,6 +28,14 @@ pub const IPC_CALL: u64 = 21;
 pub const IPC_RECV: u64 = 22;
 pub const IPC_REPLY: u64 = 23;
 pub const DEBUG_WRITE: u64 = 60;
+/// Files: open by path, read, close, and a directory listing. Four calls a
+/// foreign program makes, numbered rather than handed out as handles for the
+/// same reason the IPC calls are: this is the layer above the filesystem, not
+/// the capability model, and saying so keeps the two honest.
+pub const FILE_OPEN: u64 = 30;
+pub const FILE_READ: u64 = 31;
+pub const FILE_CLOSE: u64 = 32;
+pub const FILE_LIST: u64 = 33;
 
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
@@ -183,6 +191,10 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     let _ = (d, e);
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
+        FILE_OPEN => file_open(a as usize, b as usize),
+        FILE_READ => file_read(a as i64, b as usize, c as usize),
+        FILE_CLOSE => crate::files::close(a as i64),
+        FILE_LIST => file_list(a as usize, b as usize),
         EXIT => exit(a as i32),
         YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),
@@ -262,6 +274,40 @@ fn ipc_reply(token: u64, reply: u64) -> i64 {
             Ok(()) => 0,
             Err(error) => self::error(error),
         },
+    }
+}
+
+/// A range of the program's own memory, or nothing. Every pointer a program
+/// hands the kernel goes through this: a kernel that trusts a user pointer is a
+/// kernel that writes wherever the program says.
+fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
+    let (base, end) = unsafe { USER_WINDOW };
+    if pointer < base || pointer.saturating_add(len) > end {
+        return None;
+    }
+    // SAFETY: the range was just checked to lie inside the mapped user window,
+    // and one program is running, so nothing else holds it.
+    Some(unsafe { ::core::slice::from_raw_parts_mut(pointer as *mut u8, len) })
+}
+
+fn file_open(pointer: usize, len: usize) -> i64 {
+    match user_range(pointer, len) {
+        Some(bytes) => crate::files::open(bytes),
+        None => EINVAL,
+    }
+}
+
+fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
+    match user_range(pointer, len) {
+        Some(bytes) => crate::files::read(descriptor, bytes),
+        None => EINVAL,
+    }
+}
+
+fn file_list(pointer: usize, len: usize) -> i64 {
+    match user_range(pointer, len) {
+        Some(bytes) => crate::files::list(bytes),
+        None => EINVAL,
     }
 }
 

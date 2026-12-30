@@ -1,0 +1,282 @@
+//! Files for programs that are not the kernel.
+//!
+//! The filesystem itself lives in `fs`, and it knows nothing about who is
+//! asking. This is the layer above it: a table of open files, a position in
+//! each, and the four calls a program makes - open by path, read, close, and a
+//! directory listing. It is deliberately not a virtual filesystem: one volume,
+//! one directory, short names, no mounts.
+//!
+//! A browser does not call a Rust API; it calls `read`. So this is what a
+//! foreign program gets, and it is proven by a program that is not the desktop
+//! opening a file by name and printing what came back.
+
+use crate::fs::{Blocks, Fat32};
+
+/// The most files a program can hold open at once.
+const MAX_OPEN: usize = 4;
+
+/// Not permitted. The same numbers Linux uses, so a program that has seen one
+/// errno has seen these.
+pub const ENOENT: i64 = -2;
+pub const EBADF: i64 = -9;
+pub const EINVAL: i64 = -22;
+pub const ENOSPC: i64 = -28;
+
+/// The volume the kernel mounted, as a block device for `fs` to read.
+struct Volume;
+
+impl Blocks for Volume {
+    fn sector(&self, lba: u64, out: &mut [u8; 512]) -> bool {
+        crate::drivers::ahci::mounted_sector(lba, out)
+    }
+}
+
+fn volume() -> Option<Fat32<Volume>> {
+    let base = crate::drivers::ahci::mounted_base();
+    if base == u64::MAX {
+        return None;
+    }
+    Fat32::mount(Volume, base)
+}
+
+#[derive(Clone, Copy)]
+struct Open {
+    name: [u8; 11],
+    cluster: u32,
+    size: u32,
+    position: u32,
+    open: bool,
+}
+
+const CLOSED: Open = Open {
+    name: [0; 11],
+    cluster: 0,
+    size: 0,
+    position: 0,
+    open: false,
+};
+
+static mut OPEN: [Open; MAX_OPEN] = [CLOSED; MAX_OPEN];
+
+/// One line for the boot log: where the volume programs use starts, whether it
+/// mounts right now, and whether a name resolves on it. A file call that fails
+/// because there is no volume and one that fails because the name is not there
+/// look the same to a program, so the kernel says which it is.
+pub fn describe(name: &[u8]) {
+    let base = crate::drivers::ahci::mounted_base();
+    crate::memory::print_line("file: the volume programs get starts at LBA ", base as usize, "");
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => {
+            crate::boot::debug_print("file: DEFECT, the volume programs get does not mount\n");
+            return;
+        }
+    };
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("file: mounted for programs, ")
+        .push_u64(filesystem.cluster_count() as u64)
+        .push_str(" clusters of ")
+        .push_u64(filesystem.cluster_bytes() as u64)
+        .push_str(" bytes\n");
+    crate::boot::debug_print(text.as_str());
+    let parsed = match core::str::from_utf8(name) {
+        Ok(text) => Fat32::<Volume>::name(text.trim_end_matches(['\n', '\r', '\0'])),
+        Err(_) => None,
+    };
+    let parsed = match parsed {
+        Some(parsed) => parsed,
+        None => {
+            crate::boot::debug_print("file: DEFECT, the name does not parse as a short name\n");
+            return;
+        }
+    };
+    match filesystem.find(&parsed) {
+        Some(entry) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("file: the name resolves to ")
+                .push_u64(entry.size as u64)
+                .push_str(" bytes in cluster ")
+                .push_u64(entry.cluster as u64)
+                .push_str("\n");
+            crate::boot::debug_print(text.as_str());
+        }
+        None => crate::boot::debug_print("file: DEFECT, the name is not on the volume\n"),
+    }
+}
+
+/// Opens a file by path. Returns a descriptor, or a negative error.
+pub fn open(path: &[u8]) -> i64 {
+    let text = match core::str::from_utf8(path) {
+        Ok(text) => text,
+        Err(_) => return EINVAL,
+    };
+    // A trailing newline or carriage return is what a program that read the
+    // name from somewhere will have; stripping it here is cheaper than a rule
+    // every caller has to remember.
+    let text = text.trim_end_matches(['\n', '\r', '\0']);
+    let name = match Fat32::<Volume>::name(text) {
+        Some(name) => name,
+        None => return EINVAL,
+    };
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return ENOENT,
+    };
+    let entry = match filesystem.find(&name) {
+        Some(entry) => entry,
+        None => return ENOENT,
+    };
+    if entry.is_directory() {
+        return EINVAL;
+    }
+    // SAFETY: one core, and this is the only writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    for (index, slot) in table.iter_mut().enumerate() {
+        if !slot.open {
+            *slot = Open {
+                name,
+                cluster: entry.cluster,
+                size: entry.size,
+                position: 0,
+                open: true,
+            };
+            return index as i64;
+        }
+    }
+    ENOSPC
+}
+
+/// Reads from a descriptor into `out`, at the position the descriptor holds.
+/// Returns how many bytes were read, or a negative error. Zero means the end of
+/// the file, which is what a reader loops on.
+pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
+    // SAFETY: one core, and this is the only reader and writer of the table.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    let slot = match table.get_mut(descriptor as usize) {
+        Some(slot) if slot.open => slot,
+        _ => return EBADF,
+    };
+    let remaining = slot.size.saturating_sub(slot.position) as usize;
+    if remaining == 0 {
+        return 0;
+    }
+    let want = remaining.min(out.len());
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return ENOENT,
+    };
+    let cluster_bytes = filesystem.cluster_bytes() as usize;
+    // The chain is walked from the start to the cluster the position lands in:
+    // a file has no index of its own, and a read of a few bytes does not pay
+    // for much walking on the files this system holds.
+    let mut cluster = slot.cluster;
+    let mut skip = slot.position as usize / cluster_bytes;
+    while skip > 0 {
+        match filesystem.next_cluster(cluster) {
+            Some(next) => cluster = next,
+            None => return EBADF,
+        }
+        skip -= 1;
+    }
+    let within = slot.position as usize % cluster_bytes;
+    let mut sector = [0u8; 512];
+    let mut done = 0usize;
+    let mut offset = within;
+    while done < want {
+        let first = match filesystem.cluster_sector(cluster) {
+            Some(sector_number) => sector_number,
+            None => break,
+        };
+        let index = (offset / 512) as u64;
+        if !filesystem.sector_into(first + index, &mut sector) {
+            break;
+        }
+        let inside = offset % 512;
+        let take = (512 - inside).min(want - done);
+        out[done..done + take].copy_from_slice(&sector[inside..inside + take]);
+        done += take;
+        offset += take;
+        if offset >= cluster_bytes {
+            offset = 0;
+            match filesystem.next_cluster(cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+    }
+    slot.position += done as u32;
+    done as i64
+}
+
+/// Gives up a descriptor. A close on one that was never open is an error, not a
+/// no-op: a program that closes twice has a bug and should hear about it.
+pub fn close(descriptor: i64) -> i64 {
+    // SAFETY: as above.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    match table.get_mut(descriptor as usize) {
+        Some(slot) if slot.open => {
+            *slot = CLOSED;
+            0
+        }
+        _ => EBADF,
+    }
+}
+
+/// Writes the root directory into `out` as lines of "NAME.EXT size", and
+/// returns how many bytes it wrote or the length it would have needed.
+pub fn list(out: &mut [u8]) -> i64 {
+    let filesystem = match volume() {
+        Some(filesystem) => filesystem,
+        None => return ENOENT,
+    };
+    let mut written = 0usize;
+    let mut needed = 0usize;
+    filesystem.list(|entry| {
+        let mut line = [0u8; 40];
+        let mut at = 0usize;
+        for byte in entry.name.iter() {
+            if *byte == b' ' {
+                continue;
+            }
+            line[at] = *byte;
+            at += 1;
+            if at == 8 {
+                line[at] = b'.';
+                at += 1;
+            }
+        }
+        line[at] = b' ';
+        at += 1;
+        let mut value = entry.size as u64;
+        let mut digits = [0u8; 12];
+        let mut count = 0usize;
+        if value == 0 {
+            digits[0] = b'0';
+            count = 1;
+        }
+        while value > 0 {
+            digits[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+        while count > 0 {
+            count -= 1;
+            line[at] = digits[count];
+            at += 1;
+        }
+        line[at] = b'\n';
+        at += 1;
+        needed += at;
+        for byte in &line[..at] {
+            if written < out.len() {
+                out[written] = *byte;
+                written += 1;
+            }
+        }
+    });
+    if needed > out.len() {
+        needed as i64
+    } else {
+        written as i64
+    }
+}

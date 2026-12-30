@@ -220,7 +220,8 @@ fn bring_up(read: &dyn Fn(usize) -> u32, window: usize, index: usize) {
 }
 
 /// One command's worth of memory, and the port that will run it.
-struct Command {
+#[derive(Clone, Copy)]
+pub struct Command {
     list: usize,
     table: usize,
     data: usize,
@@ -369,10 +370,10 @@ impl<'a> crate::fs::Blocks for Disk<'a> {
 /// and a partitioned one has it where the partition table says. The GPT header
 /// is at LBA 1 and its entry array follows at the LBA the header names; the
 /// first entry's first LBA is at offset 32 of that entry.
-fn mount_volume(command: &Command, window: usize) -> Option<crate::fs::Fat32<Disk<'_>>> {
+fn mount_volume(command: &Command, window: usize) -> Option<(crate::fs::Fat32<Disk<'_>>, u64)> {
     let disk = Disk { command, window };
     if let Some(filesystem) = crate::fs::Fat32::mount(Disk { command, window }, 0) {
-        return Some(filesystem);
+        return Some((filesystem, 0));
     }
     let mut header = [0u8; 512];
     if !disk.sector(1, &mut header) || &header[0..8] != b"EFI PART" {
@@ -393,7 +394,40 @@ fn mount_volume(command: &Command, window: usize) -> Option<crate::fs::Fat32<Dis
     if first == 0 {
         return None;
     }
-    crate::fs::Fat32::mount(Disk { command, window }, first)
+    crate::fs::Fat32::mount(Disk { command, window }, first).map(|filesystem| (filesystem, first))
+}
+
+/// The volume the kernel mounted for programs to use: the command that reaches
+/// the port, and the LBA the filesystem starts at. u64::MAX in the base means
+/// no volume was mounted, which is what a machine with no disk answers.
+static mut MOUNTED: Option<Command> = None;
+static mut MOUNTED_BASE: u64 = u64::MAX;
+
+/// Where the mounted volume's filesystem starts.
+pub fn mounted_base() -> u64 {
+    // SAFETY: written once, in read_disk, before any program runs.
+    unsafe { MOUNTED_BASE }
+}
+
+/// One sector of the mounted volume, for the file layer above the filesystem.
+pub fn mounted_sector(lba: u64, out: &mut [u8; 512]) -> bool {
+    // SAFETY: as above.
+    let command = match unsafe { MOUNTED } {
+        Some(command) => command,
+        None => return false,
+    };
+    if !read_lba(&command, 6, lba) {
+        return false;
+    }
+    for index in 0..512 {
+        // SAFETY: the data frame is a page, and the controller just wrote 512
+        // bytes of it. The window field on a Command is the register window,
+        // not the buffer: reading through it here returned register values as
+        // if they were a boot sector, and the volume "would not mount".
+        out[index] =
+            unsafe { core::ptr::read_volatile(crate::memory::direct(command.data + index)) };
+    }
+    true
 }
 
 fn read_lba(command: &Command, slot: usize, lba: u64) -> bool {
@@ -1855,7 +1889,15 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
     // and it is checked against the host's own view of the same image.
     {
         match mount_volume(&command, window_data) {
-            Some(filesystem) => {
+            Some((filesystem, base)) => {
+                // The volume programs get: the one the kernel itself came from.
+                if disk_number == 0 {
+                    // SAFETY: written once, before any program runs.
+                    unsafe {
+                        MOUNTED = Some(command);
+                        MOUNTED_BASE = base;
+                    }
+                }
                 let mut text = abi::fmt::Buf::new();
                 text.push_str("fs: mounted, ")
                     .push_u64(filesystem.cluster_count() as u64)
