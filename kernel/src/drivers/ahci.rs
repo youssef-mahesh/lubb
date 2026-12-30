@@ -783,6 +783,179 @@ fn create_file_test(command: &Command, slot: usize, data: usize) -> bool {
     found && same && read_bytes == big_size
 }
 
+/// Deletes the chain file and counts what the volume has free.
+///
+/// The order is the mirror of creation and it is chosen for the same reason: the
+/// directory entry goes first, marked deleted with 0xE5 while its clusters are
+/// still intact, and only then is the chain cleared. A power cut between the two
+/// leaves clusters the volume owns that nothing points at - a leak that a
+/// consistency check can find and fix. The other order frees the clusters while
+/// the name still points at them, so the next file to take those clusters is
+/// silently sharing its data with a file that still exists.
+#[cfg(feature = "write-check")]
+fn delete_file_test(command: &Command, slot: usize, data: usize) -> bool {
+    let read = |lba: u64, out: &mut [u8; 512]| -> bool {
+        if !read_lba(command, slot, lba) {
+            return false;
+        }
+        // SAFETY: the data frame is a frame the kernel owns.
+        unsafe {
+            for index in 0..512 {
+                out[index] = core::ptr::read_volatile(crate::memory::direct(data).add(index));
+            }
+        }
+        true
+    };
+    let write = |lba: u64, bytes: &[u8; 512]| -> bool {
+        // SAFETY: as above.
+        unsafe {
+            for index in 0..512 {
+                core::ptr::write_volatile(crate::memory::direct(data).add(index), bytes[index]);
+            }
+        }
+        write_lba(command, slot, lba)
+    };
+
+    let mut boot = [0u8; 512];
+    if !read(0, &mut boot) {
+        return false;
+    }
+    let word = |offset: usize| -> u32 {
+        (boot[offset] as u32) | ((boot[offset + 1] as u32) << 8)
+    };
+    let dword = |offset: usize| -> u32 { word(offset) | (word(offset + 2) << 16) };
+    let reserved = word(14) as u64;
+    let fats = boot[16] as u64;
+    let fat_size = if word(22) != 0 { word(22) as u64 } else { dword(36) as u64 };
+    let root_cluster = dword(44);
+    let data_start = reserved + fats * fat_size;
+    let cluster_lba = |cluster: u64| -> u64 { data_start + (cluster - 2) };
+
+    let mut root = [0u8; 512];
+    if !read(cluster_lba(root_cluster as u64), &mut root) {
+        return false;
+    }
+    let wanted = b"BIG     TXT";
+    let mut slot_offset = usize::MAX;
+    let mut first_cluster = 0u64;
+    for entry in 0..16usize {
+        if &root[entry * 32..entry * 32 + 11] == wanted {
+            slot_offset = entry * 32;
+            first_cluster = (((root[entry * 32 + 20] as u32) << 16)
+                | ((root[entry * 32 + 21] as u32) << 24)
+                | (root[entry * 32 + 26] as u32)
+                | ((root[entry * 32 + 27] as u32) << 8)) as u64;
+        }
+    }
+    if slot_offset == usize::MAX || first_cluster < 2 {
+        line(b"delete: there is no chain file to delete\n");
+        return false;
+    }
+
+    // The chain, walked before anything is cleared.
+    let mut chain = [0u64; 8];
+    let mut length = 0usize;
+    let mut cluster = first_cluster;
+    let mut fat_bytes = [0u8; 512];
+    while length < chain.len() && cluster >= 2 {
+        chain[length] = cluster;
+        length += 1;
+        let entry_sector = reserved + (cluster * 4) / 512;
+        let entry_offset = ((cluster * 4) % 512) as usize;
+        if !read(entry_sector, &mut fat_bytes) {
+            return false;
+        }
+        let next = (fat_bytes[entry_offset] as u32)
+            | ((fat_bytes[entry_offset + 1] as u32) << 8)
+            | ((fat_bytes[entry_offset + 2] as u32) << 16)
+            | ((fat_bytes[entry_offset + 3] as u32) << 24);
+        cluster = if next >= 0x0fff_fff8 { 0 } else { next as u64 };
+    }
+
+    // 1. The name goes first.
+    root[slot_offset] = 0xe5;
+    if !write(cluster_lba(root_cluster as u64), &root) {
+        line(b"delete: DEFECT, the directory entry would not write\n");
+        return false;
+    }
+
+    // 2. Then the chain it used to name, in both FAT copies.
+    for index in 0..length {
+        let cluster = chain[index];
+        let entry_sector = reserved + (cluster * 4) / 512;
+        let entry_offset = ((cluster * 4) % 512) as usize;
+        for copy in 0..fats {
+            if !read(entry_sector + copy * fat_size, &mut fat_bytes) {
+                return false;
+            }
+            fat_bytes[entry_offset] = 0;
+            fat_bytes[entry_offset + 1] = 0;
+            fat_bytes[entry_offset + 2] = 0;
+            fat_bytes[entry_offset + 3] = 0;
+            if !write(entry_sector + copy * fat_size, &fat_bytes) {
+                line(b"delete: DEFECT, a fat entry would not clear\n");
+                return false;
+            }
+        }
+    }
+
+    // Read the directory again: the name has to be gone.
+    let mut check = [0u8; 512];
+    if !read(cluster_lba(root_cluster as u64), &mut check) {
+        return false;
+    }
+    let mut still_there = false;
+    for entry in 0..16usize {
+        if &check[entry * 32..entry * 32 + 11] == wanted {
+            still_there = true;
+        }
+    }
+
+    // Free space, counted from the FAT rather than remembered: every entry that
+    // is zero after the two reserved ones is a free cluster.
+    let mut free = 0u64;
+    let total = if word(19) != 0 { word(19) as u64 } else { dword(32) as u64 };
+    let per_cluster = boot[13] as u64;
+    // The fat holds more entries than the volume has clusters - it is sized in
+    // whole sectors - so counting zeros past the last real cluster would report
+    // more free space than the volume can ever hold.
+    let last_cluster = if per_cluster == 0 {
+        2
+    } else {
+        (total.saturating_sub(data_start)) / per_cluster + 1
+    };
+    let mut scan = reserved;
+    while scan < reserved + fat_size {
+        if !read(scan, &mut fat_bytes) {
+            break;
+        }
+        for entry in 0..128usize {
+            let cluster = (scan - reserved) * 128 + entry as u64;
+            if cluster < 2 || cluster > last_cluster {
+                continue;
+            }
+            let value = (fat_bytes[entry * 4] as u32)
+                | ((fat_bytes[entry * 4 + 1] as u32) << 8)
+                | ((fat_bytes[entry * 4 + 2] as u32) << 16)
+                | ((fat_bytes[entry * 4 + 3] as u32) << 24);
+            if value == 0 {
+                free += 1;
+            }
+        }
+        scan += 1;
+    }
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("delete: BIG.TXT marked deleted, ")
+        .push_u64(length as u64)
+        .push_str(" clusters freed, the name is ")
+        .push_str(if still_there { "STILL THERE" } else { "gone" })
+        .push_str(", ")
+        .push_u64(free)
+        .push_str(" clusters free\n");
+    line(text.as_str().as_bytes());
+    !still_there
+}
+
 /// Identifies the device on a port and prints its model, then reads sector zero
 /// and prints what came back.
 pub fn read_disk(window: usize, index: usize, disk_number: u64) {
@@ -1112,9 +1285,11 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
                 core::ptr::read_volatile(crate::memory::direct(data).add(510) as *const u16)
             } == 0xaa55;
         if fat {
-            // A formatted scratch volume: the file test runs on it instead of
+            // A formatted scratch volume: the file tests run on it instead of
             // the raw sector test, because a file is the point.
-            create_file_test(&command, 5, data);
+            if create_file_test(&command, 5, data) {
+                delete_file_test(&command, 5, data);
+            }
         } else {
         const SCRATCH: u64 = 20_000;
         // SAFETY: the data frame is a frame the kernel owns.
