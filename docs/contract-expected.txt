@@ -1,0 +1,19 @@
+# Contract differences that are accepted today
+#
+# `tools/compare-contract.sh` compares crates/abi and crates/elf in this
+# repository with the other half's copy. Every difference not listed here fails
+# the run. A line that is no longer different is reported as stale and does not
+# fail.
+#
+# This file records a divergence, it does not bless it. Emptying it is what
+# converging the two trees looks like; that decision belongs to whoever does the
+# capability work (see docs/engineering.md, section 1).
+#
+# Format: <path relative to the repository root>[ only-in-<lubb|ghimd>]
+
+crates/abi/Cargo.toml
+crates/abi/src/service/display.rs
+crates/abi/src/service/mock.rs
+crates/abi/src/service/mod.rs
+crates/abi/src/service/network.rs only-in-ghimd
+crates/elf/Cargo.toml

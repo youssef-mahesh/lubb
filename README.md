@@ -81,6 +81,8 @@ The dependency rule is one direction, bottom to top. `tools/check-deps.sh` check
 
 `docs/measurement.md` records the rule a claim is held to in this tree, `docs/measurements/` holds the measurement notes, and `docs/build-notes.md` the traps that cost time.
 
+The rules the work is done by are in `docs/engineering.md`: the contract and how it is checked, the six questions, verification, measurement, licences and decisions.
+
 ## The tree
 
     crates/abi        the contract: surface, events, clock, present, ipc, space
