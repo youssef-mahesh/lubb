@@ -66,15 +66,26 @@ the moment code arrives.
 ## 4. Compatibility verdict
 
 Everything in this tree is permissive and compatible with distributing it under
-MIT. The obligations are met except for one:
+MIT. Four obligations, and all four are met:
 
-1. **Limine's notice ships with Limine** (binaries). Met.
-2. **The font licence ships with the font.** Met, and the font is also copied
-   into the USB image, where `OFL.txt` does not travel. It does not have to: the
-   OFL asks that the licence accompany the font *software*, and the font is part
-   of this project's distribution, which carries it in the repository. Worth a
-   line in `docs/boot-usb.md` if the image is ever distributed on its own.
-3. **The copied Limine structs carry their notice.** Met: `NOTICE` at the root.
+1. **Limine's binaries carry their notice.** `limine/LICENSE` is in the tree, and
+   `LIMINE-LICENSE` at the root of the ISO and of the stick image is a byte copy
+   of it.
+2. **The copied Limine definitions carry their notice.** `NOTICE` at the root.
+3. **The font licence travels with the font.** `assets/fonts/OFL.txt` is in the
+   tree, and `OFL.txt` at the root of both artifacts is a byte copy of it, so the
+   image that carries `PLEX.TTF` carries the licence for it.
+4. **The project's own MIT notice travels with the project's binaries.**
+   `LICENSE` at the root of both artifacts, a byte copy of `LICENSE`. A stick
+   image is a distribution of the software, and the MIT notice is owed with it.
+
+The mechanism is in the build rather than in a habit: `build.sh` copies the three
+files into the ISO root, `tools/make-usb-image.sh` copies them onto the volume,
+and `tools/check-notices.sh` reads both built artifacts and fails if any of the
+three is missing from either root. The ghimd CI runs that check on every push,
+before it boots anything, so an artifact cannot lose its notices silently. Closed
+in the commit that added the notices to the artifacts; see
+`git log --oneline -1 -- tools/check-notices.sh`.
 
 ## 5. Open items
 

@@ -56,6 +56,16 @@ mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"
 cp "$KERNEL" "$ISO_ROOT/kernel"
 cp limine.conf "$ISO_ROOT/"
 cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin "$ISO_ROOT/boot/"
+
+# The notices the licences require travel with the artifact, not only with the
+# repository that produced it: this ISO is what gets published, and an obligation
+# on a binary distribution is discharged inside the distribution. LICENSE is this
+# project's MIT notice, LIMINE-LICENSE is the bootloader's BSD-2-Clause notice
+# (its binaries are in boot/), and OFL.txt is the IBM Plex licence - the kernel
+# embeds those faces for the fault screen.
+cp LICENSE "$ISO_ROOT/LICENSE"
+cp limine/LICENSE "$ISO_ROOT/LIMINE-LICENSE"
+cp assets/fonts/OFL.txt "$ISO_ROOT/OFL.txt"
 cp limine/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/"
 
 xorriso -as mkisofs \

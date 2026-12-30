@@ -131,6 +131,14 @@ BSD-2-Clause and needs its notice to travel. That is open item 1 in
 | adapted code | the same line, plus what changed | whoever adapts it |
 | the ABI shared with ghimd | `crates/abi` in both trees | whoever changes the contract, **in both trees** |
 
+**An obligation on a binary artifact is discharged inside the artifact, not in the
+repository that produced it.** A licence that asks for a notice to accompany a
+distribution is asking about the ISO, the stick image and the program the kernel
+embeds, not about the tree they were built from. Keeping the notice in `assets/`
+or in a vendored directory does not discharge it; copying it into the artifact
+does. lubb's build does that for the ISO and the USB image, and
+`tools/check-notices.sh` fails the build when either loses one.
+
 The test: **someone who receives the binary can find, without asking, every
 notice the licences in it require.** Today the kernel image carries this
 project's code, Limine's bootloader (BSD-2, notice in `limine/LICENSE`), IBM Plex

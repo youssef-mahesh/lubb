@@ -70,6 +70,15 @@ if [ -f build/PLEX.TTF ]; then
     mcopy -i "$ESP" build/PLEX.TTF ::/PLEX.TTF
 fi
 
+# The notices, in the image itself. A stick written from this file distributes
+# Limine's binaries and the Plex faces, and both licences ask for their notice to
+# travel with what they cover - so it goes on the volume, not only in the
+# repository. The names are the same three the ISO carries, so one check can
+# read both artifacts.
+mcopy -i "$ESP" LICENSE ::/LICENSE
+mcopy -i "$ESP" limine/LICENSE ::/LIMINE-LICENSE
+mcopy -i "$ESP" assets/fonts/OFL.txt ::/OFL.txt
+
 # The fixture files the read tests use: deterministic contents, sizes chosen for
 # the boundaries a read has to cross. Generated here rather than committed, so
 # what the tests compare against and what is on the image cannot drift apart.
