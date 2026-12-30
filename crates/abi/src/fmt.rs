@@ -7,6 +7,12 @@
 pub struct Buf {
     bytes: [u8; 128],
     len: usize,
+    /// Set when something was written that did not fit. A buffer that silently
+    /// drops the end of a line is a buffer that can make a log lie: two
+    /// conclusions in this project were drawn from a line that had been cut in
+    /// the middle of a number. The last six bytes are held back for a marker,
+    /// so a line that does not fit says so.
+    cut: bool,
 }
 
 impl Buf {
@@ -14,6 +20,7 @@ impl Buf {
         Self {
             bytes: [0; 128],
             len: 0,
+            cut: false,
         }
     }
 
@@ -123,9 +130,16 @@ impl Buf {
     }
 
     fn push_byte(&mut self, byte: u8) {
-        if self.len < self.bytes.len() {
+        let limit = self.bytes.len() - 6;
+        if self.len < limit {
             self.bytes[self.len] = byte;
             self.len += 1;
+            return;
+        }
+        if !self.cut {
+            self.cut = true;
+            self.bytes[limit..].copy_from_slice(b" [CUT]");
+            self.len = self.bytes.len();
         }
     }
 
@@ -135,5 +149,11 @@ impl Buf {
 
     pub fn clear(&mut self) {
         self.len = 0;
+        self.cut = false;
+    }
+
+    /// Whether the line had to be cut to fit.
+    pub fn cut(&self) -> bool {
+        self.cut
     }
 }

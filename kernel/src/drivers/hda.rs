@@ -15,6 +15,7 @@
 const GCAP: usize = 0x00;
 const GCTL: usize = 0x08;
 const STATESTS: usize = 0x0e;
+const INTCTL: usize = 0x20;
 // The command and response ring registers, at the offsets the specification
 // gives them. These were wrong by one register each on the first pass - the
 // command ring's base was written into the size register and its write pointer
@@ -204,6 +205,11 @@ pub fn play(bar: u64, size: u64) {
         line(b"hda: DEFECT, the controller never came out of reset\n");
         return;
     }
+    // The controller's own interrupt enables: bit 31 is the global enable and
+    // bit 0 is command completion. Linux sets these before it touches the rings,
+    // and a controller whose global enable is off may accept writes to the ring
+    // registers without ever running the ring.
+    registers.write32(INTCTL, 0xc000_0000);
     let states = registers.read16(STATESTS);
     let mut text = abi::fmt::Buf::new();
     text.push_str("hda: after reset, codec states ")
@@ -234,55 +240,20 @@ pub fn play(bar: u64, size: u64) {
         line(text.as_str().as_bytes());
     }
 
-    // A probe of the ring registers before they are used: each offset is
-    // written with a value that names itself, and read back. A register that
-    // does not hold what was written is not the register the specification says
-    // it is, and this is the cheapest way to find that out instead of guessing
-    // at a setup order. Four to a line, because the formatter's buffer is
-    // bounded and a long line is silently cut in the middle.
-    {
-        let mut written = [0u32; 11];
-        let offsets = [0x38usize, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60];
-        for (index, offset) in offsets.iter().enumerate() {
-            written[index] = 0x1122_0000 | *offset as u32;
-            registers.write32(*offset, written[index]);
-        }
-        for chunk in offsets.chunks(4) {
-            let mut text = abi::fmt::Buf::new();
-            text.push_str("hda: probe");
-            for offset in chunk {
-                text.push_str(" ")
-                    .push_hex(*offset as u64)
-                    .push_str("=")
-                    .push_hex(registers.read32(*offset) as u64);
-            }
-            text.push_str("\n");
-            line(text.as_str().as_bytes());
-        }
-        // Read the two registers that matter as their own widths, too: a
-        // sixteen-bit read of an eight-bit register and the other way round are
-        // how a driver convinces itself it is looking at the wrong thing.
-        let mut text = abi::fmt::Buf::new();
-        text.push_str("hda: as written, 0x58 ")
-            .push_hex(registers.read8(0x58) as u64)
-            .push_str(", 0x5e ")
-            .push_hex(registers.read16(0x5e) as u64)
-            .push_str(", 0x5c ")
-            .push_hex(registers.read8(0x5c) as u64)
-            .push_str(", 0x60 ")
-            .push_hex(registers.read16(0x60) as u64)
-            .push_str("\n");
-        line(text.as_str().as_bytes());
-        // Put back what the reset left, so the probe cannot be the reason the
-        // ring fails later.
-        for offset in offsets.iter() {
-            registers.write32(*offset, 0);
-        }
-    }
+    // The write probe that settled the layout has been removed: writing a
+    // value into the command ring's write pointer makes the controller process
+    // that many commands from whatever address the base register holds at the
+    // time, and the probe zeroes the base between writing and reading. That is
+    // a probe that changes the thing it measures - it left the ring's internal
+    // pointers at 76 while this driver thought they were at 0, and the byte map
+    // above answers the same question without touching anything.
 
     // The command ring: one frame of entries and one frame of responses, both
-    // reached through the direct map. 256 entries is what CORBSIZE says when
-    // its low bits are 0b10.
+    // reached through the direct map. The order is Linux's azx_init_cmd_io:
+    // write pointer to zero, bases, size, write pointer to zero again, then the
+    // read pointer's reset, then the DMA enable. Doing it in another order is
+    // what left the controller accepting a write pointer and never consuming
+    // it.
     let corb = match crate::memory::user_frames_contiguous(1) {
         Ok(frame) => frame,
         Err(_) => return,
@@ -291,34 +262,38 @@ pub fn play(bar: u64, size: u64) {
         Ok(frame) => frame,
         Err(_) => return,
     };
-    registers.write8(CORBSIZE, 0x02);
+    registers.write16(CORBWP, 0);
     registers.write32(CORBLBASE, (corb as u32) & !0x7f);
     registers.write32(CORBUBASE, (corb >> 32) as u32);
-    registers.write16(CORBRP, 0);
-    registers.write16(CORBRP, 0x8000);
-    // The specification says this bit clears itself. This controller leaves it
-    // set, and a command ring that is still in reset accepts every command and
-    // processes none - which is what "the read pointer stays at zero" meant.
-    registers.write16(CORBRP, 0);
+    registers.write8(CORBSIZE, 0x02);
     registers.write16(CORBWP, 0);
-    registers.write8(RIRBSIZE, 0x02);
+    registers.write16(CORBRP, 0x8000);
+    for _ in 0..10_000 {
+        if registers.read16(CORBRP) & 0x8000 == 0 {
+            break;
+        }
+    }
+    registers.write16(CORBRP, 0);
+    // Bit zero is the command ring's DMA enable. A ring whose DMA is off takes
+    // every write to its write pointer and processes none of them.
+    registers.write8(CORBCTL, 0x01);
+
+    registers.write16(RIRBWP, 0);
     registers.write32(RIRBLBASE, (rirb as u32) & !0x7f);
     registers.write32(RIRBUBASE, (rirb >> 32) as u32);
-    registers.write16(RIRBWP, 0x8000);
-    registers.write16(RIRBWP, 0);
-    // Both rings have to be told to run: CORBCTL bit 1 starts the command ring
-    // and RIRBCTL bit 1 lets the controller write responses. Without the second
-    // one every command goes out and nothing comes back, which reads exactly
-    // like a codec that answers 0xffffffff to everything.
-    registers.write8(CORBCTL, 0x02);
+    registers.write8(RIRBSIZE, 0x02);
+    // Bit one is the response ring's DMA enable.
     registers.write8(RIRBCTL, 0x02);
-    // Both pointers to zero before the first command: the probe above leaves
-    // the ring in whatever state its garbage writes put it in, and a response
-    // pointer that starts at 66 makes the first response unreadable.
-    registers.write16(CORBWP, 0);
-    registers.write16(CORBRP, 0);
-    registers.write16(RIRBWP, 0);
-    registers.write16(RIRBRP, 0);
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: corbctl ")
+            .push_hex(registers.read8(CORBCTL) as u64)
+            .push_str(" rirbctl ")
+            .push_hex(registers.read8(RIRBCTL) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+
     // The response ring's real size: the register ignores writes on this
     // controller, and its reset value of 0 means two entries.
     let response_size = registers.read8(RIRBSIZE);
