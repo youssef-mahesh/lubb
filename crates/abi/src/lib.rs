@@ -9,6 +9,7 @@
 
 pub mod arena;
 pub mod color;
+pub mod device;
 pub mod fmt;
 pub mod service;
 pub mod ipc;
