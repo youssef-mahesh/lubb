@@ -16,6 +16,9 @@ bench = false
 # the whole-file read and the disk write test in it.
 deep-check = ["kernel/deep-check"]
 write-check = ["kernel/write-check"]
+# The smoltcp fit check, passed through the same way: the network stack from
+# smoltcp over the same card, for a boot that compares the two stacks.
+smoltcp-net = ["kernel/smoltcp-net"]
 
 [dependencies]
 abi = { package = "lubb-abi", path = "../crates/abi" }

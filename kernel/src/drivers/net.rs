@@ -1482,6 +1482,15 @@ pub fn start(bar: u64) {
         .push_str("\n");
     line(text.as_str().as_bytes());
 
+    // The fit check replaces the hand-written chain wholesale when it is asked
+    // for, on this same card in this same boot, so the two stacks' numbers are
+    // measured under the same conditions.
+    #[cfg(feature = "smoltcp-net")]
+    {
+        fit::run(&mut card);
+        return;
+    }
+
     // The first exchange: ask who has the gateway, and see who answers.
     let request = arp_request(mac, [0, 0, 0, 0], GATEWAY_IP);
     hex_rows("net: tx", &request);
@@ -1916,5 +1925,259 @@ pub mod smoltcp_device {
         let ticks = crate::boot::rdtsc();
         let per_millisecond = 2_304_214u64; // printed by the program at boot
         Instant::from_millis((ticks / per_millisecond) as i64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fit check itself: the same chain the hand-written stack runs, driven by
+// smoltcp instead of hand-built segments, on the same card in the same boot.
+// DHCP, then DNS, then a TCP connection to the same host and the first bytes of
+// the same response, each stage printed with the milliseconds it took so a
+// failure names its own stage and the numbers compare with the other stack's.
+#[cfg(feature = "smoltcp-net")]
+pub mod fit {
+    use super::smoltcp_device::{now, CardDevice};
+    use super::{line, Card};
+    use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
+    use smoltcp::socket::{dhcpv4, dns, tcp};
+    use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, Ipv4Address};
+    use smoltcp::wire::IpCidr;
+
+    /// The DNS server the hand-written stack asks, so both stacks ask the same
+    /// question of the same machine.
+    const DNS_SERVER: [u8; 4] = [10, 0, 2, 3];
+
+    /// The name the hand-written stack fetches.
+    const HOST: &str = "example.com";
+    const PORT: u16 = 80;
+
+    /// How long any one stage may take before it is called stuck.
+    const STAGE_BUDGET_MS: u64 = 8_000;
+
+    /// The ticks per millisecond the boot measurement printed.
+    fn ticks_per_millisecond() -> u64 {
+        2_304_214
+    }
+
+    fn elapsed_ms(started: u64) -> u64 {
+        (crate::boot::rdtsc() - started) / ticks_per_millisecond()
+    }
+
+    fn say(text: &str) {
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("fit: ").push_str(text).push_str("\n");
+        line(out.as_str().as_bytes());
+    }
+
+    fn say_stage(label: &str, address: Ipv4Address, milliseconds: u64) {
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("fit: ")
+            .push_str(label)
+            .push_str(" ")
+            .push_str(ipv4_text(address).as_str())
+            .push_str(" after ")
+            .push_u64(milliseconds)
+            .push_str(" ms\n");
+        line(out.as_str().as_bytes());
+    }
+
+    fn ipv4_text(address: Ipv4Address) -> abi::fmt::Buf {
+        let octets = address.octets();
+        let mut out = abi::fmt::Buf::new();
+        for (index, octet) in octets.iter().enumerate() {
+            if index > 0 {
+                out.push_str(".");
+            }
+            out.push_u64(*octet as u64);
+        }
+        out
+    }
+
+    fn as_v4(address: IpAddress) -> Option<Ipv4Address> {
+        match address {
+            IpAddress::Ipv4(v4) => Some(v4),
+            _ => None,
+        }
+    }
+
+    pub fn run(card: &mut Card) {
+        let mac = card.mac;
+        let mut device = CardDevice::new(card);
+        let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        let mut interface = Interface::new(config, &mut device, now());
+        interface.set_any_ip(true);
+
+        let mut storage = [SocketStorage::EMPTY; 4];
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut queries = [None, None];
+        let mut http_rx = [0u8; 2048];
+        let mut http_tx = [0u8; 512];
+
+        let dhcp = sockets.add(dhcpv4::Socket::new());
+
+        // Stage one: the address, from the same server the hand-written stack
+        // asks. Nothing else can start until it lands.
+        let started = crate::boot::rdtsc();
+        let budget = STAGE_BUDGET_MS * ticks_per_millisecond();
+        let mut address = None;
+        let mut router = None;
+        while crate::boot::rdtsc() - started < budget {
+            interface.poll(now(), &mut device, &mut sockets);
+            if let Some(event) = sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
+                match event {
+                    dhcpv4::Event::Configured(config) => {
+                        // smoltcp's dhcp socket reports the lease; it does not
+                        // apply it. Nothing can be sent until the interface
+                        // holds the address and the route, which is what the
+                        // hand-written stack writes into its own frames.
+                        address = Some(config.address.address());
+                        router = config.router;
+                        let lease = config.address;
+                        interface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::Ipv4(lease));
+                        });
+                        if let Some(gateway) = config.router {
+                            let _ = interface.routes_mut().add_default_ipv4_route(gateway);
+                        }
+                        break;
+                    }
+                    dhcpv4::Event::Deconfigured => {}
+                }
+            }
+        }
+        let Some(address) = address else {
+            say("DEFECT, smoltcp never got an address from dhcp");
+            return;
+        };
+        say_stage("smoltcp dhcp gave", address, elapsed_ms(started));
+        match router {
+            Some(gateway) => say_stage("smoltcp dhcp gateway", gateway, elapsed_ms(started)),
+            None => say("DEFECT, dhcp gave an address but no gateway"),
+        }
+
+        // Stage two: the name to an address.
+        let servers = [IpAddress::v4(DNS_SERVER[0], DNS_SERVER[1], DNS_SERVER[2], DNS_SERVER[3])];
+        let dns_socket = sockets.add(dns::Socket::new(&servers, &mut queries[..]));
+        let started = crate::boot::rdtsc();
+        let mut query = None;
+        let peer = loop {
+            if crate::boot::rdtsc() - started > budget {
+                say("DEFECT, the dns query never finished");
+                return;
+            }
+            interface.poll(now(), &mut device, &mut sockets);
+            if query.is_none() {
+                let context = interface.context();
+                let socket = sockets.get_mut::<dns::Socket>(dns_socket);
+                match socket.start_query(context, HOST, DnsQueryType::A) {
+                    Ok(handle) => query = Some(handle),
+                    Err(dns::StartQueryError::NoFreeSlot) => {}
+                    Err(_) => {
+                        say("DEFECT, the dns query was refused");
+                        return;
+                    }
+                }
+            }
+            let Some(handle) = query else { continue };
+            match sockets.get_mut::<dns::Socket>(dns_socket).get_query_result(handle) {
+                Ok(results) => match results.iter().next().copied().and_then(as_v4) {
+                    Some(peer) => {
+                        say_stage("smoltcp dns answered", peer, elapsed_ms(started));
+                        break peer;
+                    }
+                    None => {
+                        say("DEFECT, the dns answer held no ipv4 address");
+                        return;
+                    }
+                },
+                Err(dns::GetQueryResultError::Pending) => {}
+                Err(_) => {
+                    say("DEFECT, the dns query failed");
+                    return;
+                }
+            }
+        };
+
+        // Stage three: the connection and the first bytes of the response.
+        let socket = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut http_rx[..]),
+            tcp::SocketBuffer::new(&mut http_tx[..]),
+        ));
+        let started = crate::boot::rdtsc();
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        let mut asked = false;
+        let mut response = [0u8; 512];
+        let mut received = 0usize;
+        loop {
+            if crate::boot::rdtsc() - started > budget * 2 {
+                let mut out = abi::fmt::Buf::new();
+                out.push_str("fit: DEFECT, the http exchange stopped with ")
+                    .push_u64(received as u64)
+                    .push_str(" bytes after ")
+                    .push_u64(elapsed_ms(started))
+                    .push_str(" ms\n");
+                line(out.as_str().as_bytes());
+                return;
+            }
+            interface.poll(now(), &mut device, &mut sockets);
+            let connection = sockets.get_mut::<tcp::Socket>(socket);
+            if !connection.is_open() && !connection.is_active() {
+                if asked {
+                    let mut out = abi::fmt::Buf::new();
+                    out.push_str("fit: the connection closed after ")
+                        .push_u64(received as u64)
+                        .push_str(" bytes\n");
+                    line(out.as_str().as_bytes());
+                    break;
+                }
+                match connection.connect(interface.context(), (IpAddress::Ipv4(peer), PORT), 49152) {
+                    Ok(()) => {}
+                    Err(tcp::ConnectError::InvalidState) => {}
+                    Err(_) => {
+                        say("DEFECT, the connection was refused");
+                        return;
+                    }
+                }
+            } else if connection.may_send() && !asked {
+                match connection.send_slice(request) {
+                    Ok(sent) if sent == request.len() => asked = true,
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            if received < response.len() {
+                match connection.recv_slice(&mut response[received..]) {
+                    Ok(0) => {}
+                    Ok(count) => received += count,
+                    Err(_) => {}
+                }
+            }
+            if received >= response.len() {
+                let mut out = abi::fmt::Buf::new();
+                out.push_str("fit: smoltcp fetched ")
+                    .push_u64(received as u64)
+                    .push_str(" bytes in ")
+                    .push_u64(elapsed_ms(started))
+                    .push_str(" ms, first line: ");
+                let end = response
+                    .iter()
+                    .position(|byte| *byte == b'\r')
+                    .unwrap_or(received);
+                for byte in &response[..end] {
+                    out.push_str(core::str::from_utf8(&[*byte]).unwrap_or("?"));
+                }
+                out.push_str("\n");
+                line(out.as_str().as_bytes());
+                return;
+            }
+        }
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("fit: the connection ended with ")
+            .push_u64(received as u64)
+            .push_str(" bytes in ")
+            .push_u64(elapsed_ms(started))
+            .push_str(" ms\n");
+        line(out.as_str().as_bytes());
     }
 }

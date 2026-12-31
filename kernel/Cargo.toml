@@ -32,6 +32,7 @@ smoltcp = { version = "0.14.0", default-features = false, optional = true, featu
     "socket-dhcpv4",
     "proto-dhcpv4",
     "socket-dns",
+    "proto-dns",
 ] }
 ring = { path = "../crates/ring" }
 abi = { package = "lubb-abi", path = "../crates/abi" }

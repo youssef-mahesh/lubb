@@ -53,7 +53,10 @@ HASHING
 cargo clean -p lubb-os
 
 echo "==> building the kernel"
-cargo build --release -p lubb-os --bin lubb
+# LUBB_FEATURES carries an extra feature for the kernel, for a check that is not
+# the boot path: `LUBB_FEATURES=lubb-kernel/smoltcp-net ./build.sh` builds the
+# smoltcp fit check into the same image the boot path is proved on.
+cargo build --release -p lubb-os --bin lubb ${LUBB_FEATURES:+--features "$LUBB_FEATURES"}
 
 echo "==> assembling $ISO"
 rm -rf "$ISO_ROOT"
