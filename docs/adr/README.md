@@ -7,6 +7,8 @@ name: `0002-uefi-only.md` is ADR 0002.
 | --- | --- | --- |
 | [0001](0001-licence-mit.md) | MIT as the licence of Ghimd and Lubb | **both** repositories, as an identical pair |
 | [0002](0002-uefi-only.md) | UEFI only in this release | **lubb only** |
+| [0003](0003-abi-carried-twice.md) | The security-relevant ABI is carried twice, and checked | **lubb only** |
+| [0004](0004-the-handle-is-the-authority.md) | The handle is the authority, not the maker's user number | **lubb only** |
 
 ADR 0001 is mirrored: `ghimd/docs/adr/0001-licence-mit.md` and
 `lubb/docs/adr/0001-licence-mit.md` are the same file, and a change to one is a

@@ -19,6 +19,10 @@ const MAX_OPEN: usize = 4;
 /// errno has seen these.
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+/// The handle is real and the operation is not allowed by the rights it
+/// carries. Separate from EBADF on purpose: a bad handle and a handle that is
+/// not allowed to write are different bugs in the program that hit them.
+pub const EACCES: i64 = -13;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
 pub const ENOSPC: i64 = -28;
@@ -127,20 +131,20 @@ fn volume() -> Option<Fat32<Volume>> {
 }
 
 #[derive(Clone, Copy)]
-struct Open {
+pub struct File {
     name: [u8; 11],
     cluster: u32,
     size: u32,
     position: u32,
     open: bool,
-    /// A descriptor from `create` may be written; one from `open` may not. A
+    /// A file from `create` may be written; one from `open` may not. A
     /// program that wants to write asks for a new file, because this interface
     /// has no open flags and a read-only open that could write is a surprise
     /// nobody wants.
     writable: bool,
 }
 
-const CLOSED: Open = Open {
+pub const CLOSED: File = File {
     name: [0; 11],
     cluster: 0,
     size: 0,
@@ -148,8 +152,6 @@ const CLOSED: Open = Open {
     open: false,
     writable: false,
 };
-
-static mut OPEN: [Open; MAX_OPEN] = [CLOSED; MAX_OPEN];
 
 /// One line for the boot log: where the volume programs use starts, whether it
 /// mounts right now, and whether a name resolves on it. A file call that fails
@@ -255,10 +257,10 @@ pub fn size_of(path: &[u8]) -> usize {
     }
 }
 
-pub fn open(path: &[u8]) -> i64 {
+pub fn open(path: &[u8]) -> Result<File, i64> {
     let text = match core::str::from_utf8(path) {
         Ok(text) => text,
-        Err(_) => return EINVAL,
+        Err(_) => return Err(EINVAL),
     };
     // A trailing newline or carriage return is what a program that read the
     // name from somewhere will have; stripping it here is cheaper than a rule
@@ -266,47 +268,34 @@ pub fn open(path: &[u8]) -> i64 {
     let text = text.trim_end_matches(['\n', '\r', '\0']);
     let name = match Fat32::<Volume>::name(text) {
         Some(name) => name,
-        None => return EINVAL,
+        None => return Err(EINVAL),
     };
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
-        None => return ENOENT,
+        None => return Err(ENOENT),
     };
     let entry = match filesystem.find(&name) {
         Some(entry) => entry,
-        None => return ENOENT,
+        None => return Err(ENOENT),
     };
     if entry.is_directory() {
-        return EINVAL;
+        return Err(EINVAL);
     }
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    for (index, slot) in table.iter_mut().enumerate() {
-        if !slot.open {
-            *slot = Open {
-                name,
-                cluster: entry.cluster,
-                size: entry.size,
-                position: 0,
-                open: true,
-                writable: false,
-            };
-            return index as i64;
-        }
-    }
-    ENOSPC
+    Ok(File {
+        name,
+        cluster: entry.cluster,
+        size: entry.size,
+        position: 0,
+        open: true,
+        writable: false,
+    })
 }
 
 /// Reads from a descriptor into `out`, at the position the descriptor holds.
 /// Returns how many bytes were read, or a negative error. Zero means the end of
 /// the file, which is what a reader loops on.
-pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
-    // SAFETY: one core, and this is the only reader and writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    let slot = match table.get_mut(descriptor as usize) {
-        Some(slot) if slot.open => slot,
-        _ => return EBADF,
-    };
+pub fn read(file: &mut File, out: &mut [u8]) -> i64 {
+    let slot = file;
     let remaining = slot.size.saturating_sub(slot.position) as usize;
     if remaining == 0 {
         return 0;
@@ -364,55 +353,42 @@ pub fn read(descriptor: i64, out: &mut [u8]) -> i64 {
 /// The data goes down before the name does, in `fs`: a name that points at a
 /// cluster holding nothing yet is a file a reader can catch half made, and a
 /// cluster holding bytes nobody names is only a leak.
-pub fn create(path: &[u8], data: &[u8]) -> i64 {
+pub fn create(path: &[u8], data: &[u8]) -> Result<File, i64> {
     let text = match core::str::from_utf8(path) {
         Ok(text) => text,
-        Err(_) => return EINVAL,
+        Err(_) => return Err(EINVAL),
     };
     let text = text.trim_end_matches(['\n', '\r', '\0']);
     let name = match Fat32::<Volume>::name(text) {
         Some(name) => name,
-        None => return EINVAL,
+        None => return Err(EINVAL),
     };
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
-        None => return ENOENT,
+        None => return Err(ENOENT),
     };
     let entry = match filesystem.create(name, data) {
         Ok(entry) => entry,
-        Err(space) => return errno(space),
+        Err(space) => return Err(errno(space)),
     };
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    for (index, slot) in table.iter_mut().enumerate() {
-        if !slot.open {
-            *slot = Open {
-                name: entry.name,
-                cluster: entry.cluster,
-                size: entry.size,
-                position: entry.size,
-                open: true,
-                writable: true,
-            };
-            return index as i64;
-        }
-    }
-    ENOSPC
+    Ok(File {
+        name: entry.name,
+        cluster: entry.cluster,
+        size: entry.size,
+        position: entry.size,
+        open: true,
+        writable: true,
+    })
 }
 
 /// Writes at the descriptor's position and moves it. Returns the bytes written,
 /// or a negative error. The whole call lands or none of it does: a write that
 /// would run the volume out of space is refused before anything is written, so
 /// a caller that hears ENOSPC has a file exactly as it was.
-pub fn write(descriptor: i64, data: &[u8]) -> i64 {
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    let slot = match table.get_mut(descriptor as usize) {
-        Some(slot) if slot.open => slot,
-        _ => return EBADF,
-    };
+pub fn write(file: &mut File, data: &[u8]) -> i64 {
+    let slot = file;
     if !slot.writable {
-        return EBADF;
+        return EACCES;
     }
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
@@ -429,20 +405,6 @@ pub fn write(descriptor: i64, data: &[u8]) -> i64 {
     }
 }
 
-/// Gives up a descriptor. A close on one that was never open is an error, not a
-/// no-op: a program that closes twice has a bug and should hear about it.
-pub fn close(descriptor: i64) -> i64 {
-    // SAFETY: as above.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    match table.get_mut(descriptor as usize) {
-        Some(slot) if slot.open => {
-            *slot = CLOSED;
-            0
-        }
-        _ => EBADF,
-    }
-}
-
 /// Moves the descriptor's position. SEEK_SET is 0, SEEK_CUR is 1, SEEK_END is
 /// 2: the numbers Linux's lseek(2) uses, so a program written against that
 /// contract asks for the offset it means. A position outside the file is
@@ -450,13 +412,8 @@ pub fn close(descriptor: i64) -> i64 {
 /// short read that looks like the end of the file. Seeking to exactly the size
 /// is allowed, and the next read returns zero, which is how a reader finds the
 /// end.
-pub fn seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
-    // SAFETY: one core, and this is the only writer of the table.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
-    let slot = match table.get_mut(descriptor as usize) {
-        Some(slot) if slot.open => slot,
-        _ => return EBADF,
-    };
+pub fn seek(file: &mut File, offset: i64, whence: i64) -> i64 {
+    let slot = file;
     let base = match whence {
         0 => 0i64,
         1 => slot.position as i64,

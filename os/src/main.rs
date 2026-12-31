@@ -16,6 +16,8 @@
 // composition root: it is the only place that knows both that a kernel exists
 // and that a desktop exists, which is what lets the kernel itself be built and
 // tested without either.
+mod peer;
+
 use kernel::arch::{clock, power};
 use kernel::boot;
 use kernel::fault;
@@ -650,21 +652,22 @@ static mut FIXTURE_BUFFER: [u8; 16384] = [0; 16384];
 /// back and what it hashed to. The hash is the point: a read that returns the
 /// right count of the wrong bytes passes every length check ever written.
 fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
-    let descriptor = kernel::files::open(name);
-    if descriptor < 0 {
-        boot::debug_print("fixture: DEFECT, a fixture would not open\n");
-        return;
-    }
+    let mut file = match kernel::files::open(name) {
+        Ok(file) => file,
+        Err(_) => {
+            boot::debug_print("fixture: DEFECT, a fixture would not open\n");
+            return;
+        }
+    };
     if offset > 0 {
-        kernel::files::seek(descriptor, offset as i64, 0);
+        kernel::files::seek(&mut file, offset as i64, 0);
     }
     // SAFETY: one core, and the buffer is this function's alone while it runs.
     let buffer: &mut [u8] = unsafe {
         let whole: &mut [u8; 16384] = &mut *core::ptr::addr_of_mut!(FIXTURE_BUFFER);
         &mut whole[..length]
     };
-    let got = kernel::files::read(descriptor, buffer);
-    kernel::files::close(descriptor);
+    let got = kernel::files::read(&mut file, buffer);
     let hash = if got > 0 { fnv1a(&buffer[..got as usize]) } else { 0 };
     let mut text = abi::fmt::Buf::new();
     text.push_str("fixture: ")
@@ -688,6 +691,10 @@ fn fixture_read(name: &[u8], label: &str, offset: usize, length: usize) {
 /// that runs past the end, and a read that starts at the end. Each is hashed, so
 /// the expected bytes and the bytes the driver returned are compared as bytes.
 fn fixture_tests() {
+    file_rights_check();
+    window_rights_check();
+    transfer_check();
+    capability_checks();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -721,6 +728,293 @@ fn fixture_tests() {
     }
 }
 
+
+/// The four the review found missing, plus the full-table path: an attempt to
+/// escalate during a transfer, an object destroyed at the last close, a process
+/// that holds no handle reaching one, and a process that ends giving its
+/// handles back.
+fn capability_checks() {
+    use abi::ipc::Rights;
+    let mut ipc = kernel::ipc::Ipc::new();
+    if ipc.new_process(1, 0).is_err() {
+        boot::debug_print("cap: DEFECT, no second process\n");
+        return;
+    }
+    // Escalation: ask for everything through a handle narrowed to reading. The
+    // receiver gets the intersection, which is reading.
+    let window = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    // Reading and the right to hand it on, and nothing else: the transfer asks
+    // for everything and must get this.
+    let narrowed = match ipc.attenuate(0, window, Rights::MAP_READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    let received = match ipc.transfer(0, narrowed, 1, Rights::ALL) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("cap: DEFECT, the narrowed transfer failed\n");
+            return;
+        }
+    };
+    let escalated = ipc.window(1, received, Rights::MAP_WRITE).is_ok();
+    kernel::memory::print_line("cap: escalation during transfer succeeded ", escalated as usize, "");
+
+    // A process whose table is empty cannot reach the object by its number,
+    // even at uid zero: the number is not authority, the entry is.
+    let _ = ipc.new_process(3, 0);
+    let guessed = ipc.window(3, window, Rights::MAP_READ).is_err();
+    kernel::memory::print_line("cap: a process with no handle is refused ", guessed as usize, "");
+
+    // Process termination: the second process gives its handles back and the
+    // reference count returns to what the sender alone holds.
+    let before = ipc.refs_of(0, narrowed).unwrap_or(0);
+    let closed = ipc.close_all(1);
+    let after = ipc.refs_of(0, narrowed).unwrap_or(0);
+    kernel::memory::print_line("cap: the ending process gave up handles ", closed, "");
+    kernel::memory::print_line(
+        "cap: the reference count came back to the sender alone ",
+        (after + 1 == before) as usize,
+        "",
+    );
+
+    // The last close destroys the object: nothing names it afterwards.
+    let _ = ipc.close(0, narrowed);
+    let gone = ipc.refs_of(0, narrowed).is_none();
+    kernel::memory::print_line("cap: the object is gone at the last close ", gone as usize, "");
+
+    // A thread ending in one process leaves another process's table alone.
+    // This is the defect that made a service's exit take the boot's handles
+    // with it: close_all is per process, and this is the check that says so.
+    if ipc.new_process(4, 0).is_err() {
+        return;
+    }
+    let survivor = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    let _ = ipc.close_all(4);
+    let survived = ipc.window(0, survivor, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line(
+        "cap: another process ending left this one's handle working ",
+        survived as usize,
+        "",
+    );
+
+    // A full receiver table refuses the transfer before taking a reference.
+    let mut full = kernel::ipc::Ipc::new();
+    if full.new_process(2, 0).is_err() {
+        return;
+    }
+    // A file stands in for the object here: the window table is global and the
+    // checks above have taken most of it.
+    let source = match full.install_file(0, kernel::files::CLOSED, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    // Eight transfers of the same object fill the receiver's table: each one
+    // installs a handle of its own there.
+    let mut filled = 0;
+    for _ in 0..8 {
+        if full
+            .transfer(0, source, 2, Rights::MAP_READ.union(Rights::TRANSFER))
+            .is_err()
+        {
+            break;
+        }
+        filled += 1;
+    }
+    let refs_before = full.refs_of(0, source).unwrap_or(0);
+    let refused = full.transfer(0, source, 2, Rights::MAP_READ).is_err();
+    let refs_after = full.refs_of(0, source).unwrap_or(0);
+    kernel::memory::print_line("cap: the receiver's table was filled to ", filled, "");
+    kernel::memory::print_line("cap: a transfer into a full table is refused ", refused as usize, "");
+    kernel::memory::print_line(
+        "cap: and it left the references alone ",
+        (refs_before == refs_after) as usize,
+        "",
+    );
+}
+
+/// Proves the transfer: a handle crosses a process boundary through the one
+/// operation that is allowed to move it, with rights that can only narrow, and
+/// with nothing left behind when it is refused.
+fn transfer_check() {
+    use abi::ipc::Rights;
+    let mut ipc = kernel::ipc::Ipc::new();
+    // A second process, same uid: the capability is what is being tested, and
+    // the uid comparison is the thing this work removes.
+    if ipc.new_process(1, 0).is_err() {
+        boot::debug_print("ipc: DEFECT, no second process\n");
+        return;
+    }
+    let window = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("ipc: DEFECT, no window to transfer\n");
+            return;
+        }
+    };
+    let before = ipc.refs_of(0, window).unwrap_or(0);
+    let received = match ipc.transfer(0, window, 1, Rights::MAP_READ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            kernel::memory::print_line(
+                "ipc: DEFECT, the transfer failed with ",
+                kernel::syscall::error_code(error) as usize,
+                "",
+            );
+            return;
+        }
+    };
+    kernel::memory::print_line("ipc: a handle crossed into another process ", 1, "");
+    let readable = ipc.window(1, received, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line("ipc: the receiver maps it read-only ", readable as usize, "");
+    let writable = match ipc.window(1, received, Rights::MAP_WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "ipc: the receiver's writable map, -13 is EACCES ",
+        writable as usize,
+        "",
+    );
+    // The sender gives up its own handle: the receiver's must keep working,
+    // because the object is still referenced.
+    let _ = ipc.close(0, window);
+    let still_works = ipc.window(1, received, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line(
+        "ipc: the sender's close left the receiver's handle working ",
+        still_works as usize,
+        "",
+    );
+    // Without TRANSFER the handle cannot leave, and nothing is left behind.
+    let second = ipc.create_window(0).unwrap_or(window);
+    let narrowed = match ipc.attenuate(0, second, Rights::MAP_READ) {
+        Ok(handle) => handle,
+        Err(_) => second,
+    };
+    let refs_before_refusal = ipc.refs_of(0, narrowed).unwrap_or(0);
+    let refused = match ipc.transfer(0, narrowed, 1, Rights::MAP_READ) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "ipc: a transfer without TRANSFER, -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let refs_after = ipc.refs_of(0, narrowed).unwrap_or(0);
+    kernel::memory::print_line(
+        "ipc: the refused transfer left the references alone ",
+        (refs_before_refusal == refs_after) as usize,
+        "",
+    );
+    let _ = before;
+}
+
+/// Proves the window boundary: a surface is an object, its owner is the
+/// process the kernel says is running rather than an argument, and mapping it
+/// writable needs the right to write it. A handle narrowed to MAP_READ maps the
+/// window for reading and is refused a writable map with EACCES.
+fn window_rights_check() {
+    let mut ipc = kernel::ipc::Ipc::new();
+    let handle = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("window: DEFECT, the surface was not made\n");
+            return;
+        }
+    };
+    let read_only = match ipc.attenuate(0, handle, abi::ipc::Rights::MAP_READ) {
+        Ok(narrowed) => narrowed,
+        Err(_) => {
+            boot::debug_print("window: DEFECT, the handle was not narrowed\n");
+            return;
+        }
+    };
+    let refused = match ipc.window(0, read_only, abi::ipc::Rights::MAP_WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "window: a writable map through a MAP_READ handle, -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let allowed = match ipc.window(0, read_only, abi::ipc::Rights::MAP_READ) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    };
+    kernel::memory::print_line("window: a read map through the same handle ", allowed, "");
+    // A handle one generation on from a real one: the same slot, and not the
+    // number this table issued. This is what guessing a handle looks like.
+    let guessed = match ipc.window(0, handle.wrapping_add(1 << 4), abi::ipc::Rights::MAP_READ) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "window: a handle this process does not hold, -9 is EBADF ",
+        guessed as usize,
+        "",
+    );
+}
+
+/// Proves that the authority to write a file is the rights on the handle and not
+/// a flag in the filesystem, and it runs here because here the volume is known
+/// to be mounted: the fixture reads just below are what prove it.
+///
+/// It builds its own handle table rather than using the boot's system, which is
+/// created later: the question is what a handle decides, and a table of its own
+/// answers that without depending on where in the boot this runs.
+fn file_rights_check() {
+    let mut ipc = kernel::ipc::Ipc::new();
+    let file = match kernel::files::open(b"FIX100.BIN") {
+        Ok(file) => file,
+        Err(error) => {
+            kernel::memory::print_line(
+                "files: the rights check needs the fixture, open said ",
+                error as usize,
+                "",
+            );
+            return;
+        }
+    };
+    let handle = match ipc.install_file(0, file, abi::ipc::Rights::READ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("files: DEFECT, the handle was not installed\n");
+            return;
+        }
+    };
+    let mut before = [0u8; 1];
+    let read = match ipc.file_mut(0, handle, abi::ipc::Rights::READ) {
+        Ok(file) => kernel::files::read(file, &mut before),
+        Err(_) => -1,
+    };
+    kernel::memory::print_line("files: a read through a READ handle ", read as usize, "");
+    let refused = match ipc.file_mut(0, handle, abi::ipc::Rights::WRITE) {
+        Ok(_) => 0,
+        Err(error) => kernel::syscall::error_code(error),
+    };
+    kernel::memory::print_line(
+        "files: a write through a READ handle, 0 is a DEFECT and -13 is EACCES ",
+        refused as usize,
+        "",
+    );
+    let mut after = [0u8; 1];
+    let unchanged = match kernel::files::open(b"FIX100.BIN") {
+        Ok(mut file) => kernel::files::read(&mut file, &mut after) == 1 && after == before,
+        Err(_) => false,
+    };
+    kernel::memory::print_line(
+        "files: the byte on the volume after the refused write is unchanged ",
+        unchanged as usize,
+        "",
+    );
+}
 
 /// A sector read straight off the device, hashed, and printed. This is the block
 /// device, not the filesystem: the sectors it reads are outside the filesystem,
@@ -1291,9 +1585,20 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
             .ipc
             .new_process(stranger, 1)
             .expect("a second process");
-        // The handle, in the other user's table, put there by the kernel.
+        // The handle, moved into the other user's table by the transfer - the
+        // one operation allowed to move one, and not by the kernel reaching
+        // across tables. The transfer succeeds because the sender holds the
+        // handle and TRANSFER on it. It carries the right to hand it on and not
+        // the right to map it, so what the stranger cannot do is map it: the
+        // handle is in its table and the right is not on the handle. That is the
+        // whole boundary now - the handle and the rights on it - and not the
+        // maker's user number, which is why this is asked for with a handle in
+        // hand.
         let boot_thread = system.sched.current();
-        match system.ipc.alias_into(boot_thread, stranger, owned) {
+        match system
+            .ipc
+            .transfer(boot_thread, owned, stranger, abi::ipc::Rights::TRANSFER)
+        {
             Ok(handle) => unsafe { FORBIDDEN = handle },
             Err(error) => kernel::memory::print_line(
                 "users: DEFECT, the handle could not be placed ",
@@ -1532,6 +1837,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
         fixture_tests();
         raw_sector_tests();
+        // The capability demonstration, from a program: the volume is up here,
+        // which the server needs, and the system exists.
+        peer::start(&mut system);
         // A window, from a program that is not the desktop, started as a
         // process: its own space, its own thread, and a root the scheduler
         // loads when it switches to it. It runs when the desktop below first
@@ -1748,9 +2056,9 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     use abi::thread::Threads;
     let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
     let me = system.sched.current();
-    // The one handle in this table is the one the kernel put there to prove the
-    // ownership rule: a handle that crossed without a message, so that the
-    // refusal that follows is about the right and not about the number.
+    // The one handle in this table is the one the transfer put there: a handle
+    // that crossed with its rights, so that the refusal that follows is about
+    // the right on it and not about the number.
     match system.ipc.first_handle(me) {
         None => boot::debug_print("stranger: its own table is empty, as it should be\n"),
         // SAFETY: written by the boot thread before this one could run.
@@ -1794,15 +2102,15 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     } else {
         boot::debug_print("stranger: no handle of its own maps, only the placed one\n");
     }
-    // The handle another user owns, which is in this process's table: the
-    // number resolves, the object exists, and the right is not here.
+    // The handle the transfer put in this process's table: the number resolves,
+    // the object exists, and the right to map it is not on the handle.
     // SAFETY: written by the boot thread before this one could run.
     let forbidden = unsafe { FORBIDDEN };
     if forbidden != u32::MAX {
         match system.map_object(forbidden, 0) {
-            Ok(_) => boot::debug_print("stranger: DEFECT, it mapped another user's object\n"),
+            Ok(_) => boot::debug_print("stranger: DEFECT, it mapped an object it holds no map right on\n"),
             Err(error) => kernel::memory::print_line(
-                "stranger: another user's object, refused ",
+                "stranger: the object without MAP_READ, refused ",
                 error_code(error),
                 "",
             ),

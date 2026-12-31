@@ -1,0 +1,22 @@
+# Its own workspace root on purpose, like prog/hello: a program the kernel
+# loads must not be built by the kernel's workspace, or its rustflags and its
+# linker script would come from the kernel and it would be the kernel again.
+[workspace]
+
+[package]
+name = "peer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The second program: it is handed a handle at start and proves what it can do with it."
+
+[[bin]]
+name = "peer"
+path = "src/main.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", package = "lubb-abi" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2

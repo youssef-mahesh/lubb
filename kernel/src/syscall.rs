@@ -13,6 +13,7 @@
 //! success, a negative error code on failure, so a caller checks one sign bit.
 
 use ::core::arch::asm;
+use abi::ipc::Rights;
 use abi::thread::Threads as _;
 
 // The numbered ABI: six calls, and no table of promises. The nineteen numbers
@@ -28,6 +29,14 @@ pub const YIELD: u64 = 1;
 pub const IPC_CALL: u64 = 21;
 pub const IPC_RECV: u64 = 22;
 pub const IPC_REPLY: u64 = 23;
+/// The message that carries a handle: the only way one crosses a process
+/// boundary. Its three arguments are the handle, the thread it is for, and the
+/// rights asked for.
+pub const IPC_TRANSFER: u64 = 24;
+/// A call whose answer carries a handle. The handle is written into the
+/// caller's own buffer, because the answer itself is one word and a second
+/// return register is a calling convention the entry stub does not have.
+pub const IPC_CALL_HANDLE: u64 = 25;
 pub const DEBUG_WRITE: u64 = 60;
 /// Files: open by path, read, close, and a directory listing. Four calls a
 /// foreign program makes, numbered rather than handed out as handles for the
@@ -124,7 +133,15 @@ fn in_process() -> bool {
 /// the thread's stack is abandoned with it.
 pub fn finish_thread() -> ! {
     match system() {
-        Some(system) => system.sched.finish(),
+        Some(system) => {
+            // A process that ends takes its handles with it. This is the path
+            // that most needs the reference count: without it every object a
+            // dying process held is leaked.
+            let thread = system.sched.current();
+            let closed = system.ipc.close_all(thread);
+            crate::memory::print_line("thread: its process gave up handles ", closed, "");
+            system.sched.finish()
+        }
         None => loop {
             // SAFETY: nothing to switch to; the machine has nothing to run.
             unsafe { ::core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
@@ -354,18 +371,20 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     }
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
+        IPC_TRANSFER => ipc_transfer(a as u32, b as usize, c as u32),
+        IPC_CALL_HANDLE => ipc_call_handle(a as u32, b, c as usize),
         FILE_OPEN => file_open(a as usize, b as usize),
         FILE_READ => file_read(a as i64, b as usize, c as usize),
-        FILE_CLOSE => crate::files::close(a as i64),
+        FILE_CLOSE => file_close(a as i64),
         FILE_LIST => file_list(a as usize, b as usize),
-        FILE_SEEK => crate::files::seek(a as i64, b as i64, c as i64),
+        FILE_SEEK => file_seek(a as i64, b as i64, c as i64),
         FILE_WRITE => file_write(a as i64, b as usize, c as usize),
         FILE_CREATE => file_create(a as usize, b as usize, c as usize, d as usize),
         MEMORY_MAP => memory_map(a as usize),
-        WINDOW_CREATE => crate::windows::create(a),
-        WINDOW_ATTACH => crate::windows::attach(a as usize, b != 0),
-        WINDOW_PRESENT => crate::windows::present(a as usize),
-        WINDOW_INFO => window_info(a as usize, b as usize),
+        WINDOW_CREATE => window_create(),
+        WINDOW_ATTACH => window_attach(a as u32, b != 0),
+        WINDOW_PRESENT => window_present(a as u32),
+        WINDOW_INFO => window_info(a as u32, b as usize),
         WINDOW_COUNT => crate::windows::count() as i64,
         EXIT => exit(a as i32),
         YIELD => yield_now(),
@@ -384,6 +403,12 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
 /// the table is deleted. The object they act on is named by a handle, so the
 /// authority check is the same one a capability invocation will make; what is
 /// still table-shaped is only the number that says "this is a call".
+/// The process the running thread acts for. Every per-process table is reached
+/// through this, so a syscall cannot quietly use the wrong one.
+fn process() -> usize {
+    system().map(|system| system.current_process()).unwrap_or(0)
+}
+
 fn system() -> Option<&'static mut crate::ipc::System> {
     // SAFETY: the address is written once before ring 3 runs, and a syscall is
     // the only reader. There is one core, so there is no concurrent writer.
@@ -394,7 +419,7 @@ fn system() -> Option<&'static mut crate::ipc::System> {
     Some(unsafe { &mut *(address as *mut crate::ipc::System) })
 }
 
-fn error(error: abi::ipc::IpcError) -> i64 {
+pub fn error_code(error: abi::ipc::IpcError) -> i64 {
     use abi::thread::Threads as _;
 use abi::ipc::IpcError;
     match error {
@@ -413,7 +438,7 @@ fn ipc_call(handle: u32, request: u64) -> i64 {
         None => ENOSYS,
         Some(system) => match system.call(handle, request) {
             Ok(reply) => reply as i64,
-            Err(error) => self::error(error),
+            Err(error) => self::error_code(error),
         },
     }
 }
@@ -424,7 +449,7 @@ fn ipc_recv(token_out: usize) -> i64 {
         None => return ENOSYS,
         Some(system) => match system.recv() {
             Ok(pair) => pair,
-            Err(error) => return self::error(error),
+            Err(error) => return self::error_code(error),
         },
     };
     // The token has to get back to the server, and the server is the caller, so
@@ -445,7 +470,7 @@ fn ipc_reply(token: u64, reply: u64) -> i64 {
         None => ENOSYS,
         Some(system) => match system.reply(token, reply) {
             Ok(()) => 0,
-            Err(error) => self::error(error),
+            Err(error) => self::error_code(error),
         },
     }
 }
@@ -513,24 +538,88 @@ fn user_range(pointer: usize, len: usize) -> Option<&'static mut [u8]> {
     Some(unsafe { ::core::slice::from_raw_parts_mut(pointer as *mut u8, len) })
 }
 
+/// A descriptor is a handle. Opening a file installs the file as an object in
+/// the caller's table and returns the handle as the number the program uses,
+/// so everything that was true of a handle is now true of a file: it belongs to
+/// the process, it carries rights, it can be closed once, and a stale one names
+/// nothing.
 fn file_open(pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::open(bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let file = match crate::files::open(bytes) {
+        Ok(file) => file,
+        Err(err) => return err,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    // A file opened for reading is readable and handable on, and nothing else.
+    match system.install_file_in(process(), file, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
     }
 }
 
 fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::read(descriptor, bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let process = process();
+    match system.file_mut_in(process, descriptor as u32, Rights::READ) {
+        Ok(file) => crate::files::read(file, bytes),
+        Err(err) => {
+            // Which of the three refusals this was, and for which process: a
+            // number that names nothing, an object that is not a file, and a
+            // handle without the right are different defects.
+            let code = error_code(err);
+            crate::memory::print_line("files: read refused, process ", process, "");
+            crate::memory::print_line("files: read refused, handle ", descriptor as usize, "");
+            crate::memory::print_line("files: read refused, reason ", code as usize, "");
+            code
+        }
     }
 }
 
 fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
-    match user_range(pointer, len) {
-        Some(bytes) => crate::files::write(descriptor, bytes),
-        None => EINVAL,
+    let bytes = match user_range(pointer, len) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.file_mut_in(process(), descriptor as u32, Rights::WRITE) {
+        Ok(file) => crate::files::write(file, bytes),
+        Err(err) => error_code(err),
+    }
+}
+
+fn file_seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.file_mut_in(process(), descriptor as u32, Rights::READ) {
+        Ok(file) => crate::files::seek(file, offset, whence),
+        Err(err) => error_code(err),
+    }
+}
+
+/// Closing a file is closing a handle: the object goes when the last handle to
+/// it does, which is what makes two handles to one file behave.
+fn file_close(descriptor: i64) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        Some(system) => match system.close(descriptor as u32) {
+            Ok(()) => 0,
+            Err(err) => error_code(err),
+        },
+        None => EBADF,
     }
 }
 
@@ -616,9 +705,26 @@ fn file_create(pointer: usize, len: usize, data: usize, data_len: usize) -> i64 
         Some(bytes) => path[..len].copy_from_slice(bytes),
         None => return EINVAL,
     }
-    match user_range(data, data_len) {
-        Some(bytes) => crate::files::create(&path[..len], bytes),
+    let data = match user_range(data, data_len) {
+        Some(bytes) => bytes,
         None => return EINVAL,
+    };
+    let file = match crate::files::create(&path[..len], data) {
+        Ok(file) => file,
+        Err(err) => return err,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    // A created file is readable and writable by the process that made it, and
+    // by anybody it is handed to, at the rights it is handed over with.
+    match system.install_file_in(
+        process(),
+        file,
+        Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+    ) {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
     }
 }
 
@@ -633,7 +739,54 @@ fn file_list(pointer: usize, len: usize) -> i64 {
 /// memory: width, height, and whether a frame has been presented. A program
 /// that had to be told these at build time could not use a window it did not
 /// open itself.
-fn window_info(index: usize, pointer: usize) -> i64 {
+/// A window is made for the process the kernel says is running, never for a
+/// process the program names. The argument is still accepted so the syscall
+/// number keeps its shape, and it is deliberately not read.
+fn window_create() -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.create_window() {
+        Ok(handle) => handle as i64,
+        Err(err) => error_code(err),
+    }
+}
+
+/// Mapping a surface is a capability decision: the handle must carry MAP_READ,
+/// and a writable map also needs MAP_WRITE. A compositor holds a read-only
+/// handle and cannot write a client's pixels even if it asks.
+fn window_attach(handle: u32, writable: bool) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let mut rights = Rights::MAP_READ;
+    if writable {
+        rights = rights.union(Rights::MAP_WRITE);
+    }
+    match system.window(handle, rights) {
+        Ok(index) => crate::windows::attach(index, writable),
+        Err(err) => error_code(err),
+    }
+}
+
+fn window_present(handle: u32) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.window(handle, Rights::CONTROL) {
+        Ok(index) => crate::windows::present(index),
+        Err(err) => error_code(err),
+    }
+}
+
+fn window_info(handle: u32, pointer: usize) -> i64 {
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let index = match system.window(handle, Rights::MAP_READ) {
+        Ok(index) => index,
+        Err(err) => return error_code(err),
+    };
     let facts = match crate::windows::info(index) {
         Some(facts) => facts,
         None => return EBADF,
@@ -646,6 +799,72 @@ fn window_info(index: usize, pointer: usize) -> i64 {
             0
         }
         None => EINVAL,
+    }
+}
+
+/// Serves one call on the endpoint this thread is the server of, and answers
+/// it with a handle to `file`. Used by the boot's own server; a program would
+/// call IPC_RECV and IPC_REPLY itself.
+pub fn serve_one_with_file(file: crate::files::File) -> i64 {
+    use abi::ipc::Endpoints;
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let (request, token) = match system.recv() {
+        Ok(pair) => pair,
+        Err(err) => return error_code(err),
+    };
+    // The file goes into the serving thread's own process, not into the
+    // boot's: a service that installs its objects in somebody else's table is
+    // a service whose exit takes that table with it.
+    let me = system.sched.current();
+    let handle = match system.install_file(
+        me,
+        file,
+        Rights::READ.union(Rights::TRANSFER),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => return error_code(err),
+    };
+    match system.reply_with_handle(token, request, handle, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(()) => 0,
+        Err(err) => error_code(err),
+    }
+}
+
+fn ipc_call_handle(handle: u32, request: u64, pointer: usize) -> i64 {
+    use abi::ipc::Endpoints;
+    let out = match user_range(pointer, 8) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.call_with_handle(handle, request) {
+        Ok((answer, carried)) => {
+            out[0..8].copy_from_slice(&(carried as u64).to_le_bytes());
+            answer as i64
+        }
+        Err(err) => {
+            // The buffer carries the reason. A program that only saw a zero
+            // handle could not tell "the answer carried none" from "the
+            // transfer was refused", and those are different defects.
+            let code = error_code(err);
+            out[0..8].copy_from_slice(&code.to_le_bytes());
+            code
+        }
+    }
+}
+
+fn ipc_transfer(handle: u32, to: usize, rights: u32) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        Some(system) => match system.transfer(handle, to, Rights::from_bits(rights)) {
+            Ok(handle) => handle as i64,
+            Err(err) => error_code(err),
+        },
+        None => EBADF,
     }
 }
 
