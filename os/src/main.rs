@@ -695,6 +695,7 @@ fn fixture_tests() {
     window_rights_check();
     transfer_check();
     capability_checks();
+    capability_cost_check();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -838,6 +839,110 @@ fn capability_checks() {
     );
 }
 
+/// What the capability model costs, measured rather than asserted.
+///
+/// Every figure is a TSC delta around one call, repeated, reported as the median
+/// and the 95th percentile of the samples. The TSC here is emulated, so the
+/// absolute numbers are the emulator's and not the hardware's. What survives the
+/// emulator is the ratio between a check and the loop that carries it, which is
+/// why every figure is printed next to a baseline taken in the same loop with
+/// nothing in it.
+fn capability_cost_check() {
+    use abi::ipc::Rights;
+    let mut ipc = kernel::ipc::Ipc::new();
+    let window = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("cost: DEFECT, no surface to measure\n");
+            return;
+        }
+    };
+    let file = match kernel::files::open(b"FIX100.BIN") {
+        Ok(file) => file,
+        Err(_) => {
+            boot::debug_print("cost: DEFECT, no fixture to measure\n");
+            return;
+        }
+    };
+    let file_handle = match ipc.install_file(0, file, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(handle) => handle,
+        Err(_) => {
+            boot::debug_print("cost: DEFECT, the file handle was not installed\n");
+            return;
+        }
+    };
+    // A handle narrowed to reading, so that the refusal below is a refusal of
+    // the right and not of the number.
+    let narrowed = match ipc.attenuate(0, window, Rights::MAP_READ) {
+        Ok(handle) => handle,
+        Err(_) => window,
+    };
+    let mut receiver = match ipc.new_process(1, 0) {
+        Ok(process) => process,
+        Err(_) => {
+            boot::debug_print("cost: DEFECT, no second process to transfer into\n");
+            return;
+        }
+    };
+    let _ = receiver;
+    receiver = 1;
+
+    measure("cost: the loop with nothing in it, median ticks ", || {});
+    measure("cost: a permitted window map check, median ticks ", || {
+        let _ = ipc.window(0, window, Rights::MAP_READ);
+    });
+    measure("cost: a refused window map check, median ticks ", || {
+        let _ = ipc.window(0, narrowed, Rights::MAP_WRITE);
+    });
+    measure("cost: a permitted file read check, median ticks ", || {
+        let _ = ipc.file_mut(0, file_handle, Rights::READ);
+    });
+    // A refused file write is deliberately not measured here. Its refusal path
+    // prints which check refused and the numbers it compared, six lines to the
+    // serial port, and a loop that includes the serial port measures the serial
+    // port. The refused window map below is the same resolve and the same rights
+    // comparison with nothing printed, which is why it is the one that stands
+    // for what a refusal costs.
+    // The transfer, with the receiver's table emptied before each sample: the
+    // eight steps include the receiver's slot, so a table with no room would
+    // measure a refusal.
+    measure("cost: a handle across processes, median ticks ", || {
+        let _ = ipc.close_all(1);
+        let _ = ipc.transfer(0, window, 1, Rights::MAP_READ);
+    });
+}
+
+/// Runs `work` a fixed number of times and prints the median, the 95th
+/// percentile and the smallest of the TSC deltas around one call.
+fn measure<F: FnMut()>(label: &str, mut work: F) {
+    const SAMPLES: usize = 256;
+    let mut ticks = [0u64; SAMPLES];
+    // Sixteen calls before anything is recorded: the first call through a path
+    // pays for caches and branch prediction, and it is not what the steady state
+    // costs.
+    for _ in 0..16 {
+        work();
+    }
+    for sample in ticks.iter_mut() {
+        let start = kernel::boot::rdtsc();
+        work();
+        *sample = kernel::boot::rdtsc().wrapping_sub(start);
+    }
+    // Insertion sort: 256 samples, once each, at boot.
+    for index in 1..SAMPLES {
+        let value = ticks[index];
+        let mut at = index;
+        while at > 0 && ticks[at - 1] > value {
+            ticks[at] = ticks[at - 1];
+            at -= 1;
+        }
+        ticks[at] = value;
+    }
+    kernel::memory::print_line(label, ticks[SAMPLES / 2] as usize, "");
+    kernel::memory::print_line("cost: the same, p95 ticks ", ticks[SAMPLES * 95 / 100] as usize, "");
+    kernel::memory::print_line("cost: the same, smallest ticks ", ticks[0] as usize, "");
+}
+
 /// Proves the transfer: a handle crosses a process boundary through the one
 /// operation that is allowed to move it, with rights that can only narrow, and
 /// with nothing left behind when it is refused.
@@ -913,6 +1018,11 @@ fn transfer_check() {
         "",
     );
     let _ = before;
+    // Its surfaces go back for the same reason: four slots, and the checks that
+    // run after this one need them.
+    let _ = ipc.close(1, received);
+    let _ = ipc.close(0, narrowed);
+    let _ = ipc.close(0, second);
 }
 
 /// Proves the window boundary: a surface is an object, its owner is the
@@ -960,6 +1070,10 @@ fn window_rights_check() {
         guessed as usize,
         "",
     );
+    // The last handle goes, so the surface goes: the window table holds four and
+    // the checks that run after this one need a slot.
+    let _ = ipc.close(0, read_only);
+    let _ = ipc.close(0, handle);
 }
 
 /// Proves that the authority to write a file is the rights on the handle and not

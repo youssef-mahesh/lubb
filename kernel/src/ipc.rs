@@ -530,6 +530,11 @@ impl Ipc {
         };
         held.refs = held.refs.saturating_sub(1);
         if held.refs == 0 {
+            // A surface goes back when the last handle to it does: the window
+            // table has four slots and no other way to get one back.
+            if let Object::Window { index: window, .. } = &held.object {
+                crate::windows::release(*window);
+            }
             self.objects[index] = None;
         }
     }

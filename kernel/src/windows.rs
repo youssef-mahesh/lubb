@@ -119,6 +119,22 @@ pub fn present(index: usize) -> i64 {
     }
 }
 
+/// Gives a window back: its slot, and the surface goes with it.
+///
+/// The frames are not handed back to the allocator yet - there is no way to take
+/// back a contiguous run - so this frees the slot and not the memory. It is
+/// still the difference between a boot that can make four surfaces and a boot
+/// that can make four per check.
+pub fn release(index: usize) -> i64 {
+    match table().get_mut(index) {
+        Some(window) if window.used => {
+            *window = EMPTY;
+            0
+        }
+        _ => crate::files::EBADF,
+    }
+}
+
 /// How many windows exist, which is what a compositor loops over.
 pub fn count() -> usize {
     table().iter().filter(|window| window.used).count()
