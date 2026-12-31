@@ -1606,6 +1606,8 @@ const BOT_CSW_SIGNATURE: u32 = 0x5342_5355;
 /// SCSI opcodes, the two a reader needs.
 const SCSI_READ_CAPACITY: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
+/// WRITE(10): the same command block with the data stage going the other way.
+const SCSI_WRITE_10: u8 = 0x2a;
 
 /// One endpoint's transfer ring, and where the CPU has written up to.
 struct BulkRing {
@@ -1713,6 +1715,37 @@ pub fn disk_sector(lba: u64, out: &mut [u8; 512]) -> bool {
 }
 
 /// How many sectors the disk has, for the log line that says it was found.
+/// Writes one sector to the USB disk: SCSI WRITE(10), the mirror of the read.
+///
+/// The data stage goes out, so the sector is copied into the page the bulk
+/// transfers use before the command wrapper is sent - the controller reads that
+/// page while the command is in flight, and a copy made afterwards would be a
+/// copy the device never sees.
+pub fn disk_store(lba: u64, bytes: &[u8; 512]) -> bool {
+    // SAFETY: written once during boot, read afterwards.
+    let disk = match unsafe { DISK.as_mut() } {
+        Some(disk) => disk,
+        None => return false,
+    };
+    write_sectors(disk, lba, bytes)
+}
+
+fn write_sectors(disk: &mut UsbDisk, lba: u64, bytes: &[u8; 512]) -> bool {
+    for (index, byte) in bytes.iter().enumerate() {
+        set_byte(disk.buffer, index, *byte);
+    }
+    crate::memory::flush_lines(disk.buffer, 512);
+    let mut command = [0u8; 16];
+    command[0] = SCSI_WRITE_10;
+    command[2] = ((lba >> 24) & 0xff) as u8;
+    command[3] = ((lba >> 16) & 0xff) as u8;
+    command[4] = ((lba >> 8) & 0xff) as u8;
+    command[5] = (lba & 0xff) as u8;
+    // One block, big endian.
+    command[8] = 1;
+    bulk_only(disk, &command, 10, 512, false)
+}
+
 pub fn disk_sectors() -> u64 {
     // SAFETY: as above.
     unsafe {

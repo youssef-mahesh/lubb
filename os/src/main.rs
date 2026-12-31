@@ -697,6 +697,7 @@ fn fixture_tests() {
     capability_checks();
     capability_cost_check();
     security_tests();
+    persistence_test();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -842,6 +843,60 @@ fn capability_checks() {
         (refs_before == refs_after) as usize,
         "",
     );
+}
+
+/// A file written by one boot, found by the next.
+///
+/// The filesystem is only end to end when the bytes leave the machine: a write
+/// that lands in a cache the kernel owns and is read back from that cache proves
+/// nothing. So this writes a file once, and on the boot after it looks for it -
+/// the disk, and the volume on it, is the only place the content can be. The
+/// image on the host is checked with mtools after the boot, which is the check
+/// that does not come from the code that wrote it.
+fn persistence_test() {
+    const NAME: &[u8] = b"WRITTEST.TXT";
+    const CONTENT: &[u8] = b"lubb wrote this sector by sector\n";
+    match kernel::files::open(NAME) {
+        Ok(mut file) => {
+            let mut buffer = [0u8; 64];
+            let got = kernel::files::read(&mut file, &mut buffer[..CONTENT.len()]);
+            let same = got as usize == CONTENT.len() && &buffer[..CONTENT.len()] == CONTENT;
+            kernel::memory::print_line("fs: the file an earlier boot wrote is there, ", same as usize, "");
+            kernel::memory::print_line("fs: its bytes, as read back ", got as usize, "");
+        }
+        Err(_) => match kernel::files::create(NAME, CONTENT) {
+            Ok(_) => {
+                // Opened again rather than read from the handle that created it:
+                // a created file's position is its end, and a read there is zero
+                // bytes whatever the disk holds. The second open is also the
+                // first proof that the directory entry exists.
+                match kernel::files::open(NAME) {
+                    Ok(mut file) => {
+                        let mut back = [0u8; 64];
+                        let got = kernel::files::read(&mut file, &mut back[..CONTENT.len()]);
+                        let same =
+                            got as usize == CONTENT.len() && &back[..CONTENT.len()] == CONTENT;
+                        kernel::memory::print_line(
+                            "fs: wrote a file for the next boot and read it back, ",
+                            same as usize,
+                            "",
+                        );
+                        kernel::memory::print_line("fs: the bytes that came back ", got as usize, "");
+                    }
+                    Err(error) => kernel::memory::print_line(
+                        "fs: DEFECT, the file was written and cannot be opened, ",
+                        error as usize,
+                        "",
+                    ),
+                }
+            }
+            Err(error) => kernel::memory::print_line(
+                "fs: DEFECT, the write failed with ",
+                error as usize,
+                "",
+            ),
+        },
+    }
 }
 
 /// The mandatory security tests, numbered as the specification numbers them.

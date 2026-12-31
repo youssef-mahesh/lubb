@@ -71,11 +71,32 @@ half-close the emulator's own service leaves open is legal and is reported as su
 
 ## 4. The filesystem on a real disk, end to end
 
-**Partly proven.** The FAT32 volume is read from an AHCI disk and from a USB
-stick, and both are exercised by the fixture and sector tests. Writing has one
-path proven (`files: the byte on the volume after the refused write is unchanged`)
-and no test that writes, unmounts and reads back through the filesystem's own
-structures after a fresh boot.
+**Done on the USB stick, which is the disk a real machine boots from.** The bulk-only
+path had no write at all: `Volume::store` returned false for a USB disk, with a
+comment saying so. It has WRITE(10) now, the mirror of the read - the sector copied
+into the page the bulk transfers use, the command block sent, the data stage out.
+
+Proven twice over, in the two directions that matter. In the guest, one boot writes a
+file and reads it back through a second open, and the boot after that finds it:
+
+    fs: wrote a file for the next boot and read it back, 1
+    fs: the bytes that came back 33
+    fs: the file an earlier boot wrote is there, 1
+    fs: its bytes, as read back 33
+
+And on the host, which is the check that does not come from the code that wrote it:
+
+    $ mdir -i build/lubb-usb.img@@1048576 ::
+    WRITTEST TXT        33 1980-00-00   0:00
+    $ mtype -i build/lubb-usb.img@@1048576 ::/WRITTEST.TXT
+    lubb wrote this sector by sector
+
+`@@1048576` is the EFI system partition's start, 2048 sectors of 512 bytes, read from
+`sfdisk -d` rather than assumed.
+
+**Not proven:** a write that has to grow the file, cross a cluster boundary, or
+allocate; a directory with no free entry; and the AHCI write path beyond the single
+byte the refused-write test checks.
 
 ## 5. Sound: the HDA driver
 

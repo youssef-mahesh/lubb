@@ -72,11 +72,8 @@ impl Blocks for Volume {
 
     fn store(&self, lba: u64, bytes: &[u8; 512]) -> bool {
         match self.0 {
-            // A USB disk is read-only here: the bulk-only path reads sectors
-            // today, and a write that is not implemented must say so rather
-            // than appear to work.
             Disk::Ata => crate::drivers::ahci::mounted_store(lba, bytes),
-            Disk::Usb => false,
+            Disk::Usb => crate::drivers::xhci::disk_store(lba, bytes),
         }
     }
 }
