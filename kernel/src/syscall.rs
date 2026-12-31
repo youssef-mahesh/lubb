@@ -556,7 +556,7 @@ fn file_open(pointer: usize, len: usize) -> i64 {
         return EBADF;
     };
     // A file opened for reading is readable and handable on, and nothing else.
-    match system.install_file(process(), file, Rights::READ.union(Rights::TRANSFER)) {
+    match system.install_file_in(process(), file, Rights::READ.union(Rights::TRANSFER)) {
         Ok(handle) => handle as i64,
         Err(err) => error_code(err),
     }
@@ -571,7 +571,7 @@ fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
         return EBADF;
     };
     let process = process();
-    match system.file_mut(process, descriptor as u32, Rights::READ) {
+    match system.file_mut_in(process, descriptor as u32, Rights::READ) {
         Ok(file) => crate::files::read(file, bytes),
         Err(err) => {
             // Which of the three refusals this was, and for which process: a
@@ -594,7 +594,7 @@ fn file_write(descriptor: i64, pointer: usize, len: usize) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
-    match system.file_mut(process(), descriptor as u32, Rights::WRITE) {
+    match system.file_mut_in(process(), descriptor as u32, Rights::WRITE) {
         Ok(file) => crate::files::write(file, bytes),
         Err(err) => error_code(err),
     }
@@ -604,7 +604,7 @@ fn file_seek(descriptor: i64, offset: i64, whence: i64) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
-    match system.file_mut(process(), descriptor as u32, Rights::READ) {
+    match system.file_mut_in(process(), descriptor as u32, Rights::READ) {
         Ok(file) => crate::files::seek(file, offset, whence),
         Err(err) => error_code(err),
     }
@@ -718,7 +718,7 @@ fn file_create(pointer: usize, len: usize, data: usize, data_len: usize) -> i64 
     };
     // A created file is readable and writable by the process that made it, and
     // by anybody it is handed to, at the rights it is handed over with.
-    match system.install_file(
+    match system.install_file_in(
         process(),
         file,
         Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),

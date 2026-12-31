@@ -4,9 +4,11 @@
 //! call. It calls it, is answered with a handle to a file, and then does the
 //! four things that make a capability a capability rather than a number:
 //!
-//! - reads through the handle and gets bytes;
-//! - tries to write through it and is refused, with the file unchanged;
-//! - reads again after the process that gave it the handle has exited;
+//! - reads the file's bytes through the handle, and says how many and what they
+//!   sum to, so the line is about the contents and not about a count;
+//! - tries to write through it and is refused;
+//! - seeks back to the start and reads the same bytes again, after the process
+//!   that gave it the handle has exited;
 //! - tries a handle it was never given and is refused.
 //!
 //! Every line it prints is the boot's own evidence: a summary of this program
@@ -27,6 +29,7 @@ mod sys {
     pub const EXIT: u64 = 0;
     pub const IPC_CALL_HANDLE: u64 = 25;
     pub const FILE_READ: u64 = 31;
+    pub const FILE_SEEK: u64 = 34;
     pub const FILE_WRITE: u64 = 35;
     pub const DEBUG_WRITE: u64 = 60;
 }
@@ -104,12 +107,38 @@ fn report(label: &[u8], value: i64) {
     write(&line[..at]);
 }
 
-/// Reads one byte through `handle`, returning what the kernel said: one for a
-/// byte read, or the negative error.
-fn read_one(handle: u64) -> i64 {
-    let mut byte = [0u8; 1];
+/// Reads into `buffer` through `handle`, returning what the kernel said: how
+/// many bytes, or the negative error.
+fn read(handle: u64, buffer: &mut [u8]) -> i64 {
     // SAFETY: the buffer is this program's own stack.
-    unsafe { syscall(sys::FILE_READ, handle, byte.as_mut_ptr() as u64, 1) }
+    unsafe {
+        syscall(
+            sys::FILE_READ,
+            handle,
+            buffer.as_mut_ptr() as u64,
+            buffer.len() as u64,
+        )
+    }
+}
+
+/// The sum of the bytes that were read.
+///
+/// A count alone cannot tell a read that landed on the file from a read that
+/// landed on the right number of zeroes; the fixture's every byte is a function
+/// of its offset, so the sum names the contents.
+fn sum(bytes: &[u8]) -> i64 {
+    let mut total = 0i64;
+    for byte in bytes {
+        total += *byte as i64;
+    }
+    total
+}
+
+/// Moves the file's position back to the start, returning where it landed or
+/// the negative error.
+fn rewind(handle: u64) -> i64 {
+    // SAFETY: a seek touches no memory of this program's.
+    unsafe { syscall(sys::FILE_SEEK, handle, 0, 0) }
 }
 
 /// Tries to write one byte through `handle`.
@@ -157,18 +186,25 @@ fn main() -> ! {
     }
     report(b"peer: the handle the answer carried is", file as i64);
 
-    let read = read_one(file);
-    report(b"peer: read through the handle", read);
+    // The fixture is a hundred bytes; a buffer that size reads all of it in one
+    // call, so the count and the sum are the file's and not a prefix of it.
+    let mut contents = [0u8; 100];
+    let got = read(file, &mut contents);
+    report(b"peer: bytes read through the handle", got);
+    report(b"peer: the sum of those bytes", sum(&contents));
 
     let refused = write_one(file);
     report(b"peer: write through the handle, -13 is EACCES", refused);
 
     // The process that answered has exited by now. The handle is this
-    // program's, and it outlives the one that gave it.
-    let after = read_one(file);
-    report(b"peer: read again after the giver exited", after);
+    // program's, and it outlives the one that gave it: the same bytes come back.
+    report(b"peer: seek back to the start", rewind(file));
+    let mut again = [0u8; 100];
+    let after = read(file, &mut again);
+    report(b"peer: bytes read again after the giver exited", after);
+    report(b"peer: the sum of those bytes", sum(&again));
 
-    let guessed = read_one(file.wrapping_add(1 << 4));
+    let guessed = read(file.wrapping_add(1 << 4), &mut contents);
     report(b"peer: a handle it was never given, -9 is EBADF", guessed);
 
     write(b"peer: done\n");

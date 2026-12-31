@@ -159,6 +159,27 @@ impl Ipc {
         self.processes.get_mut(process)?.as_mut()
     }
 
+    /// The process a process index names.
+    ///
+    /// Every table operation whose name ends in `_in` takes one of these, and
+    /// every one that does not takes a thread index. They are different
+    /// numbers for the same program - thread 12 was in process 3 when this was
+    /// written - and handing one where the other belongs reads a different
+    /// process's table, which is how a receiver's handle resolved to the
+    /// boot's own memory object.
+    fn process_at(&self, process: usize) -> Option<&Process> {
+        self.processes.get(process)?.as_ref()
+    }
+
+    fn process_at_mut(&mut self, process: usize) -> Option<&mut Process> {
+        self.processes.get_mut(process)?.as_mut()
+    }
+
+    /// The user a process index names.
+    fn uid_at(&self, process: usize) -> Option<u32> {
+        self.process_at(process).map(|process| process.uid)
+    }
+
     /// The object a handle names, if the thread's process holds it.
     fn resolve(&self, thread: usize, handle: Handle) -> Result<usize, IpcError> {
         let index = self
@@ -214,15 +235,25 @@ impl Ipc {
     /// the one place ownership is checked: a check in each operation is a check
     /// somebody forgets in the operation they add next.
     fn resolve_with(&self, thread: usize, handle: Handle) -> Result<(usize, Rights), IpcError> {
+        self.resolve_in(self.process_index(thread), handle)
+    }
+
+    /// The same, for a caller holding a process index: the table is that
+    /// process's, and the user it acts for is that process's.
+    fn resolve_in(&self, process: usize, handle: Handle) -> Result<(usize, Rights), IpcError> {
+        if self.process_at(process).is_none() {
+            crate::memory::print_line("ipc: no process ", process, "");
+            return Err(IpcError::BadHandle);
+        }
         let (index, rights) = self
-            .process_of(thread)
+            .process_at(process)
             .and_then(|process| process.handles.entry(handle))
             .ok_or(IpcError::BadHandle)?;
         let object = match self.objects.get(index).and_then(|held| held.as_ref()) {
             Some(held) => &held.object,
             None => return Err(IpcError::BadHandle),
         };
-        let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
+        let uid = self.uid_at(process).ok_or(IpcError::BadHandle)?;
         if object.owner() != uid {
             return Err(IpcError::NotPermitted);
         }
@@ -238,14 +269,24 @@ impl Ipc {
         file: File,
         rights: Rights,
     ) -> Result<Handle, IpcError> {
-        let owner = self.uid_of(holder).unwrap_or(0);
-        let installed = self.install(holder, Object::File { file, owner }, rights);
-        if let Ok(handle) = installed {
-            crate::memory::print_line("ipc: file installed for thread ", holder, "");
-            crate::memory::print_line("ipc: file installed, handle ", handle as usize, "");
-            crate::memory::print_line("ipc: file installed, rights ", rights.bits() as usize, "");
+        self.install_file_in(self.process_index(holder), file, rights)
+    }
+
+    /// Installs an open file in the table of the process named by a process
+    /// index. This is the form a syscall uses, because a program's authority
+    /// is its process's table and a syscall holds a process, not a thread.
+    pub fn install_file_in(
+        &mut self,
+        process: usize,
+        file: File,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        if self.process_at(process).is_none() {
+            crate::memory::print_line("ipc: no process to install in ", process, "");
+            return Err(IpcError::BadHandle);
         }
-        installed
+        let owner = self.uid_at(process).unwrap_or(0);
+        self.install_in(process, Object::File { file, owner }, rights)
     }
 
     /// The file a handle names, if it names one and the handle carries every
@@ -257,10 +298,23 @@ impl Ipc {
         handle: Handle,
         rights: Rights,
     ) -> Result<&mut File, IpcError> {
-        let (index, held) = self.resolve_with(thread, handle)?;
+        self.file_mut_in(self.process_index(thread), handle, rights)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn file_mut_in(
+        &mut self,
+        process: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<&mut File, IpcError> {
+        let (index, held) = self.resolve_in(process, handle)?;
         if !held.contains(rights) {
             crate::memory::print_line("ipc: file refused, rights on the handle ", held.bits() as usize, "");
             crate::memory::print_line("ipc: file refused, rights asked for ", rights.bits() as usize, "");
+            crate::memory::print_line("ipc: file refused, handle ", handle as usize, "");
+            crate::memory::print_line("ipc: file refused, process ", process, "");
+            crate::memory::print_line("ipc: file refused, object ", index, "");
             return Err(IpcError::NotPermitted);
         }
         match self.objects.get_mut(index).and_then(|held| held.as_mut()) {
@@ -300,7 +354,17 @@ impl Ipc {
     /// asked for. A compositor maps a window with MAP_READ and never gets
     /// MAP_WRITE, which is the whole of the boundary between the two.
     pub fn window(&self, thread: usize, handle: Handle, rights: Rights) -> Result<usize, IpcError> {
-        let (index, held) = self.resolve_with(thread, handle)?;
+        self.window_in(self.process_index(thread), handle, rights)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn window_in(
+        &self,
+        process: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<usize, IpcError> {
+        let (index, held) = self.resolve_in(process, handle)?;
         if !held.contains(rights) {
             return Err(IpcError::NotPermitted);
         }
@@ -325,13 +389,23 @@ impl Ipc {
         handle: Handle,
         rights: Rights,
     ) -> Result<Handle, IpcError> {
-        let (index, held) = self.resolve_with(thread, handle)?;
+        self.attenuate_in(self.process_index(thread), handle, rights)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn attenuate_in(
+        &mut self,
+        process: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        let (index, held) = self.resolve_in(process, handle)?;
         let narrowed = held.intersect(rights);
         if narrowed.is_empty() {
             return Err(IpcError::NotPermitted);
         }
         let installed = self
-            .process_of_mut(thread)
+            .process_at_mut(process)
             .ok_or(IpcError::BadHandle)?
             .handles
             .insert(index, narrowed)
@@ -365,9 +439,6 @@ impl Ipc {
     ) -> Result<Handle, IpcError> {
         // 1, 2
         let (index, held) = self.resolve_with(from, handle)?;
-        crate::memory::print_line("ipc: transfer from thread ", from, "");
-        crate::memory::print_line("ipc: transfer source handle ", handle as usize, "");
-        crate::memory::print_line("ipc: transfer source rights ", held.bits() as usize, "");
         if !held.contains(Rights::TRANSFER) {
             return Err(IpcError::NotPermitted);
         }
@@ -409,8 +480,13 @@ impl Ipc {
     /// Gives up a handle in `thread`'s process, and frees the object when it
     /// was the last reference to it.
     pub fn close(&mut self, thread: usize, handle: Handle) -> Result<(), IpcError> {
+        self.close_in(self.process_index(thread), handle)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn close_in(&mut self, process: usize, handle: Handle) -> Result<(), IpcError> {
         let index = self
-            .process_of_mut(thread)
+            .process_at_mut(process)
             .and_then(|process| process.handles.remove(handle))
             .ok_or(IpcError::BadHandle)?;
         self.release(index);
@@ -429,7 +505,7 @@ impl Ipc {
                 Some(handle) => handle,
                 None => break,
             };
-            if self.close(thread, handle).is_err() {
+            if self.close_in(self.process_index(thread), handle).is_err() {
                 break;
             }
             closed += 1;
@@ -440,7 +516,12 @@ impl Ipc {
     /// How many handles name the object `handle` names. The boot's own checks
     /// use it to prove a refused transfer leaked nothing; nothing else does.
     pub fn refs_of(&self, thread: usize, handle: Handle) -> Option<u32> {
-        let (index, _) = self.resolve_with(thread, handle).ok()?;
+        self.refs_in(self.process_index(thread), handle)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn refs_in(&self, process: usize, handle: Handle) -> Option<u32> {
+        let (index, _) = self.resolve_in(process, handle).ok()?;
         self.objects.get(index).and_then(|held| held.as_ref()).map(|held| held.refs)
     }
 
@@ -489,11 +570,20 @@ impl Ipc {
     /// one reference to the object. The handle is installed before the object
     /// is, so a table with no room leaves no object behind.
     fn install(&mut self, holder: usize, object: Object, rights: Rights) -> Result<Handle, IpcError> {
+        self.install_in(self.process_index(holder), object, rights)
+    }
+
+    fn install_in(
+        &mut self,
+        process: usize,
+        object: Object,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
         let index = (0..MAX_OBJECTS)
             .find(|index| self.objects[*index].is_none())
             .ok_or(IpcError::NoRoom)?;
         let handle = self
-            .process_of_mut(holder)
+            .process_at_mut(process)
             .ok_or(IpcError::BadHandle)?
             .handles
             .insert(index, rights)
@@ -922,6 +1012,17 @@ impl System {
         self.ipc.install_file(holder, file, rights)
     }
 
+    /// Installs an open file in a process's table, named by process index: the
+    /// form a syscall uses, because a syscall acts for a process.
+    pub fn install_file_in(
+        &mut self,
+        process: usize,
+        file: File,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        self.ipc.install_file_in(process, file, rights)
+    }
+
     /// Makes a window for the calling process and answers its handle.
     pub fn create_window(&mut self) -> Result<Handle, IpcError> {
         let thread = self.sched.current();
@@ -954,6 +1055,16 @@ impl System {
         rights: Rights,
     ) -> Result<&mut File, IpcError> {
         self.ipc.file_mut(thread, handle, rights)
+    }
+
+    /// The same, for the table of the process named by a process index.
+    pub fn file_mut_in(
+        &mut self,
+        process: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<&mut File, IpcError> {
+        self.ipc.file_mut_in(process, handle, rights)
     }
 
     fn token(slot: usize) -> Reply {
