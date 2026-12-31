@@ -148,6 +148,29 @@ boot check, and the ADR says which.
 A decision that changes a previous one is a new ADR that supersedes it. It is not an edit to
 the old one.
 
+## 7. The runner is part of the proof
+
+Two failures tonight, both of them the same mistake in different clothes.
+
+**A skipped job is not a passing job.** The keyboard job - the one thing stage two
+was waiting for - never ran, because the job above it failed at `./build.sh`. Its
+status was "skipped", which reads like "not needed" and means "not attempted". A
+red step at the top of a workflow hides every step below it, so the question is
+never "is the failing step the interesting one" but "what has not run yet".
+
+**"It builds here" is not "it builds".** The build failed on the runner all
+evening behind a single `#error`: libstdc++ 13 refuses its own headers in
+freestanding mode, and the C++ translation units were compiled with
+`-ffreestanding`. This machine's libstdc++ is older and tolerated it, so every
+local build was green while every pushed one was red. A build that is only true
+on the machine it was written on is not a build.
+
+The rule: **a stage is not done until the runner says so.** Locally green is
+evidence about this machine. The step names and their conclusions are readable
+without any rights, so a job is split one assertion per step and the assertions
+are written to name themselves; the log needs rights, so the evidence a person
+will need later goes back into the repository as an artifact.
+
 ## Before a commit
 
 - The six questions are answered for the stage this commit belongs to.
