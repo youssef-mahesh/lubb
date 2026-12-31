@@ -48,6 +48,16 @@ const BUFFER: usize = 2048;
 /// The gateway on the emulator's private network, and the address it leases.
 const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 const DNS_IP: [u8; 4] = [10, 0, 2, 3];
+/// Ticks of the boot counter in a millisecond, as the program prints it at
+/// boot. It is a measurement of this machine, not a law: it is used to turn
+/// the counters below into milliseconds for a comparison between two stacks on
+/// the same machine, and for nothing else.
+const TICKS_PER_MILLISECOND: u64 = 2_304_214;
+
+/// The counter, in milliseconds since it started.
+fn milliseconds(ticks: u64) -> u64 {
+    ticks / TICKS_PER_MILLISECOND
+}
 
 fn line(text: &[u8]) {
     // SAFETY: every caller passes ASCII it built itself.
@@ -1491,6 +1501,10 @@ pub fn start(bar: u64) {
         return;
     }
 
+    // When the card started answering, so every later stage can be timed from
+    // the same instant the fit check times from.
+    let opened = crate::boot::rdtsc();
+
     // The first exchange: ask who has the gateway, and see who answers.
     let request = arp_request(mac, [0, 0, 0, 0], GATEWAY_IP);
     hex_rows("net: tx", &request);
@@ -1796,6 +1810,9 @@ pub fn start(bar: u64) {
                                 text.push_str("net: dhcp acknowledged ")
                                     .push_str(ip_text(address).as_str())
                                     .push_str(", our address is ours\n");
+                                text.push_str(", ")
+                                    .push_u64(milliseconds(crate::boot::rdtsc() - opened))
+                                    .push_str(" ms after the card came up\n");
                                 line(text.as_str().as_bytes());
                                 crate::machine::set_network(address, GATEWAY_IP);
                                 ping(&mut card, mac, gateway_mac, address);
@@ -1803,8 +1820,20 @@ pub fn start(bar: u64) {
                                 // udp, which makes it the one port on this
                                 // network that will complete a handshake.
                                 tcp_exchange(&mut card, mac, gateway_mac, address, DNS_IP, 53);
+                                let asked = crate::boot::rdtsc();
                                 if let Some(server) = dns_query(&mut card, mac, gateway_mac, address) {
+                                    let mut text = abi::fmt::Buf::new();
+                                    text.push_str("net: dns answered in ")
+                                        .push_u64(milliseconds(crate::boot::rdtsc() - asked))
+                                        .push_str(" ms\n");
+                                    line(text.as_str().as_bytes());
+                                    let fetched = crate::boot::rdtsc();
                                     http_get(&mut card, mac, gateway_mac, address, server, b"example.com");
+                                    let mut text = abi::fmt::Buf::new();
+                                    text.push_str("net: http finished in ")
+                                        .push_u64(milliseconds(crate::boot::rdtsc() - fetched))
+                                        .push_str(" ms\n");
+                                    line(text.as_str().as_bytes());
                                 }
                                 return;
                             }
@@ -1954,13 +1983,12 @@ pub mod fit {
     /// How long any one stage may take before it is called stuck.
     const STAGE_BUDGET_MS: u64 = 8_000;
 
-    /// The ticks per millisecond the boot measurement printed.
-    fn ticks_per_millisecond() -> u64 {
-        2_304_214
+    fn elapsed_ms(started: u64) -> u64 {
+        super::milliseconds(crate::boot::rdtsc() - started)
     }
 
-    fn elapsed_ms(started: u64) -> u64 {
-        (crate::boot::rdtsc() - started) / ticks_per_millisecond()
+    fn ticks_per_millisecond() -> u64 {
+        super::TICKS_PER_MILLISECOND
     }
 
     fn say(text: &str) {
