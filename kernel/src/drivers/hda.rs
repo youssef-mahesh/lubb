@@ -314,8 +314,12 @@ pub fn play(bar: u64, size: u64) {
     registers.write32(RIRBLBASE, (rirb as u32) & !0x7f);
     registers.write32(RIRBUBASE, (rirb >> 32) as u32);
     registers.write8(RIRBSIZE, 0x02);
-    // Bit one is the response ring's DMA enable.
-    registers.write8(RIRBCTL, 0x02);
+    // Bit zero is the response ring's DMA enable, the same as the command
+    // ring's; bit one is its interrupt control. This wrote bit one, so the
+    // controller accepted commands and never wrote a response anywhere: the
+    // write pointer moved, the read pointer did not, and the codec's vendor id
+    // read back as all ones because nothing had been read at all.
+    registers.write8(RIRBCTL, 0x01);
     {
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: corbctl ")

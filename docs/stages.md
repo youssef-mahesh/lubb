@@ -100,8 +100,27 @@ byte the refused-write test checks.
 
 ## 5. Sound: the HDA driver
 
-**Unknown.** `kernel/src/drivers/hda.rs` is 625 lines. No boot in this repository
-attaches an HDA device, so nothing in the driver has run against one.
+**In progress.** With `-device ich9-intel-hda -device hda-duplex` on the command
+line the driver finds the controller, reads its capabilities (4 output streams, 4
+input), resets it, sets both rings up and sends one command. One real defect found:
+`RIRBCTL` bit zero is the response ring's DMA enable, exactly as `CORBCTL` bit zero is
+the command ring's, and the driver wrote bit one - so the controller accepted commands
+and wrote no responses anywhere. The register reads 0x1 now and the codec still does
+not answer:
+
+    hda: capability 0x4401, 4 output streams, 4 input streams
+    hda: after reset, codec states 0x1
+    hda: corbctl 0x1 rirbctl 0x1
+    hda: corb size 0x42, rirb size 0x42
+    hda: after one command corbwp reads 0x1
+    hda: after: corbrp 0x0 rirbwp 0x0 corbsts 0x0 rirbsts 0x0
+    hda: codec 0 vendor 0xffffffff subsystem 0xffffffff, root nodes 0xffffffff
+    hda: DEFECT, the command ring never answered
+
+The write pointer moves and the read pointer never does, which is the controller
+taking the command and the codec not answering it. Next: a link reset on the codec
+before the first command, and a check that the command word's node and verb fields are
+what the specification's example for GET_PARAMETER(VENDOR_ID) says.
 
 ## 6. Scaling: any screen size, worked out by the system
 
