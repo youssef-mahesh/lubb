@@ -189,6 +189,13 @@ Two smaller things came out of the same reading:
   takes the size from the kernel and places the window a margin in from the top
   right of the screen instead of at a fixed (760, 120).
 
+**A defect found on the way, and not yet fixed:** after a program's thread ends,
+the kernel thread that entered it is resumed with a return address of zero on its
+stack ("thread: the return address on it 0X0000000000000000"), and the machine
+stops. That is why a boot here never reaches the desktop while a runner's does:
+the desktop's program loops and never exits, but the small image the loader runs
+first does, and the boot dies on its exit. It is the next thing to fix.
+
 **Not proven:** the desktop's own frame at each of these sizes. The change to the
 desktop is built (`/tmp/g3-cap`, `prog/desktop/src/main.rs`) and green, but the
 frame it draws changes - a 640x400 client surface is not a 320x200 one - so

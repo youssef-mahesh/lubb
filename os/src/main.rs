@@ -107,6 +107,7 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     // The second half: map the image into a space of its own and enter it.
     // Nothing here is assembled by hand - the segments, their flags and the
     // entry all come from the file.
+    kernel::memory::print_line("loader: run_image enters, bytes ", bytes.len(), "");
     let image = match elf::read(bytes) {
         Ok(image) => image,
         Err(fault) => {
@@ -120,6 +121,7 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     // already had the first process's user entries in it, copies those entries:
     // the two spaces then share the tables below the top level, and mapping the
     // second process's pages writes into tables the first one is using.
+    kernel::memory::print_line("loader: run_image read the image and built the space ", space, "");
     kernel::memory::switch_to_root(space);
     let mut mapped = 0usize;
     for segment in image.segments() {
@@ -142,6 +144,8 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
         mapped += 1;
         }
     }
+    kernel::memory::print_line("loader: run_image mapped the segments, pages ", mapped, "");
+    kernel::memory::print_line("loader: segments mapped, pages ", mapped, "");
     // The counters the desktop's panel shows, as a page the program maps
     // read-only instead of a call it makes. A call would be a scheduler
     // round trip per number per frame; a page is a load.
@@ -209,16 +213,12 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     // 16 MiB: the desktop's own buffers are four surfaces of 1280 x 800 and
     // the frames around the windows, and they all come out of here.
     const ARENA_PAGES: usize = 8192;
-    for page in 0..ARENA_PAGES {
-        let frame = kernel::memory::user_frame().expect("a frame for the arena");
-        if let Err(error) =
-            kernel::memory::map_user_page_quiet(ARENA_BASE + page * elf::PAGE as usize, frame, true, false)
-        {
-            boot::debug_print(error);
-            unsafe { ::core::arch::asm!("ud2", options(noreturn)) }
-        }
-    }
-    kernel::memory::print_line("loader: arena pages ", ARENA_PAGES, "");
+    // Nothing is mapped here. The region is recorded and the first touch of each
+    // page allocates its frame: an arena is 8,192 pages and a program uses a
+    // fraction of it, and mapping all of them cost about two hundred seconds
+    // under an emulator before the program ran a single instruction.
+    kernel::memory::set_lazy_region(ARENA_BASE, ARENA_PAGES);
+    kernel::memory::print_line("loader: arena pages recorded, not mapped ", ARENA_PAGES, "");
     // A surface the size of the screen, and not the screen: a program that
     // paints here changes nothing anyone can see, which is what a first frame
     // from ring 3 should be.
@@ -301,7 +301,15 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     }
     kernel::memory::print_line("loader: mapped pages ", mapped, "");
     kernel::memory::print_line("loader: its space is root ", space, "");
-    boot::debug_print("loader: about to enter the image, in ring 3\n");
+    {
+        let mut line = abi::fmt::Buf::new();
+        line.push_str("loader: about to enter the image, in ring 3 at ")
+            .push_u64(kernel::machine::millis())
+            .push_str(" ms, demand-mapped ")
+            .push_u64(kernel::memory::demanded_pages() as u64)
+            .push_str(" pages\n");
+        boot::debug_print(line.as_str());
+    }
     // SAFETY: the image's text and its stack are mapped for ring 3 in this
     // root, and the GDT and TSS are the ones the demo above already loaded.
     unsafe {

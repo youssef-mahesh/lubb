@@ -236,6 +236,27 @@ extern "C" {
     fn irq_spurious();
 }
 
+/// Returns to the instruction that faulted, with every register the CPU pushed
+/// put back. The demand path is the only caller: a page that was not there is
+/// there now, and the program does not know its instruction was interrupted.
+///
+/// # Safety
+/// `frame` must be the frame this fault's stub built, and the fault must have
+/// been a page fault the caller has finished with.
+pub unsafe fn resume(frame: *mut Frame) -> ! {
+    asm!(
+        "mov rsp, {frame}",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+        "pop rcx", "pop rbx", "pop rax",
+        "add rsp, 16",
+        "iretq",
+        frame = in(reg) frame,
+        options(noreturn)
+    )
+}
+
 ::core::arch::global_asm!(
     ".global fault_stub_0\nfault_stub_0:\n    push 0\n    push 0\n    jmp fault_common\n    .global fault_stub_1\nfault_stub_1:\n    push 0\n    push 1\n    jmp fault_common\n    .global fault_stub_2\nfault_stub_2:\n    push 0\n    push 2\n    jmp fault_common\n    .global fault_stub_3\nfault_stub_3:\n    push 0\n    push 3\n    jmp fault_common\n    .global fault_stub_4\nfault_stub_4:\n    push 0\n    push 4\n    jmp fault_common\n    .global fault_stub_5\nfault_stub_5:\n    push 0\n    push 5\n    jmp fault_common\n    .global fault_stub_6\nfault_stub_6:\n    push 0\n    push 6\n    jmp fault_common\n    .global fault_stub_7\nfault_stub_7:\n    push 0\n    push 7\n    jmp fault_common\n    .global fault_stub_8\nfault_stub_8:\n    push 8\n    jmp fault_common\n    .global fault_stub_9\nfault_stub_9:\n    push 0\n    push 9\n    jmp fault_common\n    .global fault_stub_10\nfault_stub_10:\n    push 10\n    jmp fault_common\n    .global fault_stub_11\nfault_stub_11:\n    push 11\n    jmp fault_common\n    .global fault_stub_12\nfault_stub_12:\n    push 12\n    jmp fault_common\n    .global fault_stub_13\nfault_stub_13:\n    push 13\n    jmp fault_common\n    .global fault_stub_14\nfault_stub_14:\n    push 14\n    jmp fault_common\n    .global fault_stub_15\nfault_stub_15:\n    push 0\n    push 15\n    jmp fault_common\n    .global fault_stub_16\nfault_stub_16:\n    push 0\n    push 16\n    jmp fault_common\n    .global fault_stub_17\nfault_stub_17:\n    push 17\n    jmp fault_common\n    .global fault_stub_18\nfault_stub_18:\n    push 0\n    push 18\n    jmp fault_common\n    .global fault_stub_19\nfault_stub_19:\n    push 0\n    push 19\n    jmp fault_common\n    .global fault_stub_20\nfault_stub_20:\n    push 0\n    push 20\n    jmp fault_common\n    .global fault_stub_21\nfault_stub_21:\n    push 21\n    jmp fault_common\n    .global fault_stub_22\nfault_stub_22:\n    push 0\n    push 22\n    jmp fault_common\n    .global fault_stub_23\nfault_stub_23:\n    push 0\n    push 23\n    jmp fault_common\n    .global fault_stub_24\nfault_stub_24:\n    push 0\n    push 24\n    jmp fault_common\n    .global fault_stub_25\nfault_stub_25:\n    push 0\n    push 25\n    jmp fault_common\n    .global fault_stub_26\nfault_stub_26:\n    push 0\n    push 26\n    jmp fault_common\n    .global fault_stub_27\nfault_stub_27:\n    push 0\n    push 27\n    jmp fault_common\n    .global fault_stub_28\nfault_stub_28:\n    push 0\n    push 28\n    jmp fault_common\n    .global fault_stub_29\nfault_stub_29:\n    push 29\n    jmp fault_common\n    .global fault_stub_30\nfault_stub_30:\n    push 30\n    jmp fault_common\n    .global fault_stub_31\nfault_stub_31:\n    push 0\n    push 31\n    jmp fault_common\n    .global fault_common\nfault_common:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push rbp\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rdi, rsp\n    call fault_handle\n1:  cli\n    hlt\n    jmp 1b"
 );
@@ -400,7 +421,23 @@ pub static RECOVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// recoverable before the program that caused it was entered.
 #[no_mangle]
 pub extern "C" fn fault_handle(frame: *mut Frame) -> ! {
-    let frame = unsafe { &*frame };
+    let frame_ref = unsafe { &*frame };
+    let vector = frame_ref.vector as usize;
+    // A page a program has not touched yet: the lazy region is the program's
+    // own memory, the fault is a write or a read from ring 3 to a page that is
+    // not present, and the answer is to give it a frame and run the instruction
+    // again. Anything else is a fault the way it always was.
+    if vector == 14 && frame_ref.error & 1 == 0 && frame_ref.cs & 3 == 3 {
+        let faulted: u64;
+        // SAFETY: CR2 holds the faulting linear address after a page fault.
+        unsafe { asm!("mov {}, cr2", out(reg) faulted) };
+        if crate::memory::demand_page(faulted as usize).is_some() {
+            // SAFETY: the page is mapped now; the frame is the CPU's own, and
+            // the resume path restores it and returns to the instruction.
+            unsafe { resume(frame) }
+        }
+    }
+    let frame = frame_ref;
     let vector = frame.vector as usize;
     let name = if vector < 32 { NAMES[vector] } else { "?" };
     let long = if vector < 32 { LONG[vector] } else { "UNKNOWN" };
