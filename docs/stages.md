@@ -135,9 +135,72 @@ the sound is the sound's own number and not the driver's.
 recording, and the ring path (CORB/RIRB) still does not answer - every verb goes
 through the immediate interface.
 
-## 6. Scaling: any screen size, worked out by the system
+## 6. Scaling: any screen size, and the system works it out itself
 
-**Unknown.** Not looked at yet.
+**Half done: the kernel half is measured, the desktop half is wired and not yet
+measured on a frame.**
+
+The window surface used to be two constants - `WIDTH = 320`, `HEIGHT = 200` - and
+both sides of it had their own copy: the kernel mapped that many bytes and the
+desktop read the surface at the same two numbers. Nothing consulted the screen, so
+on any screen that was not the one the numbers were chosen on, three numbers
+agreed with each other and none of them agreed with the machine. The compositor
+also placed that window at (760, 120), which is inside a 1280x800 screen and hangs
+off the right of a 1024x768 one.
+
+`kernel/src/windows.rs` now takes the screen from the platform layer
+(`set_screen`, called from `kernel_main` with the numbers the bootloader reported)
+and works the surface out: half the screen each way - a quarter of the area, so a
+compositor can put two side by side and two stacked - kept between 320x200 and
+1280x800, rounded down to four pixels a row, and never larger than the screen
+itself. The size is held per window, so `info` answers with the size that is
+actually mapped, and a window asked for before any screen is known is refused
+rather than given a size chosen for another machine.
+
+Four boots, one resolution each, the same image, the same kernel (the line is the
+kernel's own, printed once the framebuffer description has been read):
+
+| screen the firmware gave | surface the kernel chose | frames |
+| --- | --- | --- |
+| 800x600 | 400x300 | 118 |
+| 1024x768 | 512x384 | 192 |
+| 1280x800 | 640x400 | 250 |
+| 1920x1080 | 960x540 | 507 |
+
+    windows: the screen is 800x600, so a window surface is 400x300 (118 frames), worked out from the screen rather than chosen
+    windows: the screen is 1024x768, so a window surface is 512x384 (192 frames), worked out from the screen rather than chosen
+    windows: the screen is 1280x800, so a window surface is 640x400 (250 frames), worked out from the screen rather than chosen
+    windows: the screen is 1920x1080, so a window surface is 960x540 (507 frames), worked out from the screen rather than chosen
+
+The frames are the arithmetic, not a second measurement: 400x300x4 is 480,000
+bytes, 118 pages of 4096. The client program draws its two bands a quarter and
+three quarters of the way down the surface it was given, so the same binary paints
+a different picture on each of the four.
+
+Two smaller things came out of the same reading:
+
+- The mouse was clamped to 1280x800 by a static initialiser - a size nothing had
+  measured. On a smaller screen the pointer could leave it; on a larger one it
+  could not reach the edges. The default is now zero, which means "no screen yet",
+  and the handler refuses to move a pointer it has no box for, says so once, and
+  counts the packets it dropped.
+- `abi::windows` facts were already three words - width, height, frames - and the
+  desktop read only the third, then drew the surface at its own 320x200. It now
+  takes the size from the kernel and places the window a margin in from the top
+  right of the screen instead of at a fixed (760, 120).
+
+**Not proven:** the desktop's own frame at each of these sizes. The change to the
+desktop is built (`/tmp/g3-cap`, `prog/desktop/src/main.rs`) and green, but the
+frame it draws changes - a 640x400 client surface is not a 320x200 one - so
+`expected/boot.txt` has to be regenerated from a boot that reaches the desktop, and
+a local TCG boot on this machine does not reach it inside 95 seconds (it is still
+running the kernel's own tests; the CI job allows 180 seconds on a faster runner).
+Until that frame is captured, the desktop half is not claimed, and the two
+repositories are not pushed together.
+
+**Not tried:** a screen smaller than 320x200, a screen whose stride is not four
+times its width (the kernel reads the stride everywhere, but no boot here has had
+one), and real hardware, where the firmware picks the mode.
 
 ## 7. The browser, as a port of NetSurf
 

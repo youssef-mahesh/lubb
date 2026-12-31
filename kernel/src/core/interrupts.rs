@@ -127,8 +127,14 @@ pub fn dispatch(vector: u8) {
 }
 
 /// What the mouse is clamped to. Set once at boot, before interrupts are on.
-static mut SCREEN_WIDTH: i32 = 1280;
-static mut SCREEN_HEIGHT: i32 = 800;
+///
+/// Zero means "no screen yet", and zero is the only honest default: this was
+/// 1280x800, a size nothing had measured, so a machine whose screen is smaller
+/// let the pointer leave it and a machine whose screen is larger could not be
+/// pointed at near its edges. The clamp below refuses to move a pointer it has
+/// no box for, and says so once.
+static mut SCREEN_WIDTH: i32 = 0;
+static mut SCREEN_HEIGHT: i32 = 0;
 
 pub fn set_screen(width: i32, height: i32) {
     // SAFETY: set once, before interrupts are enabled.

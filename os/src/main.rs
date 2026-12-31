@@ -551,16 +551,28 @@ fn spawn_window_process(system: &mut kernel::ipc::System) {
     let user_code = 0x0000_0080_0000_0000usize;
     let user_stack = 0x0000_0080_0010_0000usize;
     let data_page = 0x0000_0080_0000_2000u64;
+    // The surface this client draws into is the size the platform layer worked
+    // out for this screen, not a number written here: the client fills it,
+    // paints two bands in it and presents, and every one of those has to agree
+    // with the size the kernel actually mapped. The bands sit a quarter and
+    // three quarters of the way down, so a screenshot of a taller screen shows
+    // them further apart.
+    let (width, height) = kernel::windows::geometry().unwrap_or((
+        kernel::windows::MIN_WIDTH,
+        kernel::windows::MIN_HEIGHT,
+    ));
+    let surface_bytes = width * height * 4;
+    let band_at = |rows: usize| kernel::windows::AT + (rows * width + width / 4) * 4;
     let mut code = [0u8; 4096];
     let mut at = 0usize;
     syscall_call(40, 0, 0, data_page + 0x40, &mut code, &mut at);
     call_with_slot(41, data_page + 0x40, 1, 0, data_page + 0x48, &mut code, &mut at);
     emit(&[0xFC], &[], &mut code, &mut at);
     emit(&[0x48, 0xBF], &(kernel::windows::AT as u64).to_le_bytes(), &mut code, &mut at);
-    emit(&[0x48, 0xC7, 0xC1], &(kernel::windows::BYTES as u32).to_le_bytes(), &mut code, &mut at);
+    emit(&[0x48, 0xC7, 0xC1], &(surface_bytes as u32).to_le_bytes(), &mut code, &mut at);
     emit(&[0xB0, 0x5A], &[], &mut code, &mut at);
     emit(&[0xF3, 0xAA], &[], &mut code, &mut at);
-    let band = kernel::windows::AT + (64 * kernel::windows::WIDTH + 112) * 4;
+    let band = band_at(height / 4);
     emit(&[0x48, 0xBF], &(band as u64).to_le_bytes(), &mut code, &mut at);
     emit(&[0x48, 0xC7, 0xC1], &4096u32.to_le_bytes(), &mut code, &mut at);
     emit(&[0xB0, 0xE7], &[], &mut code, &mut at);
@@ -571,7 +583,7 @@ fn spawn_window_process(system: &mut kernel::ipc::System) {
     // that could only have happened while it was running.
     emit(&[0x48, 0xC7, 0xC1], &(40_000_000u32).to_le_bytes(), &mut code, &mut at);
     emit(&[0x48, 0xFF, 0xC9, 0x75, 0xFB], &[], &mut code, &mut at);
-    let band_two = kernel::windows::AT + (120 * kernel::windows::WIDTH + 112) * 4;
+    let band_two = band_at(height * 3 / 4);
     emit(&[0x48, 0xBF], &(band_two as u64).to_le_bytes(), &mut code, &mut at);
     emit(&[0x48, 0xC7, 0xC1], &4096u32.to_le_bytes(), &mut code, &mut at);
     emit(&[0xB0, 0x2A], &[], &mut code, &mut at);
@@ -1364,6 +1376,9 @@ fn raw_sector_tests() {
 fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     let screen = &handover.framebuffer;
     fault::set_screen(screen);
+    // The window layer sizes a surface against the screen, so it hears the
+    // screen's size before anything can ask for one.
+    kernel::windows::set_screen(screen.width, screen.height);
     // What the kernel actually embedded, before anything else happens. Compare
     // this number with the one `build.sh` prints for the program it just built.
     {
