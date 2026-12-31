@@ -41,9 +41,33 @@ device, because no device was ever selected.
 
 ## 3. Network
 
-**Unknown.** `kernel/src/drivers/net.rs` is 1786 lines and nothing in the stick
-boot's log mentions a network device, because the boot passes `-nic none`. What it
-drives, and whether it has ever carried a frame, is the next thing to establish.
+**Works against QEMU's user-mode network, end to end.** The card is the Intel
+82574L (`8086:10d3`), which is what QEMU's `e1000e` emulates; the boot finds it,
+reads its MAC, brings both rings up, and then, in one boot:
+
+    net: address 52:54:00:12:34:56
+    net: rings up, 8 descriptors of 16 bytes, buffers of 2048
+    net: arp reply from 10.0.2.2, which answers the request
+    net: dhcp offer 10.0.2.15 mask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3
+    net: dhcp acknowledged 10.0.2.15, our address is ours
+    net: icmp reply type 0, sequence 1, checksum verifies, payload comes back unchanged
+    net: tcp syn/ack flags 0x12, ... which completes the handshake
+    dns: answer type 1, class 1, ttl 239, address 172.66.147.243
+    http: GET / to 172.66.147.243:80, 37 bytes of request
+    http: status "HTTP/1.1 200 OK"
+    http: closed, flags 0x11, acknowledgement 2038
+
+The run needs a card on the command line, because the CI boot passes `-nic none`:
+
+    -device e1000e,romfile=,netdev=n0 -netdev user,id=n0
+
+`romfile=` is there because this QEMU's option ROMs are not installed; without it
+the emulator refuses to start with "failed to find romfile efi-e1000e.rom".
+
+Limits, stated rather than implied: one card and one driver, the 82574L; the receive
+path is polled, not interrupt-driven; the TCP side is one handshake, one request and
+one 512-byte response, with no retransmission or segmentation beyond that; and the
+half-close the emulator's own service leaves open is legal and is reported as such.
 
 ## 4. The filesystem on a real disk, end to end
 

@@ -1045,46 +1045,80 @@ fn tcp_exchange(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8
                 // Our fin is acknowledged. Their fin is a separate segment and
                 // the name server sends it when it has nothing more to say, so
                 // wait for it rather than assume it.
-                let theirs = tcp_send_wait(
-                    card,
-                    mac,
-                    gateway_mac,
-                    our_ip,
-                    peer,
-                    port,
-                    our_port,
-                    sequence + 1,
-                    reply.sequence + 1,
-                    0x10,
-                    &mut frame,
-                    &mut segment,
-                );
-                match theirs {
-                    Some(fin) if fin.flags & 0x01 != 0 => {
-                        let mut text = abi::fmt::Buf::new();
-                        text.push_str("net: tcp closed by the peer, flags ")
-                            .push_hex(fin.flags as u64)
-                            .push_str(", sequence ")
-                            .push_u64(fin.sequence as u64)
-                            .push_str("\n");
-                        line(text.as_str().as_bytes());
-                        let _ = tcp_send_wait(
-                            card,
-                            mac,
-                            gateway_mac,
-                            our_ip,
-                            peer,
-                            port,
-                            our_port,
-                            sequence + 2,
-                            fin.sequence + 1,
-                            0x10,
-                            &mut frame,
-                            &mut segment,
-                        );
-                        line(b"net: tcp closed, both sides acknowledged\n");
+                // Their fin may be one segment away or several: the peer
+                // acknowledges our fin first and closes when it has nothing more
+                // to say, and an acknowledgement on its own is not a close. Each
+                // attempt sends an acknowledgement of our own, which is what a
+                // peer waiting for one needs, and looks at what comes back.
+                let mut closed = false;
+                for attempt in 0..4u64 {
+                    let theirs = tcp_send_wait(
+                        card,
+                        mac,
+                        gateway_mac,
+                        our_ip,
+                        peer,
+                        port,
+                        our_port,
+                        sequence + 1,
+                        reply.sequence + 1,
+                        0x10,
+                        &mut frame,
+                        &mut segment,
+                    );
+                    match theirs {
+                        Some(fin) if fin.flags & 0x01 != 0 => {
+                            let mut text = abi::fmt::Buf::new();
+                            text.push_str("net: tcp closed by the peer, flags ")
+                                .push_hex(fin.flags as u64)
+                                .push_str(", sequence ")
+                                .push_u64(fin.sequence as u64)
+                                .push_str(", attempt ")
+                                .push_u64(attempt)
+                                .push_str("\n");
+                            line(text.as_str().as_bytes());
+                            let _ = tcp_send_wait(
+                                card,
+                                mac,
+                                gateway_mac,
+                                our_ip,
+                                peer,
+                                port,
+                                our_port,
+                                sequence + 2,
+                                fin.sequence + 1,
+                                0x10,
+                                &mut frame,
+                                &mut segment,
+                            );
+                            line(b"net: tcp closed, both sides acknowledged\n");
+                            closed = true;
+                            break;
+                        }
+                        Some(other) => {
+                            let mut text = abi::fmt::Buf::new();
+                            text.push_str("net: tcp, an acknowledgement and not a close, flags ")
+                                .push_hex(other.flags as u64)
+                                .push_str("\n");
+                            line(text.as_str().as_bytes());
+                        }
+                        None => {
+                            let mut text = abi::fmt::Buf::new();
+                            text.push_str("net: tcp, their fin did not arrive on attempt ")
+                                .push_u64(attempt)
+                                .push_str("\n");
+                            line(text.as_str().as_bytes());
+                            break;
+                        }
                     }
-                    _ => line(b"net: tcp, our fin acknowledged, theirs still open\n"),
+                }
+                if !closed {
+                    // Half-closed, and that is legal: our fin is acknowledged, so
+                    // this side is closed, and a peer that has nothing more to say
+                    // may keep its half open indefinitely. The emulator's own
+                    // service does exactly that, which is why the four attempts
+                    // above end here rather than in a close.
+                    line(b"net: tcp, our fin acknowledged, the peer's half still open, which is legal\n");
                 }
             }
         }
