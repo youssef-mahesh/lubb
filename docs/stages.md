@@ -318,3 +318,20 @@ when the device has something to say - cannot be answered in this environment. I
 needs one of: a machine with a USB keyboard and a person to press a key, a QEMU new
 enough to have `-machine q35,i8042=off`, or a QEMU built with USB input binding to a
 console that `input-send-event` can address.
+
+**The third of those is now a job, and it is unverified.** The second answer above
+is the one CI can give: the `usb-keyboard` job runs in a container with a newer
+QEMU, asks for `-machine q35,i8042=off` with a `usb-kbd` on the xHCI controller,
+sends three keys through the monitor, and checks the guest's own lines - the device
+discovered, the interrupt transfer armed, the event ring polled, and a decoded
+report. It has not run yet: it is queued behind the boot job, and this machine
+cannot run it at all (its QEMU has no `i8042` property, which is the whole reason
+the job exists). Until it has run and printed its evidence, stage 2 is still
+**blocked**, not done - the difference is that the block is now a job that can
+answer it rather than a sentence saying nobody can.
+
+What *is* known here: with a `usb-kbd` on the controller alongside the stick, this
+kernel finds it ("usb: port 6 is a candidate at speed 3"), configures it and arms
+the transfer ("usb: armed trb 0x1e0b1000 ..."), and the input line still says ps2
+because this machine has a PS/2 controller that answered. That is discovery and
+configuration proved; the report is not.
