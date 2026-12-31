@@ -14,6 +14,13 @@
 
 const GCAP: usize = 0x00;
 const GCTL: usize = 0x08;
+/// The immediate command interface: one word in, one word back, no rings. The
+/// specification defines it beside the rings and QEMU's controller implements
+/// both; it is here because the ring path accepts commands and answers none, and
+/// a second road to the same codec is how the first one gets diagnosed.
+const ICW: usize = 0x60;
+const ICR: usize = 0x64;
+const ICS: usize = 0x68;
 const STATESTS: usize = 0x0e;
 const INTCTL: usize = 0x20;
 // The command and response ring registers, at the offsets the specification
@@ -121,6 +128,14 @@ impl Ring {
         // the wait is for it to move, not for it to reach a number this side
         // picked.
         let before = registers.read16(RIRBWP);
+        // The write pointer names the last entry written, and the controller
+        // reads the entry after it: QEMU's intel_hda_corb_run reads at
+        // corb_rp + 1 and then sets corb_rp to that. So the command goes in at
+        // write + 1 and the pointer is then set to it. Writing at the pointer
+        // and moving it afterwards - which is what this did - leaves the
+        // command at an entry the controller never reads, and a ring whose
+        // pointers move while nothing is consumed.
+        self.write = (self.write + 1) % self.entries as u16;
         // SAFETY: the ring is a frame the kernel owns, reached through the
         // direct map, and `write` is inside its entry count.
         unsafe {
@@ -128,12 +143,35 @@ impl Ring {
             entry.write_volatile(word);
         }
         crate::memory::flush_lines(self.corb + self.write as usize * 4, 4);
-        self.write = (self.write + 1) % self.entries as u16;
         registers.write8(CORBWP, self.write as u8);
         // The codec raises the response write pointer; the response is the
         // entry before it.
-        for _ in 0..200_000 {
+        for attempt in 0..200_000 {
             let pointer = registers.read16(RIRBWP);
+            if attempt == 199_999 {
+                // The pointer never moved. What the controller wrote, if it
+                // wrote anything, is in the ring itself: print the first four
+                // entries, so "the codec did not answer" and "the answer is
+                // there and the pointer is the thing that is wrong" are told
+                // apart by a number instead of by a guess.
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("hda: rirb wp stayed at ")
+                    .push_hex(pointer as u64)
+                    .push_str(", ring holds");
+                for entry in 0..4usize {
+                    for word in 0..2usize {
+                        let value = unsafe {
+                            core::ptr::read_volatile(
+                                crate::memory::direct(self.rirb + entry * 8 + word * 4) as *const u32,
+                            )
+                        };
+                        text.push_str(" ")
+                            .push_hex(value as u64);
+                    }
+                }
+                text.push_str("\n");
+                line(text.as_str().as_bytes());
+            }
             if pointer != before {
                 self.read = pointer;
                 // The response write pointer names the last entry the
@@ -156,6 +194,38 @@ impl Ring {
 
 fn parameter(ring: &mut Ring, registers: &Registers, codec: u8, node: u8, id: u16) -> u32 {
     ring.command(registers, codec, node, 0x0f00, id).unwrap_or(0xffff_ffff)
+}
+
+/// One verb through the immediate command interface, if the controller has one.
+///
+/// ICS bit zero is "a command is in flight", bit one is "the register holds a
+/// response". The command is written first and then the busy bit is waited on:
+/// writing a second command while the first is in flight is what the busy bit
+/// exists to prevent.
+fn immediate(registers: &Registers, codec: u8, node: u8, verb: u16, payload: u16) -> Option<u32> {
+    let word = ((codec as u32) << 28) | ((node as u32) << 20) | ((verb as u32) << 8) | payload as u32;
+    for _ in 0..10_000 {
+        if registers.read16(ICS) & 0x1 == 0 {
+            break;
+        }
+    }
+    registers.write32(ICW, word);
+    // The busy bit is what starts the command: the controller sends the word in
+    // ICW when software sets it, and QEMU's handler is exactly that - write ICS
+    // with the busy bit and it runs the verb. Writing ICW alone leaves the word
+    // sitting in a register nobody reads.
+    registers.write16(ICS, 0x1);
+    let mut accepted = false;
+    for _ in 0..200_000 {
+        let status = registers.read16(ICS);
+        if status & 0x1 == 0 {
+            accepted = true;
+        }
+        if accepted && status & 0x2 != 0 {
+            return Some(registers.read32(ICR));
+        }
+    }
+    None
 }
 
 /// Plays one tone: reset, find the codec, walk to a converter, program the
@@ -378,6 +448,17 @@ pub fn play(bar: u64, size: u64) {
         text.push_str("hda: corbwp reads ")
             .push_hex(registers.read8(CORBWP) as u64)
             .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    let immediate_vendor = immediate(&registers, codec, 0, 0x0f00, 0x00);
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: the immediate command interface says vendor ");
+        match immediate_vendor {
+            Some(value) => text.push_hex(value as u64),
+            None => text.push_str("nothing"),
+        };
+        text.push_str("\n");
         line(text.as_str().as_bytes());
     }
     let vendor = parameter(&mut ring, &registers, codec, 0, 0x00);

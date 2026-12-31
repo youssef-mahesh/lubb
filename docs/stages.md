@@ -100,27 +100,37 @@ byte the refused-write test checks.
 
 ## 5. Sound: the HDA driver
 
-**In progress.** With `-device ich9-intel-hda -device hda-duplex` on the command
-line the driver finds the controller, reads its capabilities (4 output streams, 4
-input), resets it, sets both rings up and sends one command. One real defect found:
-`RIRBCTL` bit zero is the response ring's DMA enable, exactly as `CORBCTL` bit zero is
-the command ring's, and the driver wrote bit one - so the controller accepted commands
-and wrote no responses anywhere. The register reads 0x1 now and the codec still does
-not answer:
+**In progress, and the codec answers.** With `-device ich9-intel-hda -device
+hda-duplex` the driver finds the controller, reads its capabilities (4 output
+streams, 4 input), resets it, brings both rings up, and sends commands. Three
+defects found, in the order they blocked each other:
 
-    hda: capability 0x4401, 4 output streams, 4 input streams
-    hda: after reset, codec states 0x1
-    hda: corbctl 0x1 rirbctl 0x1
-    hda: corb size 0x42, rirb size 0x42
-    hda: after one command corbwp reads 0x1
+1. `RIRBCTL` bit zero is the response ring's DMA enable, the same as `CORBCTL` bit
+   zero is the command ring's. The driver wrote bit one, which is the interrupt
+   control, so the controller took every command and wrote no response anywhere.
+2. The command ring's write pointer names the **last entry written**, and the
+   controller reads the entry after it - QEMU's `intel_hda_corb_run` reads at
+   `corb_rp + 1` and then sets `corb_rp` to that. The driver wrote at the pointer
+   and moved it afterwards, so the command sat at an entry nothing would read.
+3. The immediate command interface needs two writes: the verb into ICW, then the
+   busy bit into ICS, and the second one is what sends it. Writing ICW alone leaves
+   the word in a register nobody reads.
+
+With the third fixed, the codec answers:
+
+    hda: the immediate command interface says vendor 0x1af40022
+
+0x1af4 is QEMU's own vendor id and 0x0022 its duplex codec, so the codec is alive
+and the immediate interface reaches it. The command ring still does not answer:
+
     hda: after: corbrp 0x0 rirbwp 0x0 corbsts 0x0 rirbsts 0x0
+    hda: rirb wp stayed at 0x0, ring holds 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0
     hda: codec 0 vendor 0xffffffff subsystem 0xffffffff, root nodes 0xffffffff
     hda: DEFECT, the command ring never answered
 
-The write pointer moves and the read pointer never does, which is the controller
-taking the command and the codec not answering it. Next: a link reset on the codec
-before the first command, and a check that the command word's node and verb fields are
-what the specification's example for GET_PARAMETER(VENDOR_ID) says.
+So the next step is to walk the codec and play through the interface that answers
+rather than keep debugging the one that does not: the ring is a second road to the
+same codec, and the sound does not depend on which road it takes.
 
 ## 6. Scaling: any screen size, worked out by the system
 
