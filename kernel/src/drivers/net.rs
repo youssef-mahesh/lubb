@@ -1818,3 +1818,103 @@ fn get_u32(source: &[u8], offset: usize) -> u32 {
         | ((source[offset + 2] as u32) << 8)
         | source[offset + 3] as u32
 }
+
+// ---------------------------------------------------------------------------
+// The smoltcp fit check.
+//
+// smoltcp is 0BSD, written for bare metal, with a tested TCP implementation. The
+// question this module answers is whether the kernel's card can be presented to
+// it, so the question is the Device trait and nothing else: receive and transmit
+// over the same descriptor rings `Card` already owns, with the clock from the
+// TSC and the poll driven by the frame loop. It is behind a feature so the boot
+// path CI proves keeps running on the hand-written stack until the replacement
+// has proved it does at least as much.
+#[cfg(feature = "smoltcp-net")]
+pub mod smoltcp_device {
+    use super::{Card, BUFFER};
+    use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+    use smoltcp::time::Instant;
+
+    /// How many times the receive path looks for a frame before it gives up. The
+    /// hand-written stack uses the same number, so a comparison between the two
+    /// is a comparison and not a change of pace.
+    pub const RECEIVE_PASSES: u64 = 4_000_000;
+
+    /// A received frame, borrowed from the ring until the token is consumed.
+    pub struct Rx<'a> {
+        bytes: &'a [u8],
+    }
+
+    /// A frame about to be sent: `consume` hands the bytes to the card, which is
+    /// where the descriptor is written and the tail moved.
+    pub struct Tx<'a> {
+        card: &'a mut Card,
+    }
+
+    impl RxToken for Rx<'_> {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(self.bytes)
+        }
+    }
+
+    impl TxToken for Tx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            // The card writes from its own transmit buffer, so the closure fills
+            // a frame-sized scratch and the result is sent once, whole: a
+            // partially filled buffer sent twice would be two broken frames.
+            let mut frame = [0u8; BUFFER];
+            let len = len.min(BUFFER);
+            let result = f(&mut frame[..len]);
+            self.card.send(&frame[..len]);
+            result
+        }
+    }
+
+    /// The kernel's card, seen as a smoltcp device.
+    pub struct CardDevice<'a> {
+        pub card: &'a mut Card,
+        pub received: [u8; BUFFER],
+        pub received_length: usize,
+    }
+
+    impl<'a> CardDevice<'a> {
+        pub fn new(card: &'a mut Card) -> Self {
+            Self { card, received: [0u8; BUFFER], received_length: 0 }
+        }
+    }
+
+    impl Device for CardDevice<'_> {
+        type RxToken<'b> = Rx<'b> where Self: 'b;
+        type TxToken<'b> = Tx<'b> where Self: 'b;
+
+        fn receive(&mut self, _at: Instant) -> Option<(Rx<'_>, Tx<'_>)> {
+            if self.received_length == 0 {
+                let mut frame = [0u8; BUFFER];
+                let length = self.card.receive(&mut frame, RECEIVE_PASSES)?;
+                self.received[..length].copy_from_slice(&frame[..length]);
+                self.received_length = length;
+            }
+            let length = core::mem::take(&mut self.received_length);
+            Some((Rx { bytes: &self.received[..length] }, Tx { card: self.card }))
+        }
+
+        fn transmit(&mut self, _at: Instant) -> Option<Tx<'_>> {
+            Some(Tx { card: self.card })
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut capabilities = DeviceCapabilities::default();
+            capabilities.medium = Medium::Ethernet;
+            capabilities.max_transmission_unit = 1500;
+            capabilities
+        }
+    }
+
+    /// The clock smoltcp asks for, from the same counter the rest of the kernel
+    /// measures with.
+    pub fn now() -> Instant {
+        let ticks = crate::boot::rdtsc();
+        let per_millisecond = 2_304_214u64; // printed by the program at boot
+        Instant::from_millis((ticks / per_millisecond) as i64)
+    }
+}

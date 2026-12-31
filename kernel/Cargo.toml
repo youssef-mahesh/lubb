@@ -17,8 +17,22 @@ deep-check = []
 # The sector write test, separate from the whole-file read so a write boot does
 # not pay for the read. It only ever writes to a scratch disk.
 write-check = []
+# The smoltcp fit check: the network stack from smoltcp (0BSD) over the same
+# card, built only when asked for, so the boot path CI proves is untouched until
+# the replacement has proved itself.
+# `cargo build --features smoltcp-net`.
+smoltcp-net = ["dep:smoltcp"]
 
 [dependencies]
+smoltcp = { version = "0.14.0", default-features = false, optional = true, features = [
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-udp",
+    "socket-dhcpv4",
+    "proto-dhcpv4",
+    "socket-dns",
+] }
 ring = { path = "../crates/ring" }
 abi = { package = "lubb-abi", path = "../crates/abi" }
 memory = { package = "lubb-memory", path = "../crates/memory" }
