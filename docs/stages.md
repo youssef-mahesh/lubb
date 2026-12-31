@@ -100,71 +100,40 @@ byte the refused-write test checks.
 
 ## 5. Sound: the HDA driver
 
-**In progress, and the codec answers.** With `-device ich9-intel-hda -device
-hda-duplex` the driver finds the controller, reads its capabilities (4 output
-streams, 4 input), resets it, brings both rings up, and sends commands. Three
-defects found, in the order they blocked each other:
+**Works: the controller plays a tone and the emulator records it.** Five defects, in
+the order they blocked each other:
 
-1. `RIRBCTL` bit zero is the response ring's DMA enable, the same as `CORBCTL` bit
-   zero is the command ring's. The driver wrote bit one, which is the interrupt
-   control, so the controller took every command and wrote no response anywhere.
-2. The command ring's write pointer names the **last entry written**, and the
-   controller reads the entry after it - QEMU's `intel_hda_corb_run` reads at
-   `corb_rp + 1` and then sets `corb_rp` to that. The driver wrote at the pointer
-   and moved it afterwards, so the command sat at an entry nothing would read.
-3. The immediate command interface needs two writes: the verb into ICW, then the
-   busy bit into ICS, and the second one is what sends it. Writing ICW alone leaves
-   the word in a register nobody reads.
+1. `RIRBCTL` bit zero is the response ring's DMA enable. The driver wrote bit one, the
+   interrupt control, so commands were accepted and no response was ever written.
+2. The command ring's write pointer names the last entry written and the controller
+   reads the entry after it. The driver wrote at the pointer and moved it afterwards.
+3. The immediate command interface needs the verb in ICW and then the busy bit in ICS,
+   and the second write is what sends it. With that the codec answered:
+   `hda: the immediate command interface says vendor 0x1af40022`.
+4. The format readback used `GET_PARAMETER 0x0a`, which returns the formats a widget
+   *supports*, so every format looked wrong. `GET_STREAM_FORMAT` is verb `0x0A00`.
+5. Two that made the stream run and carry nothing: output streams are descriptors four
+   to seven - QEMU's `intel_hda_xfer` looks for an output stream among `d->st + 4` -
+   so a stream on descriptor zero runs and never reaches the codec; and the amplifier
+   was told to mute itself (`SET_AMP_GAIN_MUTE` with bit 15 set), so the codec carried
+   the stream and multiplied it by zero.
 
-With the third fixed, the codec answers:
+The proof is outside the driver. The emulator records the codec's output to a file:
 
-    hda: the immediate command interface says vendor 0x1af40022
+    $ qemu-system-x86_64 ... -device ich9-intel-hda \
+        -device hda-duplex,audiodev=snd -audiodev wav,id=snd,path=/tmp/out.wav
+    hda: played to position 47540 of 48000, status 0x24
 
-0x1af4 is QEMU's own vendor id and 0x0022 its duplex codec, so the codec is alive
-and the immediate interface reaches it. The command ring still does not answer:
+and the file the emulator wrote holds the tone:
 
-    hda: after: corbrp 0x0 rirbwp 0x0 corbsts 0x0 rirbsts 0x0
-    hda: rirb wp stayed at 0x0, ring holds 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0
-    hda: codec 0 vendor 0xffffffff subsystem 0xffffffff, root nodes 0xffffffff
-    hda: DEFECT, the command ring never answered
+    frames 20835, non-zero samples 21578, maximum 7999, first eight: (7999, 7999, ...)
 
-With the immediate interface answering, every verb now goes through it and the codec
-walk works:
+7999 is the amplitude the kernel's triangle is computed at, so the number that proves
+the sound is the sound's own number and not the driver's.
 
-    hda: codec 0 vendor 0x1af40022 subsystem 0x1af40022, root nodes 0x10001
-    hda: node 1 type 0 caps 0x0, which is an output converter
-    hda: node 5 type 4 caps 0x400001, which is a pin complex
-    hda: the path from the pin 5
-    hda: stream running, 48000 bytes, status 0x20
-    hda: played to position 0 of 48000, status 0x20
-
-Two more defects found and fixed in the stream: SET_CONVERTER_STREAM_CHANNEL was
-given 0x10, which is tag zero going *in* on an output converter, and the buffer
-descriptor's length and flags were written at bytes 16 and 24 - the *second*
-descriptor's address and length - so the first descriptor's length stayed zero.
-
-Two more found: the pin was never told which of its connections to drive
-(SET_CONVERTER_SELECT), and the format was "checked" with GET_PARAMETER 0x0a, which
-returns the formats the widget *supports*, so every format looked wrong. With both
-fixed the converter reads back the format it was given:
-
-    hda: converter 1 says its format is 0x11, which is the one asked for
-
-The stream still does not consume. Its registers, read back after starting it:
-
-    hda: descriptor says 0x1e0a8000 0x0 0xbb80 0x1
-    hda: sd ctl 0x20000002   sd sts 0x20   sd lpib 0x0
-    hda: sd cbl 0xbb80       sd lvi 0x0    sd fmt 0x11
-    hda: sd bdpl 0x1e0a7000  sd bdpu 0x0
-
-The descriptor is a valid one - the samples' frame, zero, 48000 bytes, interrupt on
-completion - the stream is running with tag zero, the codec was given tag zero, and
-the status says the buffer completed while the position never moved. The wav backend
-writes only its 44-byte header. Next: QEMU's intel_hda_xfer() and hda_audio_output_cb()
-decide when the codec pulls, and the next thing to read is what they require of a
-stream descriptor before they do - the controller side and the codec side agree on
-everything this driver can see, so the difference is in what QEMU checks that this
-driver does not set.
+**Not done:** one stream, one format, one tone; no mixer, no volume control, no
+recording, and the ring path (CORB/RIRB) still does not answer - every verb goes
+through the immediate interface.
 
 ## 6. Scaling: any screen size, worked out by the system
 

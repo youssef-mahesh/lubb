@@ -51,7 +51,15 @@ const RIRBCTL: usize = 0x5a;
 const RIRBSTS: usize = 0x5b;
 const RIRBWP: usize = 0x5c;
 const RIRBSIZE: usize = 0x5e;
-const SD_OUT_BASE: usize = 0x80;
+/// Output streams are descriptors four to seven, input streams zero to three.
+///
+/// The specification numbers the eight stream descriptors and lets the codec's
+/// direction decide which is which; QEMU's controller does not, and its
+/// intel_hda_xfer looks for an output stream among d->st + 4 and an input among
+/// d->st. A driver that plays on descriptor zero is a driver whose stream the
+/// codec's data never reaches: the descriptor runs, the position never moves,
+/// and the buffer "completes" with nothing in it.
+const SD_OUT_BASE: usize = 0x80 + 4 * 0x20;
 const SD_STRIDE: usize = 0x20;
 
 /// The controller's reset bit, in the global control register.
@@ -609,7 +617,12 @@ pub fn play(bar: u64, size: u64) {
     for index in 0..length {
         let node = path[index];
         verb(&mut ring, &registers, codec, node, 0x705, 0);
-        verb(&mut ring, &registers, codec, node, 0x300, 0xb000);
+        // SET_AMP_GAIN_MUTE: bit 15 is mute and bits 14-8 are the gain. This
+        // passed 0xb000, which has bit 15 set - the amplifier was told to mute
+        // itself, so the codec carried the stream and multiplied it by zero. A
+        // wav of the right length and no sound is a muted amplifier, not a
+        // broken stream.
+        verb(&mut ring, &registers, codec, node, 0x300, 0x0000);
         if node == pin {
             verb(&mut ring, &registers, codec, node, 0x707, 0x40);
             verb(&mut ring, &registers, codec, node, 0x70c, 0x02);
@@ -674,6 +687,24 @@ pub fn play(bar: u64, size: u64) {
         }
     }
     crate::memory::flush_lines(samples, total * 4);
+    {
+        // The buffer as it is in memory, read back through the same window the
+        // fill wrote through: a stream that plays silence is either a buffer of
+        // silence or a descriptor pointing somewhere else, and these numbers say
+        // which.
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: samples at ")
+            .push_hex(samples as u64)
+            .push_str(" hold");
+        for index in 0..4usize {
+            let value = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(samples + index * 4) as *const u32)
+            };
+            text.push_str(" ").push_hex(value as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
 
     // The buffer descriptor list: one entry, the samples, and the length.
     let bdl = match crate::memory::user_frames_contiguous(1) {
