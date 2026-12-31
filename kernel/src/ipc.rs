@@ -239,7 +239,13 @@ impl Ipc {
         rights: Rights,
     ) -> Result<Handle, IpcError> {
         let owner = self.uid_of(holder).unwrap_or(0);
-        self.install(holder, Object::File { file, owner }, rights)
+        let installed = self.install(holder, Object::File { file, owner }, rights);
+        if let Ok(handle) = installed {
+            crate::memory::print_line("ipc: file installed for thread ", holder, "");
+            crate::memory::print_line("ipc: file installed, handle ", handle as usize, "");
+            crate::memory::print_line("ipc: file installed, rights ", rights.bits() as usize, "");
+        }
+        installed
     }
 
     /// The file a handle names, if it names one and the handle carries every
@@ -359,6 +365,9 @@ impl Ipc {
     ) -> Result<Handle, IpcError> {
         // 1, 2
         let (index, held) = self.resolve_with(from, handle)?;
+        crate::memory::print_line("ipc: transfer from thread ", from, "");
+        crate::memory::print_line("ipc: transfer source handle ", handle as usize, "");
+        crate::memory::print_line("ipc: transfer source rights ", held.bits() as usize, "");
         if !held.contains(Rights::TRANSFER) {
             return Err(IpcError::NotPermitted);
         }
