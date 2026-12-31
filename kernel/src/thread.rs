@@ -165,6 +165,13 @@ pub struct Scheduler {
     /// a space's root for a process: a thread carries its space with it, which
     /// is the whole of what an address-space switch is.
     root: [usize; MAX_THREADS],
+    /// Whether each thread is running a program as a process, which is what
+    /// decides whether its exit ends the thread or returns to the frame the
+    /// loader entered it from. Per thread, because it is a fact about the
+    /// thread: as one global it was set by a process and left on, and the next
+    /// program the loader entered inline read it as its own, took the process
+    /// exit path, and finished the thread that had entered it.
+    process: [bool; MAX_THREADS],
 }
 
 impl Default for Scheduler {
@@ -184,6 +191,7 @@ impl Scheduler {
             gs_base: [0; MAX_THREADS],
             gs_kernel: [0; MAX_THREADS],
             window: [(0, 0); MAX_THREADS],
+            process: [false; MAX_THREADS],
         }
     }
 
@@ -240,6 +248,10 @@ impl Scheduler {
         if window.0 != 0 || window.1 != 0 {
             set_window(window);
         }
+        // The flag that says a process is running travels with the thread, the
+        // way the root and the segment bases do.
+        self.process[current] = crate::syscall::process_mode();
+        crate::syscall::set_process_mode(self.process[next]);
         // SAFETY: one thread runs at a time.
         unsafe { CURRENT_SLOT = next };
         // A slot with no root recorded is a kernel thread, and the kernel's

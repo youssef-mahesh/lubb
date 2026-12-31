@@ -121,6 +121,12 @@ pub fn set_process_mode(on: bool) {
     PROCESS_MODE.store(on, ::core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the running thread is a process. Read and written by the scheduler
+/// when it switches, so it is a per-thread fact rather than a global one.
+pub fn process_mode() -> bool {
+    PROCESS_MODE.load(::core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn in_process_public() -> bool {
     in_process()
 }
@@ -132,6 +138,13 @@ fn in_process() -> bool {
 /// Ends the running thread and gives the CPU to the next one. It never returns:
 /// the thread's stack is abandoned with it.
 pub fn finish_thread() -> ! {
+    // The flag that says "a process is running" belongs to the thread that is
+    // ending. It used to be left on, and the next program the loader entered
+    // synchronously - which is not a process and has a kernel frame to return
+    // to - then read it as its own and took the process exit path, killing the
+    // thread that entered it. A flag that outlives its owner is a flag that
+    // lies to the next caller.
+    set_process_mode(false);
     match system() {
         Some(system) => {
             // A process that ends takes its handles with it. This is the path

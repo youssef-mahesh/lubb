@@ -189,7 +189,36 @@ Two smaller things came out of the same reading:
   takes the size from the kernel and places the window a margin in from the top
   right of the screen instead of at a fixed (760, 120).
 
-**A defect found on the way, and not yet fixed.** The first version of this note
+**Fixed: the flag that decided how a program exits outlived its owner.** The
+"process mode" flag said "a program is running as a process, so its exit ends the
+thread" - and it was one global. A process set it, and when that process ended
+the flag stayed on; the next program the loader entered *inline* (which has a
+kernel frame to return to and must not end the thread) read it as its own, took
+the process exit path, and finished the thread that had entered it. The run queue
+was then empty and the machine halted. That is why the desktop never ran here
+while it ran on a runner: it depends on whether a process happens to have exited
+before the loader enters its own program.
+
+The flag is now per thread: the scheduler saves it with the thread it belongs to
+and restores it with the next one, the way it already carries the root and the
+segment bases (`thread.rs`, `Scheduler::process`). With that, the loader's first
+program returns to the kernel ("loader: the image returned, back on the kernel's
+root") and the desktop runs.
+
+**Frames, taken on this machine and looked at.** Both are attached to the report
+that goes with this file; what they show:
+
+- 1280x800: the desktop at one to one - the Overview panel with "Good afternoon,
+  Youssef", uptime, frame time, the input, clock, storage, network and display
+  rows, the two windows (Ghimd, 420x280, and lubb), the performance panel with
+  its sparkline, the command bar and the clock. The display row reads
+  "1280x800, 5120 bytes a row, 32 bits a pixel", and the kernel's own line before
+  it says the surface is 640x400, 250 frames - both worked out from the screen.
+- 1024x768: the same composition scaled to fit and centred, with black above and
+  below, the display row reading "1024x768, 4096 bytes a row", and the kernel's
+  line saying the surface is 512x384, 192 frames.
+
+**A defect found on the way.** The first version of this note
 said the kernel resumed the program's exit "with a return address of zero", and
 that was wrong: the diagnostic read the wrong word of the saved frame. The switch
 pushes six registers and returns into the seventh, so the return address is at
