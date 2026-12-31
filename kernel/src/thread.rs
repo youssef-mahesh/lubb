@@ -373,8 +373,18 @@ impl Threads for Scheduler {
                 crate::memory::print_line("thread: back to slot ", next, "");
                 crate::memory::print_line("thread: its saved rsp ", self.rsp[next] as usize, "");
                 // SAFETY: the saved stack of a thread that is not running.
-                let word = unsafe { ::core::ptr::read_volatile((self.rsp[next] + 40) as *const u64) };
+                //
+                // The switch pushes six registers and returns into the seventh
+                // word, so the return address is at 48 and not at 40. This
+                // printed 40 for a while and reported zero every time, which
+                // reads as "the thread will return to address zero" - a
+                // diagnosis of a fault that was never there. A diagnostic that
+                // prints the wrong slot is worse than no diagnostic: it is a
+                // wrong answer with a number attached.
+                let word = unsafe { ::core::ptr::read_volatile((self.rsp[next] + 48) as *const u64) };
                 crate::memory::print_line("thread: the return address on it ", word as usize, "");
+                let saved = unsafe { ::core::ptr::read_volatile((self.rsp[next] + 40) as *const u64) };
+                crate::memory::print_line("thread: the frame pointer under it ", saved as usize, "");
             }
         }
         match self.queue.next() {
@@ -384,10 +394,23 @@ impl Threads for Scheduler {
                 unsafe { self.switch_between(current, next) }
                 unreachable!("a finished thread was switched back to")
             }
-            None => loop {
-                // SAFETY: nothing left to run.
-                unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
-            },
+            None => {
+                // The queue is empty because the thread that was waiting for
+                // this one is blocked, and what it was blocked on has just
+                // ended. It says so with the slot numbers rather than halting
+                // silently: a machine that stops here has lost the thread that
+                // entered the program, and that is the thing to look at.
+                crate::memory::print_line(
+                    "thread: nothing else is ready, the finished slot was ",
+                    current,
+                    "",
+                );
+                loop {
+                    // SAFETY: nothing left to run, and the boot thread is the
+                    // one that just finished, which cannot happen.
+                    unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
+                }
+            }
         }
     }
 }

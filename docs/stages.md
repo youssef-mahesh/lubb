@@ -189,12 +189,32 @@ Two smaller things came out of the same reading:
   takes the size from the kernel and places the window a margin in from the top
   right of the screen instead of at a fixed (760, 120).
 
-**A defect found on the way, and not yet fixed:** after a program's thread ends,
-the kernel thread that entered it is resumed with a return address of zero on its
-stack ("thread: the return address on it 0X0000000000000000"), and the machine
-stops. That is why a boot here never reaches the desktop while a runner's does:
-the desktop's program loops and never exits, but the small image the loader runs
-first does, and the boot dies on its exit. It is the next thing to fix.
+**A defect found on the way, and not yet fixed.** The first version of this note
+said the kernel resumed the program's exit "with a return address of zero", and
+that was wrong: the diagnostic read the wrong word of the saved frame. The switch
+pushes six registers and returns into the seventh, so the return address is at
+offset 48 and the line printed offset 40, which is the frame pointer. It printed
+zero every time because the frame pointer is zero, not because the machine was
+about to return to address zero. The offsets are fixed and the line now prints
+both.
+
+What the corrected line shows, and the real defect:
+
+    thread: back to slot 0X0000000000000000
+    thread: the return address on it 0XFFFFFFFF800061DD
+    thread: back to slot 0X000000000000000D
+    thread: the return address on it 0XFFFFFFFF8002753C
+    thread: nothing else is ready, the finished slot was 0X000000000000000D
+
+The boot thread (slot 0) is resumed correctly, and then a later thread, slot 13,
+finishes with an empty run queue: the thread that was waiting for it is blocked
+and nothing wakes it, so the machine halts. That is why a boot here never reaches
+the desktop while a runner's does: the desktop's program loops and never exits,
+but the small image the loader runs first does exit, and the boot stops on that
+exit. A first attempt at the fix - waking the boot thread when the queue empties -
+switched to a saved context that was not there and panicked in the scheduler, so
+it was backed out rather than left in; the fix is to find out which thread was
+waiting on slot 13 and why the exit does not wake it.
 
 **Not proven:** the desktop's own frame at each of these sizes. The change to the
 desktop is built (`/tmp/g3-cap`, `prog/desktop/src/main.rs`) and green, but the
