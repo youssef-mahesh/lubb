@@ -1402,7 +1402,15 @@ pub fn poll() {
     line(seen.as_str().as_bytes());
     {
         let code = (status >> 24) & 0xff;
-        if code == 1 {
+        // 1 is Success and 13 is Short Packet, and for an interrupt IN endpoint
+        // a short packet is the normal way a report arrives: the keyboard sends
+        // eight bytes and the transfer ends as soon as they are in. This machine
+        // reported code 13 sixteen times and decoded none of them, because only
+        // code 1 was treated as a report - so the endpoint was armed, the ring
+        // was polled, the event arrived, and the key was dropped on the floor.
+        // xHCI 6.4.2: a Short Packet completion on an IN transfer is a
+        // successful transfer whose length is the event's Transfer Length.
+        if code == 1 || code == 13 {
             // A boot-protocol keyboard report: modifiers, reserved, then up to
             // six key codes. Byte two is the first key held.
             let usage = unsafe {
