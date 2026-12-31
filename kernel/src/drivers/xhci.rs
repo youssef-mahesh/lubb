@@ -202,9 +202,48 @@ impl Rings {
     /// control word and the status word.
     fn pop_event(&mut self) -> Option<(u32, u32)> {
         // A caller of the ring's one reader, not a second reader: the position
-        // in the ring lives in `EVENT_RING` and nowhere else.
+        // in the ring lives in `EVENT_RING` and nowhere else. Anything the
+        // keyboard's poll took and did not want is handed back first, so a
+        // command completion is never lost to a consumer that was only looking
+        // for a report.
+        if let Some(event) = take_pending() {
+            return Some(event);
+        }
         next_event()
     }
+}
+
+/// Events the poll read out of the ring but does not own: a command completion
+/// belongs to whoever is waiting for it, and the ring has one position, so the
+/// poll has to put back what it takes.
+const PENDING: usize = 8;
+static mut PENDING_EVENTS: [Option<(u32, u32)>; PENDING] = [None; PENDING];
+
+fn stash_pending(event: (u32, u32)) -> bool {
+    // SAFETY: single core; the poll and the frame loop never run at once.
+    unsafe {
+        let queue = &mut *core::ptr::addr_of_mut!(PENDING_EVENTS);
+        for slot in queue.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(event);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn take_pending() -> Option<(u32, u32)> {
+    // SAFETY: as above.
+    unsafe {
+        let queue = &mut *core::ptr::addr_of_mut!(PENDING_EVENTS);
+        for slot in queue.iter_mut() {
+            if let Some(event) = slot.take() {
+                return Some(event);
+            }
+        }
+    }
+    None
 }
 
 
@@ -1044,9 +1083,19 @@ fn configure_endpoint(
     // fills in the slot and endpoint one, and an all-zero control endpoint is
     // not a valid context: completion code 5, TRB Error, twice in a row.
     write32(input, 4, 0b101);
-    // The slot context has to say how many contexts the device now has.
-    write32(input, 32, (2 << 27) | (3 << 20));
-    write32(input, 36, 6 << 16);
+    // The slot context has to say how many contexts the device now has, and
+    // everything else in it has to be what the device was addressed with: the
+    // route, the speed, the port and the address the controller gave it. This
+    // used to be written from scratch with the speed and the port and nothing
+    // else, so the address was zero and the endpoint the command configured came
+    // back in state zero, disabled, with the command reporting success.
+    let context = crate::memory::read_word(rings.contexts + 8 * slot as usize) as usize;
+    for dword in 0..8 {
+        let value = crate::memory::read_word(context + dword * 4) as u32;
+        write32(input, 32 + dword * 4, value);
+    }
+    let entries = (crate::memory::read_word(input + 32) as u32 & !(0x1f << 27)) | (2 << 27);
+    write32(input, 32, entries);
     // Endpoint one: interrupt IN, eight-byte packets, interval 7, three
     // retries, dequeue pointer at the start of its ring with the cycle state
     // set. Endpoint type 7 is interrupt IN; the interval lives in bits 16-23
@@ -1148,6 +1197,7 @@ fn configure_endpoint(
         doorbell: registers.window() + doorbell_array + 4 * slot as usize,
         erdp: registers.window() + runtime + ERDP,
         held: 0,
+        context: crate::memory::read_word(rings.contexts + 8 * slot as usize) as usize,
     };
     // SAFETY: written once, before the interrupt handler runs, and read from
     // the handler afterwards.
@@ -1168,6 +1218,8 @@ struct UsbKeyboard {
     doorbell: usize,
     erdp: usize,
     held: u8,
+    /// The device context, so the poll can say what state the endpoint is in.
+    context: usize,
 }
 
 static mut KEYBOARD: Option<UsbKeyboard> = None;
@@ -1199,7 +1251,15 @@ fn arm() {
     // not a short packet and the controller posts no event at all: the endpoint
     // was armed and the keyboard's every report landed in the buffer with nobody
     // told, which is the silence this produced.
-    write32(at, 12, (1 << 10) | (1 << 6) | (1 << 5) | keyboard.endpoint_cycle);
+    // The endpoint id goes in bits 16-20: three for endpoint one IN, the same
+    // number the doorbell is rung with. A transfer TRB with that field zero is a
+    // transfer for endpoint zero's context, and the controller has nothing armed
+    // there - which is a TRB it takes and never completes.
+    write32(
+        at,
+        12,
+        (1 << 10) | (DCI_OF_ENDPOINT_ONE_IN << 16) | (1 << 6) | (1 << 5) | keyboard.endpoint_cycle,
+    );
     keyboard.endpoint_index += 1;
     if keyboard.endpoint_index == TRBS {
         keyboard.endpoint_index = 0;
@@ -1253,7 +1313,7 @@ static CALLS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64:
 
 pub fn poll() {
     let calls = CALLS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
-    if calls == 1000 {
+    if calls == 100 {
         let (events, reports) = events();
         let mut text = abi::fmt::Buf::new();
         text.push_str("usb: poll running, events ")
@@ -1262,6 +1322,22 @@ pub fn poll() {
             .push_u64(reports)
             .push_str("\n");
         line(text.as_str().as_bytes());
+        // What the controller thinks of the endpoint, read back from its own
+        // device context: the state field is the first three bits, one is
+        // running. A transfer ring whose TRB was never taken is a ring the
+        // controller is not reading, and this says which.
+        if let Some(keyboard) = unsafe { (*core::ptr::addr_of_mut!(KEYBOARD)).as_mut() } {
+            let endpoint = crate::memory::read_word(keyboard.context + 96) as u32;
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: endpoint one in state ")
+                .push_u64((endpoint & 0x7) as u64)
+                .push_str(", trb status ")
+                .push_hex(unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(keyboard.endpoint_ring + 8) as *const u32)
+                } as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
     }
     // SAFETY: single core; the handler and the frame loop never run at once.
     let keyboard = unsafe { (*core::ptr::addr_of_mut!(KEYBOARD)).as_mut() };
@@ -1273,6 +1349,20 @@ pub fn poll() {
     };
     EVENTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
     let kind = (control >> 10) & 0x3f;
+    // The ring has one position and several owners. A command completion, a port
+    // status change, or a transfer that belongs to the disk is not this
+    // function's: it goes back in the queue for whoever is waiting for it, and
+    // the poll returns without spending it.
+    if kind != TRB_TRANSFER_EVENT || ((control >> 24) & 0xff) != keyboard.slot {
+        if !stash_pending((status, control)) {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: DEFECT, an event nobody owns and no room to keep it, kind ")
+                .push_u64(kind as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+        return;
+    }
     let mut seen = abi::fmt::Buf::new();
     seen.push_str("usb: event kind ")
         .push_u64(kind as u64)
@@ -1280,7 +1370,7 @@ pub fn poll() {
         .push_u64(((status >> 24) & 0xff) as u64)
         .push_str("\n");
     line(seen.as_str().as_bytes());
-    if kind == TRB_TRANSFER_EVENT {
+    {
         let code = (status >> 24) & 0xff;
         if code == 1 {
             // A boot-protocol keyboard report: modifiers, reserved, then up to

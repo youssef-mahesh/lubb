@@ -107,6 +107,11 @@ pub fn dispatch(vector: u8) {
     // loop in its own process, this is the proof that the machine is still
     // taking its timer, which is what keeps every other thread alive.
     if vector == TIMER_VECTOR {
+        // The USB controller's interrupt is never enabled and the device's line
+        // is never routed, so its event ring is drained here, on the tick, the
+        // way the disk's command completions are drained by the loop that waits
+        // for them. A keyboard report has nowhere else to land.
+        crate::drivers::xhci::poll();
         let so_far = TOTAL.load(Ordering::Relaxed);
         // The machine page is rewritten here rather than by any thread: while a
         // program owns the frame loop, no kernel thread runs between its turns,
