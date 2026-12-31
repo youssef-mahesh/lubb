@@ -16,6 +16,8 @@
 // composition root: it is the only place that knows both that a kernel exists
 // and that a desktop exists, which is what lets the kernel itself be built and
 // tested without either.
+mod peer;
+
 use kernel::arch::{clock, power};
 use kernel::boot;
 use kernel::fault;
@@ -1813,6 +1815,9 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         }
         fixture_tests();
         raw_sector_tests();
+        // The capability demonstration, from a program: the volume is up here,
+        // which the server needs, and the system exists.
+        peer::start(&mut system);
         // A window, from a program that is not the desktop, started as a
         // process: its own space, its own thread, and a root the scheduler
         // loads when it switches to it. It runs when the desktop below first
