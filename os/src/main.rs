@@ -696,6 +696,7 @@ fn fixture_tests() {
     transfer_check();
     capability_checks();
     capability_cost_check();
+    security_tests();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -803,6 +804,10 @@ fn capability_checks() {
         survived as usize,
         "",
     );
+    // The surface goes back: the window table holds four and the tests that run
+    // after this one make surfaces of their own.
+    let _ = ipc.close(0, survivor);
+    let _ = ipc.close(0, window);
 
     // A full receiver table refuses the transfer before taking a reference.
     let mut full = kernel::ipc::Ipc::new();
@@ -835,6 +840,117 @@ fn capability_checks() {
     kernel::memory::print_line(
         "cap: and it left the references alone ",
         (refs_before == refs_after) as usize,
+        "",
+    );
+}
+
+/// The mandatory security tests, numbered as the specification numbers them.
+///
+/// The other checks print most of the eighteen already - a process refused
+/// another's handle, a guessed handle, a read-only handle refused a write, a
+/// denied write that left the object alone, no escalation through a transfer,
+/// attenuation, a transfer without TRANSFER, the receiver's handle outliving the
+/// sender's, the object gone at the last close, a refused transfer that leaked
+/// nothing, a process with no handle refused, a map without the right, a dying
+/// process's handles released. What is left is here, one line each: the number,
+/// what was asked, and the answer.
+fn security_tests() {
+    use abi::ipc::Rights;
+
+    // 10. A stale handle never reaches a newly allocated object. The slot is
+    // reused and the generation is not, so the old number names nothing.
+    let mut ipc = kernel::ipc::Ipc::new();
+    let stale = match kernel::files::open(b"FIX1.BIN") {
+        Ok(file) => ipc.install_file(0, file, Rights::READ).unwrap_or(0),
+        Err(_) => 0,
+    };
+    let _ = ipc.close(0, stale);
+    let fresh = match kernel::files::open(b"FIX1.BIN") {
+        Ok(file) => ipc.install_file(0, file, Rights::READ).unwrap_or(0),
+        Err(_) => 0,
+    };
+    let stale_refused = ipc.file_mut(0, stale, Rights::READ).is_err();
+    kernel::memory::print_line(
+        "test: 10 the stale handle names nothing after its slot was reused ",
+        (stale_refused && stale != fresh) as usize,
+        "",
+    );
+    kernel::memory::print_line(
+        "test: 10 the handle at that slot is a different number and works ",
+        ipc.file_mut(0, fresh, Rights::READ).is_ok() as usize,
+        "",
+    );
+
+    // 12. A refused allocation leaves the table consistent: every handle that
+    // was made before the refusal still closes, and the table takes another
+    // handle afterwards.
+    let mut full = kernel::ipc::Ipc::new();
+    let mut installed = 0;
+    while installed < 16 {
+        let file = match kernel::files::open(b"FIX1.BIN") {
+            Ok(file) => file,
+            Err(_) => break,
+        };
+        if full.install_file(0, file, Rights::READ).is_err() {
+            break;
+        }
+        installed += 1;
+    }
+    kernel::memory::print_line("test: 12 the table filled at ", installed, "");
+    let closed = full.close_all(0);
+    kernel::memory::print_line(
+        "test: 12 every handle made before the refusal closes ",
+        (closed == installed) as usize,
+        "",
+    );
+    let reinstall = match kernel::files::open(b"FIX1.BIN") {
+        Ok(file) => full.install_file(0, file, Rights::READ).is_ok(),
+        Err(_) => false,
+    };
+    kernel::memory::print_line("test: 12 the table takes a handle again ", reinstall as usize, "");
+
+    // 15. A surface's owner is the process that asked for it. The call takes no
+    // owner, so the only way to get this wrong is to read one from somewhere
+    // else; a uid-1 process is here to show the two are different.
+    let mut owners = kernel::ipc::Ipc::new();
+    let _ = owners.new_process(1, 1);
+    let mine = match owners.create_window(0) {
+        Ok(handle) => owners.window(0, handle, Rights::MAP_READ).unwrap_or(usize::MAX),
+        Err(_) => usize::MAX,
+    };
+    let theirs = match owners.create_window(1) {
+        Ok(handle) => owners.window(1, handle, Rights::MAP_READ).unwrap_or(usize::MAX),
+        Err(_) => usize::MAX,
+    };
+    kernel::memory::print_line(
+        "test: 15 a surface made by uid 0 records uid 0 ",
+        (mine != usize::MAX && kernel::windows::owner(mine) == 0) as usize,
+        "",
+    );
+    kernel::memory::print_line(
+        "test: 15 a surface made by uid 1 records uid 1, and nothing passed a number ",
+        (theirs != usize::MAX && kernel::windows::owner(theirs) == 1) as usize,
+        "",
+    );
+
+    // 17. Filesystem authority is the handle in this process's table. Another
+    // process with the same number and no handle is refused, which is what a
+    // global table would not do.
+    let mut per_handle = kernel::ipc::Ipc::new();
+    let _ = per_handle.new_process(1, 0);
+    let held = match kernel::files::open(b"FIX100.BIN") {
+        Ok(file) => per_handle.install_file(0, file, Rights::READ).unwrap_or(0),
+        Err(_) => 0,
+    };
+    let stranger_reads = per_handle.file_mut(1, held, Rights::READ).is_ok();
+    kernel::memory::print_line(
+        "test: 17 the same number in another process is refused ",
+        (!stranger_reads) as usize,
+        "",
+    );
+    kernel::memory::print_line(
+        "test: 17 and the process holding the handle reads it ",
+        per_handle.file_mut(0, held, Rights::READ).is_ok() as usize,
         "",
     );
 }

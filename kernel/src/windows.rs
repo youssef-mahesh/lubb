@@ -135,6 +135,17 @@ pub fn release(index: usize) -> i64 {
     }
 }
 
+/// Who made a window.
+///
+/// Provenance: the check that a surface's owner is the process that asked for it
+/// and never a number passed in needs to read it back, and nothing else does.
+pub fn owner(index: usize) -> u64 {
+    match table().get(index) {
+        Some(window) if window.used => window.owner,
+        _ => u64::MAX,
+    }
+}
+
 /// How many windows exist, which is what a compositor loops over.
 pub fn count() -> usize {
     table().iter().filter(|window| window.used).count()

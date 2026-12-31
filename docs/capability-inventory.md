@@ -61,3 +61,38 @@ route it through a capability like everything else.
 A new numbered call that names no handle needs a paragraph here saying why, and
 a test that shows what a process without the handle cannot do. That paragraph is
 the difference between an inventory and a list.
+
+## The eighteen security tests, and where each one's line is
+
+The specification lists eighteen, and asks for both directions of each: the path
+that should work, and the path that should not. Every line below is printed by the
+boot on a stick image; the label is what to grep the serial log for.
+
+| # | test | the line |
+| --- | --- | --- |
+| 1 | a process cannot use another process's handle | `stranger: refused 0x8` and `ipc: the receiver's writable map, -13 is EACCES` - the stranger holds a number that names an object in another table and is refused |
+| 2 | guessing a handle does not grant access | `window: a handle this process does not hold, -9 is EBADF -9`, and the peer program's `peer: a handle it was never given, -9 is EBADF -9` |
+| 3 | read-only handles reject writes with EACCES | `files: a write through a READ handle, 0 is a DEFECT and -13 is EACCES -13` |
+| 4 | denied writes do not modify the object | `files: the byte on the volume after the refused write is unchanged 1` |
+| 5 | rights cannot be escalated during transfer | `cap: escalation during transfer succeeded 0` - the receiver asked for every right and got the sender's narrowed set |
+| 6 | rights attenuation works | `window: a writable map through a MAP_READ handle, -13 is EACCES -13` and `window: a read map through the same handle 1` |
+| 7 | missing TRANSFER rejects transfer | `ipc: a transfer without TRANSFER, -13 is EACCES -13` |
+| 8 | closing the sender's handle does not invalidate the receiver's | `ipc: the sender's close left the receiver's handle working 1`, and from a real program `peer: bytes read again after the giver exited 100` |
+| 9 | closing the final reference destroys the object | `cap: the object is gone at the last close 1` |
+| 10 | stale handles never access newly allocated objects | `test: 10 the stale handle names nothing after its slot was reused 1` and `test: 10 the handle at that slot is a different number and works 1` |
+| 11 | failed transfers do not leak references | `ipc: the refused transfer left the references alone 1`, and `cap: and it left the references alone 1` |
+| 12 | failed allocations leave process tables consistent | `test: 12 the table filled at 0x8`, `test: 12 every handle made before the refusal closes 1`, `test: 12 the table takes a handle again 1` |
+| 13 | a process with UID 0 but no capability cannot access protected objects | `cap: a process with no handle is refused 1` - the process is uid 0 and holds nothing |
+| 14 | windows::attach rejects unauthorized mappings | `window: a writable map through a MAP_READ handle, -13 is EACCES -13` |
+| 15 | windows::create prevents owner impersonation | `test: 15 a surface made by uid 0 records uid 0 1` and `test: 15 a surface made by uid 1 records uid 1, and nothing passed a number 1` - the call takes no owner |
+| 16 | legacy alias_into cannot be reached in production | `tools/check-no-bypass.sh`: `check-no-bypass: absent, alias_into`, and the same for the other removed name |
+| 17 | filesystem authorization is per handle, not global | `test: 17 the same number in another process is refused 1` and `test: 17 and the process holding the handle reads it 1` |
+| 18 | process termination releases all its handles safely | `cap: the ending process gave up handles 1` and `cap: another process ending left this one's handle working 1` |
+
+One thing that looks like a bypass and is not: `File.writable` in `kernel/src/files.rs`.
+It records how the file was opened - a created file is writable, an opened one is
+not - and `files::write` refuses with EACCES when it is false. It can only refuse:
+the right to write is asked of the handle first, in `file_mut_in`, so a file opened
+read-only cannot be written through any handle, and no handle can make a read-only
+open writable. It is the second lock on a door that is already locked, and the tests
+above are what say the first lock is the one that works.
