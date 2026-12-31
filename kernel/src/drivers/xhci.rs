@@ -1247,6 +1247,16 @@ static mut KEYBOARD: Option<UsbKeyboard> = None;
 /// numbers that say whether the endpoint is quiet or the driver is.
 static EVENTS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
 static REPORTS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+/// Whether a HID keyboard's interrupt endpoint was configured and armed. The
+/// platform line uses it: a machine with no PS/2 controller and a keyboard that
+/// answers is not a machine with "no HID driver yet".
+static KEYBOARD_READY: ::core::sync::atomic::AtomicBool =
+    ::core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a USB keyboard is configured and its transfer armed.
+pub fn keyboard_present() -> bool {
+    KEYBOARD_READY.load(::core::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn events() -> (u64, u64) {
     (
@@ -1305,6 +1315,7 @@ fn arm() {
     // TRB as it went in, where the doorbell was rung, and which cycle bit the
     // driver is waiting for.
     static ARMED: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+    KEYBOARD_READY.store(true, ::core::sync::atomic::Ordering::Relaxed);
     if ARMED.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed) == 0 {
         let mut text = abi::fmt::Buf::new();
         text.push_str("usb: armed trb ")

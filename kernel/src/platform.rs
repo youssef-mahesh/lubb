@@ -630,8 +630,13 @@ pub fn describe_input(platform: &Platform) -> ([u8; 128], usize) {
     line.push_str("input: ");
     if platform.ps2 {
         line.push_str("ps2 keyboard and mouse, the 8042 answered");
+    } else if platform.xhci && crate::drivers::xhci::keyboard_present() {
+        line.push_str("usb keyboard and mouse, a HID device on the xHCI controller");
     } else if platform.xhci {
-        line.push_str("usb only, an xHCI controller with no HID driver yet");
+        // No PS/2 and no keyboard on the controller: say which of the two it
+        // is, because "usb only" was printed for a machine that had a keyboard
+        // answering on the bus.
+        line.push_str("no PS/2 and no HID keyboard on the xHCI controller");
     } else {
         line.push_str("none, no PS/2 and no USB controller");
     }
