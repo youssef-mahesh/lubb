@@ -128,9 +128,25 @@ and the immediate interface reaches it. The command ring still does not answer:
     hda: codec 0 vendor 0xffffffff subsystem 0xffffffff, root nodes 0xffffffff
     hda: DEFECT, the command ring never answered
 
-So the next step is to walk the codec and play through the interface that answers
-rather than keep debugging the one that does not: the ring is a second road to the
-same codec, and the sound does not depend on which road it takes.
+With the immediate interface answering, every verb now goes through it and the codec
+walk works:
+
+    hda: codec 0 vendor 0x1af40022 subsystem 0x1af40022, root nodes 0x10001
+    hda: node 1 type 0 caps 0x0, which is an output converter
+    hda: node 5 type 4 caps 0x400001, which is a pin complex
+    hda: the path from the pin 5
+    hda: stream running, 48000 bytes, status 0x20
+    hda: played to position 0 of 48000, status 0x20
+
+Two more defects found and fixed in the stream: SET_CONVERTER_STREAM_CHANNEL was
+given 0x10, which is tag zero going *in* on an output converter, and the buffer
+descriptor's length and flags were written at bytes 16 and 24 - the *second*
+descriptor's address and length - so the first descriptor's length stayed zero.
+
+The stream still does not consume: position stays 0 with the status word saying the
+buffer completed. Next: dump SD_STS and SD_LPIB against a descriptor written and read
+back from memory, and check whether the converter's own stream tag (SET_CONVERTER_
+STREAM_CHANNEL) and SD_CTL's tag field agree with what the codec was told.
 
 ## 6. Scaling: any screen size, worked out by the system
 

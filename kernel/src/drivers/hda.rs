@@ -192,8 +192,26 @@ impl Ring {
     }
 }
 
+/// One verb, through whichever interface answers: the immediate one first,
+/// because it does, and the command ring second, because the specification's
+/// main road is the ring and a driver that only knows the side road is a driver
+/// that stops working on a controller without one.
+fn verb(
+    ring: &mut Ring,
+    registers: &Registers,
+    codec: u8,
+    node: u8,
+    verb: u16,
+    payload: u16,
+) -> Option<u32> {
+    if let Some(answer) = immediate(registers, codec, node, verb, payload) {
+        return Some(answer);
+    }
+    ring.command(registers, codec, node, verb, payload)
+}
+
 fn parameter(ring: &mut Ring, registers: &Registers, codec: u8, node: u8, id: u16) -> u32 {
-    ring.command(registers, codec, node, 0x0f00, id).unwrap_or(0xffff_ffff)
+    verb(ring, registers, codec, node, 0x0f00, id).unwrap_or(0xffff_ffff)
 }
 
 /// One verb through the immediate command interface, if the controller has one.
@@ -590,11 +608,11 @@ pub fn play(bar: u64, size: u64) {
     // output.
     for index in 0..length {
         let node = path[index];
-        ring.command(&registers, codec, node, 0x705, 0);
-        ring.command(&registers, codec, node, 0x300, 0xb000);
+        verb(&mut ring, &registers, codec, node, 0x705, 0);
+        verb(&mut ring, &registers, codec, node, 0x300, 0xb000);
         if node == pin {
-            ring.command(&registers, codec, node, 0x707, 0x40);
-            ring.command(&registers, codec, node, 0x70c, 0x02);
+            verb(&mut ring, &registers, codec, node, 0x707, 0x40);
+            verb(&mut ring, &registers, codec, node, 0x70c, 0x02);
         }
     }
 
@@ -602,8 +620,12 @@ pub fn play(bar: u64, size: u64) {
     // the spec's: channels minus one in bits 0-3, bits per sample in 4-6 (1 is
     // sixteen), base rate 48 kHz with no multiplier.
     let format: u16 = 0x0011;
-    ring.command(&registers, codec, converter, 0x200, format);
-    ring.command(&registers, codec, converter, 0x706, 0x10);
+    verb(&mut ring, &registers, codec, converter, 0x200, format);
+    // SET_CONVERTER_STREAM_CHANNEL: bits 3-0 are the stream tag and bit 4 is the
+    // direction, zero for an output converter. This passed 0x10, which is tag
+    // zero going *in*: an output converter told it carries an input stream, and
+    // a stream descriptor with nothing behind it that plays.
+    verb(&mut ring, &registers, codec, converter, 0x706, 0x00);
     let echo = parameter(&mut ring, &registers, codec, converter, 0x0a);
     let mut text = abi::fmt::Buf::new();
     text.push_str("hda: converter ")
@@ -651,15 +673,19 @@ pub fn play(bar: u64, size: u64) {
     };
     // SAFETY: the frame is ours.
     unsafe {
+        // One descriptor is sixteen bytes: the address, then the length, then
+        // the flags. This wrote the length at byte sixteen and the flags at
+        // byte twenty-four, which are the *second* descriptor's address and
+        // length: the first descriptor's length stayed zero, so the stream
+        // completed a zero-length buffer at once and the position never left
+        // zero while the status said it had finished.
         let entry = crate::memory::direct(bdl) as *mut u64;
         entry.write_volatile(samples as u64);
         entry.add(1).write_volatile(0);
-        let length = (total * 4) as u64;
-        (entry as *mut u32).add(4).write_volatile(length as u32);
-        (entry as *mut u32).add(5).write_volatile(0);
+        let length = (total * 4) as u32;
+        (entry as *mut u32).add(2).write_volatile(length);
         // Interrupt on completion, so the status word says it played.
-        (entry as *mut u32).add(6).write_volatile(1);
-        (entry as *mut u32).add(7).write_volatile(0);
+        (entry as *mut u32).add(3).write_volatile(1);
     }
     crate::memory::flush_lines(bdl, 32);
 
