@@ -616,9 +616,16 @@ pub fn probe(bar: u64) -> Summary {
     }
 }
 
-/// The first enabled port that is not the mass storage: on this machine the
-/// keyboard and the mouse are the high-speed devices, and the stick is the
-/// SuperSpeed one.
+/// The first enabled port that is not the mass storage.
+///
+/// The speed is not part of the question. The earlier version of this asked for
+/// `speed == 3`, high speed, on the reasoning that the keyboard and the mouse
+/// were the high-speed devices and the stick was the SuperSpeed one. A keyboard
+/// is a full-speed device on almost every machine ever built, and a mouse is
+/// full speed too, so the driver sat behind a filter that could only ever find
+/// the device it had already found. A HID device is a HID device at any speed,
+/// and what it is is decided by its interface descriptor, which is read after it
+/// has an address.
 fn first_hid_port(
     registers: &Registers,
     caplength: usize,
@@ -628,11 +635,14 @@ fn first_hid_port(
     for index in 0..ports {
         let port = registers.read(caplength + PORT_BASE + index as usize * PORT_STRIDE);
         let speed = (port >> 10) & 0xf;
-        if port & PORT_CONNECTED != 0
-            && port & PORT_ENABLED != 0
-            && speed == 3
-            && taken != Some(index + 1)
-        {
+        if port & PORT_CONNECTED != 0 && port & PORT_ENABLED != 0 && taken != Some(index + 1) {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: port ")
+                .push_u64(index as u64 + 1)
+                .push_str(" is a candidate at speed ")
+                .push_u64(speed as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
             return Some((index + 1, speed));
         }
     }
@@ -684,9 +694,19 @@ fn address_device(
         transfer: crate::memory::user_frames_contiguous(1).ok()?,
         buffer: crate::memory::user_frames_contiguous(1).ok()?,
     };
+    // The transfer ring is this device's, so its position starts at the front.
+    // The index is kept on `Rings` because the ring is read through it, but the
+    // ring it names belongs to one device: a second device addressed after the
+    // first began its descriptor reads at whatever index the first had reached,
+    // which is a transfer the controller never reads.
+    rings.transfer_index = 0;
+    rings.transfer_cycle = 1;
     // The slot's context pointer goes into the array the controller already
-    // has; the array entry is one 64-bit address per slot.
-    write64(rings.contexts, 8, device.context as u64);
+    // has; the array entry is one 64-bit address per slot, at the slot's own
+    // index. Writing every device's pointer at entry one worked while there was
+    // one device and the slot it was given happened to be one; the second device
+    // gets a different slot, and its entry has to be its own.
+    write64(rings.contexts, slot as usize * 8, device.context as u64);
 
     // The input context: what to add (slot and endpoint zero), then the slot
     // context and the endpoint context themselves.
@@ -1174,7 +1194,12 @@ fn arm() {
     let at = keyboard.endpoint_ring + keyboard.endpoint_index * TRB_BYTES;
     write64(at, 0, keyboard.report as u64);
     write32(at, 8, 8);
-    write32(at, 12, (1 << 10) | (1 << 5) | keyboard.endpoint_cycle);
+    // Interrupt on completion, bit six, as well as interrupt on a short packet,
+    // bit five. Without bit six a report that fills the eight bytes asked for is
+    // not a short packet and the controller posts no event at all: the endpoint
+    // was armed and the keyboard's every report landed in the buffer with nobody
+    // told, which is the silence this produced.
+    write32(at, 12, (1 << 10) | (1 << 6) | (1 << 5) | keyboard.endpoint_cycle);
     keyboard.endpoint_index += 1;
     if keyboard.endpoint_index == TRBS {
         keyboard.endpoint_index = 0;
