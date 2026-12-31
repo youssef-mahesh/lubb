@@ -118,12 +118,12 @@ impl Services {
         let height = screen.height as i32;
         // The controller comes up here, in interrupt mode: from now on it
         // raises IRQ1 and IRQ12 and nothing polls it.
-        ps2::init(width, height);
+        let ps2 = ps2::init(width, height);
         // What this machine is, in one place, once: the screen the firmware
         // left, whether the 8042 answered, and which PCI controllers are on
         // the bus. Everything above asks this rather than finding out itself.
         let platform = crate::platform::probe(
-            true,
+            ps2,
             (
                 screen.width,
                 screen.height,

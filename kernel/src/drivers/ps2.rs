@@ -171,6 +171,18 @@ impl Ps2 {
     /// reporting on. Everything it reads while doing so is discarded, because
     /// there is no interpreter yet.
     pub fn init(width: i32, height: i32) -> Self {
+        // Is there a controller at all? A machine with none leaves the port
+        // floating, and a floating bus reads all ones - so 0xFF at the status
+        // port is the same "there is nothing here" test Linux's i8042 makes
+        // before it touches a byte (i8042.c, i8042_flush's sibling test). It
+        // matters that this is asked rather than assumed: the kernel used to
+        // pass "ps2" to the platform layer as a constant, so a machine with no
+        // controller was reported as having one, and the boot log's input line
+        // said the 8042 answered on a machine where it had been removed.
+        CONTROLLER.store(false, Ordering::Relaxed);
+        if inb(STATUS) == 0xFF {
+            return Self::dead(width, height);
+        }
         // Disable both ports and drain what is already there before touching
         // the configuration. A controller a bootloader left enabled can be
         // holding a byte, and the first byte read after that is not the answer
@@ -194,6 +206,7 @@ impl Ps2 {
                 }
             }
         }
+        CONTROLLER.store(config_written, Ordering::Relaxed);
         if !config_written {
             // Nothing here is worth a wrong configuration: say so and leave
             // the controller alone rather than writing half a byte.
@@ -338,13 +351,24 @@ pub fn device() -> &'static mut Ps2 {
     unsafe { &mut *::core::ptr::addr_of_mut!(DEVICE) }
 }
 
-/// Brings the controller up and leaves it in interrupt mode.
-pub fn init(width: i32, height: i32) {
+/// Brings the controller up and leaves it in interrupt mode. Returns whether
+/// there was a controller to bring up: the platform layer reports that answer
+/// rather than a constant.
+pub fn init(width: i32, height: i32) -> bool {
     let device = device();
     *device = Ps2::init(width, height);
     device.x = width / 2;
     device.y = height / 2;
+    CONTROLLER.load(Ordering::Relaxed)
 }
+
+/// Whether the 8042 answered its configuration commands, which is what the
+/// platform layer reports. It is not the same question as "did the mouse
+/// acknowledge": a machine can have a working keyboard and a mouse that never
+/// answers, and calling that machine "no PS/2" would be the same kind of lie
+/// in the other direction.
+static CONTROLLER: ::core::sync::atomic::AtomicBool =
+    ::core::sync::atomic::AtomicBool::new(false);
 
 /// What the keyboard and mouse interrupts call: drain the controller, which
 /// queues key events and moves the pointer.
