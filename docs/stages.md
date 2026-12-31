@@ -143,10 +143,28 @@ given 0x10, which is tag zero going *in* on an output converter, and the buffer
 descriptor's length and flags were written at bytes 16 and 24 - the *second*
 descriptor's address and length - so the first descriptor's length stayed zero.
 
-The stream still does not consume: position stays 0 with the status word saying the
-buffer completed. Next: dump SD_STS and SD_LPIB against a descriptor written and read
-back from memory, and check whether the converter's own stream tag (SET_CONVERTER_
-STREAM_CHANNEL) and SD_CTL's tag field agree with what the codec was told.
+Two more found: the pin was never told which of its connections to drive
+(SET_CONVERTER_SELECT), and the format was "checked" with GET_PARAMETER 0x0a, which
+returns the formats the widget *supports*, so every format looked wrong. With both
+fixed the converter reads back the format it was given:
+
+    hda: converter 1 says its format is 0x11, which is the one asked for
+
+The stream still does not consume. Its registers, read back after starting it:
+
+    hda: descriptor says 0x1e0a8000 0x0 0xbb80 0x1
+    hda: sd ctl 0x20000002   sd sts 0x20   sd lpib 0x0
+    hda: sd cbl 0xbb80       sd lvi 0x0    sd fmt 0x11
+    hda: sd bdpl 0x1e0a7000  sd bdpu 0x0
+
+The descriptor is a valid one - the samples' frame, zero, 48000 bytes, interrupt on
+completion - the stream is running with tag zero, the codec was given tag zero, and
+the status says the buffer completed while the position never moved. The wav backend
+writes only its 44-byte header. Next: QEMU's intel_hda_xfer() and hda_audio_output_cb()
+decide when the codec pulls, and the next thing to read is what they require of a
+stream descriptor before they do - the controller side and the codec side agree on
+everything this driver can see, so the difference is in what QEMU checks that this
+driver does not set.
 
 ## 6. Scaling: any screen size, worked out by the system
 

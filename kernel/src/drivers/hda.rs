@@ -613,6 +613,11 @@ pub fn play(bar: u64, size: u64) {
         if node == pin {
             verb(&mut ring, &registers, codec, node, 0x707, 0x40);
             verb(&mut ring, &registers, codec, node, 0x70c, 0x02);
+            // SET_CONVERTER_SELECT: which of the pin's connections it drives.
+            // Without it the pin is a jack with nothing wired to it, and a
+            // converter that plays into a pin nobody selected is a stream with
+            // no destination.
+            verb(&mut ring, &registers, codec, node, 0x701, 0x00);
         }
     }
 
@@ -626,7 +631,11 @@ pub fn play(bar: u64, size: u64) {
     // zero going *in*: an output converter told it carries an input stream, and
     // a stream descriptor with nothing behind it that plays.
     verb(&mut ring, &registers, codec, converter, 0x706, 0x00);
-    let echo = parameter(&mut ring, &registers, codec, converter, 0x0a);
+    // GET_STREAM_FORMAT is verb 0x0A00, not GET_PARAMETER 0x0a: the parameter
+    // returns the *formats the widget supports*, and comparing it with what was
+    // asked for says every format is wrong.
+    let echo = verb(&mut ring, &registers, codec, converter, 0x0a00, 0)
+        .unwrap_or(0xffff_ffff) as u16;
     let mut text = abi::fmt::Buf::new();
     text.push_str("hda: converter ")
         .push_u64(converter as u64)
@@ -698,6 +707,42 @@ pub fn play(bar: u64, size: u64) {
     registers.write16(stream + 0x0c, 0); // last valid entry: the first
     registers.write16(stream + 0x12, format);
     registers.write8(stream + 0x00, 0x02); // run
+    // The descriptor as it is in memory, and the stream's registers as the
+    // controller holds them: a stream that does not move is one of two things,
+    // a descriptor the controller cannot read or a stream it will not run, and
+    // these numbers tell them apart without a guess.
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: descriptor says");
+        for word in 0..4usize {
+            let value = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(bdl + word * 4) as *const u32)
+            };
+            text.push_str(" ").push_hex(value as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    for (name, offset, wide) in [
+        ("ctl", 0x00usize, true),
+        ("sts", 0x03, false),
+        ("lpib", 0x04, true),
+        ("cbl", 0x08, true),
+        ("lvi", 0x0c, false),
+        ("fmt", 0x12, false),
+        ("bdpl", 0x18, true),
+        ("bdpu", 0x1c, true),
+    ] {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: sd ").push_str(name).push_str(" ");
+        if wide {
+            text.push_hex(registers.read32(stream + offset) as u64);
+        } else {
+            text.push_hex(registers.read16(stream + offset) as u64);
+        }
+        text.push_str("\n");
+        line(text.as_str().as_bytes());
+    }
     let mut text = abi::fmt::Buf::new();
     text.push_str("hda: stream running, ")
         .push_u64((total * 4) as u64)
