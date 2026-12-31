@@ -785,6 +785,24 @@ fn capability_checks() {
     let gone = ipc.refs_of(0, narrowed).is_none();
     kernel::memory::print_line("cap: the object is gone at the last close ", gone as usize, "");
 
+    // A thread ending in one process leaves another process's table alone.
+    // This is the defect that made a service's exit take the boot's handles
+    // with it: close_all is per process, and this is the check that says so.
+    if ipc.new_process(4, 0).is_err() {
+        return;
+    }
+    let survivor = match ipc.create_window(0) {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    let _ = ipc.close_all(4);
+    let survived = ipc.window(0, survivor, Rights::MAP_READ).is_ok();
+    kernel::memory::print_line(
+        "cap: another process ending left this one's handle working ",
+        survived as usize,
+        "",
+    );
+
     // A full receiver table refuses the transfer before taking a reference.
     let mut full = kernel::ipc::Ipc::new();
     if full.new_process(2, 0).is_err() {

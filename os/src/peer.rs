@@ -160,6 +160,12 @@ pub fn start(system: &mut kernel::ipc::System) {
             return;
         }
     };
+    // The server gets a process of its own before it is runnable, so that its
+    // exit releases its own handles and nobody else's.
+    if system.ipc.new_process(server_thread, 0).is_err() {
+        boot::debug_print("peer: DEFECT, no process for the server\n");
+        return;
+    }
     let endpoint = match system.create(server_thread) {
         Ok(handle) => handle,
         Err(_) => {

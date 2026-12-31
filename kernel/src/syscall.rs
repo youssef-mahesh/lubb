@@ -814,8 +814,12 @@ pub fn serve_one_with_file(file: crate::files::File) -> i64 {
         Ok(pair) => pair,
         Err(err) => return error_code(err),
     };
+    // The file goes into the serving thread's own process, not into the
+    // boot's: a service that installs its objects in somebody else's table is
+    // a service whose exit takes that table with it.
+    let me = system.sched.current();
     let handle = match system.install_file(
-        0,
+        me,
         file,
         Rights::READ.union(Rights::TRANSFER),
     ) {

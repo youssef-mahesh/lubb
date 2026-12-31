@@ -174,6 +174,8 @@ impl Ipc {
         // operation they add next.
         let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
         if object.object.owner() != uid {
+            crate::memory::print_line("ipc: owner refused, the object's owner ", object.object.owner() as usize, "");
+            crate::memory::print_line("ipc: owner refused, the caller's uid ", uid as usize, "");
             return Err(IpcError::NotPermitted);
         }
         Ok(index)
@@ -251,6 +253,8 @@ impl Ipc {
     ) -> Result<&mut File, IpcError> {
         let (index, held) = self.resolve_with(thread, handle)?;
         if !held.contains(rights) {
+            crate::memory::print_line("ipc: file refused, rights on the handle ", held.bits() as usize, "");
+            crate::memory::print_line("ipc: file refused, rights asked for ", rights.bits() as usize, "");
             return Err(IpcError::NotPermitted);
         }
         match self.objects.get_mut(index).and_then(|held| held.as_mut()) {
