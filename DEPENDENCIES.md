@@ -121,3 +121,14 @@ ls limine/ assets/fonts/                                   # what is vendored, a
 grep -rniE 'copied from|taken from|adapted from|port of|based on|derived from' kernel os crates
 grep -rniE '\blinux\b|\bserenity\b|\bseL4\b|\bfuchsia\b|\bzircon\b|\bredox\b|\bxv6\b|osdev' kernel os crates
 ```
+
+---
+
+## Vendored source: the browser (31 December 2026, ADR 0005)
+
+The browser lives in `ghimd`, but the rule it was chosen under covers both
+repositories: nothing GPL enters either tree. `litehtml` (BSD-3-Clause, v0.10)
+and `Lexbor` (Apache-2.0, v3.0.1) are the engine; NetSurf's engine, which is
+GPL-2.0 with an OpenSSL exception, is what ADR 0005 rules out. The kernel links
+none of it, and `tools/check-licences.sh` here is the copy that CI runs against
+this tree, because the kernel is where a copied driver header would arrive.
