@@ -1082,7 +1082,13 @@ fn configure_endpoint(
     // controller an all-zero endpoint zero context, because this function only
     // fills in the slot and endpoint one, and an all-zero control endpoint is
     // not a valid context: completion code 5, TRB Error, twice in a row.
-    write32(input, 4, 0b101);
+    // The add flags are one bit per context index: bit 0 is the slot, bit n+1 is
+    // endpoint n's context. Endpoint one IN is context index three, so the flag
+    // is 0b1001. It was 0b101, which adds endpoint one *out*, and the controller
+    // did exactly that: it configured an OUT endpoint from the context at index
+    // two and left the IN endpoint's context zero, so every report the keyboard
+    // sent had nowhere to land.
+    write32(input, 4, 0b1001);
     // The slot context has to say how many contexts the device now has, and
     // everything else in it has to be what the device was addressed with: the
     // route, the speed, the port and the address the controller gave it. This
@@ -1100,10 +1106,17 @@ fn configure_endpoint(
     // retries, dequeue pointer at the start of its ring with the cycle state
     // set. Endpoint type 7 is interrupt IN; the interval lives in bits 16-23
     // of the second dword.
-    write32(input, 96, 8 << 16);
-    write32(input, 100, (3 << 1) | (7 << 3) | (7 << 16));
-    write64(input, 104, (endpoint_ring as u64) | 1);
-    write32(input, 112, 8);
+    // Endpoint one IN's context lives at byte 128 of the *input* context, not at
+    // 96: the input context is the input control context (two dwords used, six
+    // reserved, so 32 bytes) followed by the device context's own layout. Writing
+    // it at 96 put an interrupt IN context where endpoint one OUT belongs, so the
+    // controller configured an OUT endpoint and the reports the keyboard sent had
+    // nowhere to land - the endpoint was configured, the command succeeded, and
+    // the device context's endpoint one IN stayed zero.
+    write32(input, 128, 8 << 16);
+    write32(input, 132, (3 << 1) | (7 << 3) | (7 << 16));
+    write64(input, 136, (endpoint_ring as u64) | 1);
+    write32(input, 144, 8);
 
     rings.push_command_for(input as u64, 0, TRB_CONFIGURE_ENDPOINT, slot);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -1136,6 +1149,12 @@ fn configure_endpoint(
     if !configured {
         return;
     }
+    // What the controller did with the contexts, read back: the device context
+    // is the controller's own copy of the slot and its endpoints, and the input
+    // context is what it was asked to accept.
+    let device_context = crate::memory::read_word(rings.contexts + 8 * slot as usize) as usize;
+    dump(b"usb: device context after configure (slot 0-7, ep0 8-15, ep1 out 16-23, ep1 in 24-31):\n", device_context, 32);
+    dump(b"usb: input context as sent (control 0-7, slot 8-15, ep0 16-23, ep1 out 24-31, ep1 in 32-39):\n", input, 40);
 
     // Tell the keyboard which protocol to speak and how often to be idle. A
     // HID device comes up in report protocol with an idle rate of its own
