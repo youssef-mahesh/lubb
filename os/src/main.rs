@@ -212,11 +212,15 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     const ARENA_BASE: usize = 0x0000_0000_6000_0000;
     // 16 MiB: the desktop's own buffers are four surfaces of 1280 x 800 and
     // the frames around the windows, and they all come out of here.
-    const ARENA_PAGES: usize = 8192;
+    const ARENA_PAGES: usize = 32768;
     // Nothing is mapped here. The region is recorded and the first touch of each
-    // page allocates its frame: an arena is 8,192 pages and a program uses a
-    // fraction of it, and mapping all of them cost about two hundred seconds
-    // under an emulator before the program ran a single instruction.
+    // page allocates its frame: the arena is 128 MB and a program uses a
+    // fraction of it, and mapping all of it up front cost about two hundred
+    // seconds under an emulator before the program ran a single instruction.
+    // It was 32 MB until the browser laid out a real page with a photograph in
+    // it: the tree took a few megabytes and the decoded picture took 1.5, and
+    // the write past the thirty-second megabyte was a page fault the demand path
+    // refused, which is the guard doing its job.
     kernel::memory::set_lazy_region(ARENA_BASE, ARENA_PAGES);
     kernel::memory::print_line("loader: arena pages recorded, not mapped ", ARENA_PAGES, "");
     // A surface the size of the screen, and not the screen: a program that
