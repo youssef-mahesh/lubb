@@ -291,36 +291,45 @@ impl Scheduler {
     }
 
     /// A thread that runs in `root` - a space of its own, or 0 for the kernel's.
-    pub fn spawn_in(
-        &mut self,
-        entry: Entry,
-        arg: usize,
-        root: usize,
-        window: (usize, usize),
-    ) -> Result<usize, ThreadError> {
-        let slot = match (1..MAX_THREADS).find(|slot| !self.used[*slot]) {
-            Some(slot) => slot,
+    /// Takes a slot without starting anything in it. The slot is marked used
+    /// and is not on the run queue, so nothing runs in it until `start_reserved`
+    /// is called. A process that is handed a handle at start is built this way:
+    /// the handle is installed in its table while the slot cannot run, so there
+    /// is no window in which the process exists and its capabilities do not.
+    pub fn reserve(&mut self) -> Result<usize, ThreadError> {
+        match (1..MAX_THREADS).find(|slot| !self.used[*slot]) {
+            Some(slot) => {
+                self.used[slot] = true;
+                Ok(slot)
+            }
             None => {
-                // Without this line a boot that runs out of slots dies at the
-                // caller's `expect`, which says which call failed and nothing
-                // about why. The number is the useful half.
                 crate::memory::print_line(
                     "thread: every slot is in use, MAX_THREADS ",
                     MAX_THREADS,
                     "",
                 );
-                return Err(ThreadError::NoFreeSlot);
+                Err(ThreadError::NoFreeSlot)
             }
-        };
+        }
+    }
+
+    /// Fills a reserved slot and puts it on the run queue. Nothing runs in it
+    /// before this returns.
+    pub fn start_reserved(
+        &mut self,
+        slot: usize,
+        entry: Entry,
+        arg: usize,
+        root: usize,
+        window: (usize, usize),
+    ) -> Result<(), ThreadError> {
+        if slot == 0 || slot >= MAX_THREADS || !self.used[slot] {
+            return Err(ThreadError::NoFreeSlot);
+        }
         let (bottom, top) = stack_range(slot)?;
         self.rsp[slot] = build_initial_frame(bottom, top, entry, arg);
-        // The new thread starts with the floating point state of the thread
-        // that made it. A zeroed area would restore a control word and a mask
-        // register that mean nothing, and the first arithmetic it did would
-        // raise exceptions that are masked nowhere.
         // SAFETY: the area is this slot's, 512 bytes, aligned to 16 by the type.
         unsafe { save_fpu(self.fpu[slot].bytes.as_mut_ptr()) };
-        self.used[slot] = true;
         self.root[slot] = if root == 0 { kernel_root() } else { root };
         // SAFETY: the slot is not running yet.
         unsafe { WINDOWS[slot] = window };
@@ -329,6 +338,18 @@ impl Scheduler {
         self.gs_base[slot] = 0;
         self.gs_kernel[slot] = crate::syscall::kernel_gs_value();
         self.queue.add(slot);
+        Ok(())
+    }
+
+    pub fn spawn_in(
+        &mut self,
+        entry: Entry,
+        arg: usize,
+        root: usize,
+        window: (usize, usize),
+    ) -> Result<usize, ThreadError> {
+        let slot = self.reserve()?;
+        self.start_reserved(slot, entry, arg, root, window)?;
         Ok(slot)
     }
 }

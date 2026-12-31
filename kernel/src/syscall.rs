@@ -33,6 +33,10 @@ pub const IPC_REPLY: u64 = 23;
 /// boundary. Its three arguments are the handle, the thread it is for, and the
 /// rights asked for.
 pub const IPC_TRANSFER: u64 = 24;
+/// A call whose answer carries a handle. The handle is written into the
+/// caller's own buffer, because the answer itself is one word and a second
+/// return register is a calling convention the entry stub does not have.
+pub const IPC_CALL_HANDLE: u64 = 25;
 pub const DEBUG_WRITE: u64 = 60;
 /// Files: open by path, read, close, and a directory listing. Four calls a
 /// foreign program makes, numbered rather than handed out as handles for the
@@ -368,6 +372,7 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
     let result: i64 = match number {
         DEBUG_WRITE => debug_write(a as usize, b as usize),
         IPC_TRANSFER => ipc_transfer(a as u32, b as usize, c as u32),
+        IPC_CALL_HANDLE => ipc_call_handle(a as u32, b, c as usize),
         FILE_OPEN => file_open(a as usize, b as usize),
         FILE_READ => file_read(a as i64, b as usize, c as usize),
         FILE_CLOSE => file_close(a as i64),
@@ -784,6 +789,50 @@ fn window_info(handle: u32, pointer: usize) -> i64 {
             0
         }
         None => EINVAL,
+    }
+}
+
+/// Serves one call on the endpoint this thread is the server of, and answers
+/// it with a handle to `file`. Used by the boot's own server; a program would
+/// call IPC_RECV and IPC_REPLY itself.
+pub fn serve_one_with_file(file: crate::files::File) -> i64 {
+    use abi::ipc::Endpoints;
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let (request, token) = match system.recv() {
+        Ok(pair) => pair,
+        Err(err) => return error_code(err),
+    };
+    let handle = match system.install_file(
+        0,
+        file,
+        Rights::READ.union(Rights::TRANSFER),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => return error_code(err),
+    };
+    match system.reply_with_handle(token, request, handle, Rights::READ.union(Rights::TRANSFER)) {
+        Ok(()) => 0,
+        Err(err) => error_code(err),
+    }
+}
+
+fn ipc_call_handle(handle: u32, request: u64, pointer: usize) -> i64 {
+    use abi::ipc::Endpoints;
+    let out = match user_range(pointer, 8) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    match system.call_with_handle(handle, request) {
+        Ok((answer, carried)) => {
+            out[0..8].copy_from_slice(&(carried as u64).to_le_bytes());
+            answer as i64
+        }
+        Err(err) => error_code(err),
     }
 }
 

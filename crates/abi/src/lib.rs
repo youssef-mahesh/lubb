@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod arena;
+pub mod bootstrap;
 pub mod color;
 pub mod fmt;
 pub mod service;
