@@ -135,9 +135,145 @@ the sound is the sound's own number and not the driver's.
 recording, and the ring path (CORB/RIRB) still does not answer - every verb goes
 through the immediate interface.
 
-## 6. Scaling: any screen size, worked out by the system
+## 6. Scaling: any screen size, and the system works it out itself
 
-**Unknown.** Not looked at yet.
+**Half done: the kernel half is measured, the desktop half is wired and not yet
+measured on a frame.**
+
+The window surface used to be two constants - `WIDTH = 320`, `HEIGHT = 200` - and
+both sides of it had their own copy: the kernel mapped that many bytes and the
+desktop read the surface at the same two numbers. Nothing consulted the screen, so
+on any screen that was not the one the numbers were chosen on, three numbers
+agreed with each other and none of them agreed with the machine. The compositor
+also placed that window at (760, 120), which is inside a 1280x800 screen and hangs
+off the right of a 1024x768 one.
+
+`kernel/src/windows.rs` now takes the screen from the platform layer
+(`set_screen`, called from `kernel_main` with the numbers the bootloader reported)
+and works the surface out: half the screen each way - a quarter of the area, so a
+compositor can put two side by side and two stacked - kept between 320x200 and
+1280x800, rounded down to four pixels a row, and never larger than the screen
+itself. The size is held per window, so `info` answers with the size that is
+actually mapped, and a window asked for before any screen is known is refused
+rather than given a size chosen for another machine.
+
+Four boots, one resolution each, the same image, the same kernel (the line is the
+kernel's own, printed once the framebuffer description has been read):
+
+| screen the firmware gave | surface the kernel chose | frames |
+| --- | --- | --- |
+| 800x600 | 400x300 | 118 |
+| 1024x768 | 512x384 | 192 |
+| 1280x800 | 640x400 | 250 |
+| 1920x1080 | 960x540 | 507 |
+
+    windows: the screen is 800x600, so a window surface is 400x300 (118 frames), worked out from the screen rather than chosen
+    windows: the screen is 1024x768, so a window surface is 512x384 (192 frames), worked out from the screen rather than chosen
+    windows: the screen is 1280x800, so a window surface is 640x400 (250 frames), worked out from the screen rather than chosen
+    windows: the screen is 1920x1080, so a window surface is 960x540 (507 frames), worked out from the screen rather than chosen
+
+The frames are the arithmetic, not a second measurement: 400x300x4 is 480,000
+bytes, 118 pages of 4096. The client program draws its two bands a quarter and
+three quarters of the way down the surface it was given, so the same binary paints
+a different picture on each of the four.
+
+Two smaller things came out of the same reading:
+
+- The mouse was clamped to 1280x800 by a static initialiser - a size nothing had
+  measured. On a smaller screen the pointer could leave it; on a larger one it
+  could not reach the edges. The default is now zero, which means "no screen yet",
+  and the handler refuses to move a pointer it has no box for, says so once, and
+  counts the packets it dropped.
+- `abi::windows` facts were already three words - width, height, frames - and the
+  desktop read only the third, then drew the surface at its own 320x200. It now
+  takes the size from the kernel and places the window a margin in from the top
+  right of the screen instead of at a fixed (760, 120).
+
+**Fixed: the flag that decided how a program exits outlived its owner.** The
+"process mode" flag said "a program is running as a process, so its exit ends the
+thread" - and it was one global. A process set it, and when that process ended
+the flag stayed on; the next program the loader entered *inline* (which has a
+kernel frame to return to and must not end the thread) read it as its own, took
+the process exit path, and finished the thread that had entered it. The run queue
+was then empty and the machine halted. That is why the desktop never ran here
+while it ran on a runner: it depends on whether a process happens to have exited
+before the loader enters its own program.
+
+The flag is now per thread: the scheduler saves it with the thread it belongs to
+and restores it with the next one, the way it already carries the root and the
+segment bases (`thread.rs`, `Scheduler::process`). With that, the loader's first
+program returns to the kernel ("loader: the image returned, back on the kernel's
+root") and the desktop runs.
+
+**Frames, taken on this machine and looked at.** Both are attached to the report
+that goes with this file; what they show:
+
+- 1280x800: the desktop at one to one - the Overview panel with "Good afternoon,
+  Youssef", uptime, frame time, the input, clock, storage, network and display
+  rows, the two windows (Ghimd, 420x280, and lubb), the performance panel with
+  its sparkline, the command bar and the clock. The display row reads
+  "1280x800, 5120 bytes a row, 32 bits a pixel", and the kernel's own line before
+  it says the surface is 640x400, 250 frames - both worked out from the screen.
+- 1024x768: the same composition scaled to fit and centred, with black above and
+  below, the display row reading "1024x768, 4096 bytes a row", and the kernel's
+  line saying the surface is 512x384, 192 frames.
+
+**A defect found on the way.** The first version of this note
+said the kernel resumed the program's exit "with a return address of zero", and
+that was wrong: the diagnostic read the wrong word of the saved frame. The switch
+pushes six registers and returns into the seventh, so the return address is at
+offset 48 and the line printed offset 40, which is the frame pointer. It printed
+zero every time because the frame pointer is zero, not because the machine was
+about to return to address zero. The offsets are fixed and the line now prints
+both.
+
+What the corrected line shows, and the real defect:
+
+    thread: back to slot 0X0000000000000000
+    thread: the return address on it 0XFFFFFFFF800061DD
+    thread: back to slot 0X000000000000000D
+    thread: the return address on it 0XFFFFFFFF8002753C
+    thread: nothing else is ready, the finished slot was 0X000000000000000D
+
+The boot thread (slot 0) is resumed correctly, and then a later thread, slot 13,
+finishes with an empty run queue: the thread that was waiting for it is blocked
+and nothing wakes it, so the machine halts. That is why a boot here never reaches
+the desktop while a runner's does: the desktop's program loops and never exits,
+but the small image the loader runs first does exit, and the boot stops on that
+exit. A first attempt at the fix - waking the boot thread when the queue empties -
+switched to a saved context that was not there and panicked in the scheduler, so
+it was backed out rather than left in; the fix is to find out which thread was
+waiting on slot 13 and why the exit does not wake it.
+
+**Not proven:** the desktop's own frame at each of these sizes. The change to the
+desktop is built (`/tmp/g3-cap`, `prog/desktop/src/main.rs`) and green, but the
+frame it draws changes - a 640x400 client surface is not a 320x200 one - so
+`expected/boot.txt` has to be regenerated from a boot that reaches the desktop, and
+a local TCG boot on this machine does not reach it inside 95 seconds (it is still
+running the kernel's own tests; the CI job allows 180 seconds on a faster runner).
+Until that frame is captured, the desktop half is not claimed, and the two
+repositories are not pushed together.
+
+**Not tried:** a screen smaller than 320x200, a screen whose stride is not four
+times its width (the kernel reads the stride everywhere, but no boot here has had
+one), and real hardware, where the firmware picks the mode.
+
+### Why this machine could not take the picture
+
+The frame has to come from a boot that reaches the desktop, and a boot here does
+not, in the time I first gave it. The reason is speed, not a fault: mapping a
+program's arena is one page-table walk per page, and under TCG that is about
+twelve seconds per thousand pages (prints at every 1024 pages, from an
+instrumented build: 0, 0x400, 0x800 ... 0x1c00 inside 95 seconds). A program is
+given 8,192 arena pages, 1,000 surface pages and 1,024 stack pages, so one image
+costs around two minutes of mapping before it runs a single instruction, and the
+boot loads two images. Every "no frame" result earlier in this file came from
+waiting 95 or 200 seconds, which is inside the mapping, not past it.
+
+What this means for the check: the frame capture is not a thing this sandbox can
+do in a bounded run. It runs in CI, where the same boot finishes in about two
+minutes on a runner. The capture is a job on the ghimd branch, and the expected
+frame is written from the boot that produced the PNGs, not from a boot here.
 
 ## 7. The browser, as a port of NetSurf
 

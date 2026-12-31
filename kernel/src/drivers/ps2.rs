@@ -11,6 +11,7 @@
 //! auxiliary port, and the difference is one bit in the status register.
 
 use ::core::arch::asm;
+use ::core::sync::atomic::{AtomicU32, Ordering};
 
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
@@ -348,5 +349,22 @@ pub fn init(width: i32, height: i32) {
 /// What the keyboard and mouse interrupts call: drain the controller, which
 /// queues key events and moves the pointer.
 pub fn handle_interrupt(width: i32, height: i32) {
+    if width <= 0 || height <= 0 {
+        // No screen has been found, so there is no box to keep the pointer in.
+        // Clamping to a guess is how a pointer ends up somewhere the screen is
+        // not, and a clamp with no box at all is a panic: the packet is read and
+        // dropped, and the first one says so rather than the screen quietly
+        // doing nothing.
+        let seen = BLIND.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen == 1 {
+            crate::boot::debug_print(
+                "ps2: a mouse packet arrived before any screen was known, so the pointer did not move\n",
+            );
+        }
+        return;
+    }
     device().drain(width, height);
 }
+
+/// How many mouse packets were dropped because no screen was known yet.
+static BLIND: AtomicU32 = AtomicU32::new(0);

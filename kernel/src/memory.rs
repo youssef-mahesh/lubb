@@ -11,6 +11,7 @@ use memory::frame::{Frame, FrameAllocator, FrameStats, MemoryRegion, RegionKind}
 use memory::paging::PageTable;
 
 use crate::boot::Handover;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// The allocator. Single core, one boot: there is nothing to synchronise it
 /// with yet, and a lock around something only one thread can reach would be a
@@ -590,6 +591,65 @@ fn in_user_region(virt: usize) -> bool {
 
 /// A user page mapped without dropping the translations afterwards. The caller
 /// must call `flush_translations` once before anything uses the new mappings.
+
+/// A region a program may be given without its frames: mapped on the fault that
+/// first touches each page.
+///
+/// An arena is eight thousand pages and a program touches a fraction of it. The
+/// loader used to map all of them before the program ran its first instruction,
+/// which cost about two hundred seconds under an emulator and real time on a
+/// machine with a slow memory path. The region is recorded here, the loader maps
+/// nothing, and the first write to a page allocates its frame.
+static LAZY_BASE: AtomicUsize = AtomicUsize::new(0);
+static LAZY_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// How many pages the demand path has mapped, which is the number that says
+/// whether the laziness was worth it.
+static DEMANDED: AtomicUsize = AtomicUsize::new(0);
+
+/// Names a region whose pages are mapped when they are first touched. Zero pages
+/// clears it, which is what a program's exit should do.
+pub fn set_lazy_region(base: usize, pages: usize) {
+    LAZY_BASE.store(base, Ordering::Relaxed);
+    LAZY_PAGES.store(pages, Ordering::Relaxed);
+}
+
+pub fn clear_lazy_region() {
+    set_lazy_region(0, 0);
+}
+
+pub fn demanded_pages() -> usize {
+    DEMANDED.load(Ordering::Relaxed)
+}
+
+/// Maps the page a fault was taken on, if it is inside the lazy region.
+///
+/// `Some(frame)` means the page is mapped and the faulting instruction can run
+/// again; `None` means this fault is not the region's business and the caller
+/// must handle it the way it always did.
+pub fn demand_page(virt: usize) -> Option<usize> {
+    let base = LAZY_BASE.load(Ordering::Relaxed);
+    let pages = LAZY_PAGES.load(Ordering::Relaxed);
+    if pages == 0 || virt < base || virt >= base + pages * 4096 {
+        return None;
+    }
+    let page = virt & !0xfff;
+    let frame = user_frame().ok()?;
+    match map_user_page_quiet(page, frame, true, false) {
+        Ok(()) => {
+            let so_far = DEMANDED.fetch_add(1, Ordering::Relaxed) + 1;
+            if so_far % 256 == 0 {
+                print_line("demand: pages mapped so far ", so_far, "");
+            }
+            Some(frame)
+        }
+        Err(error) => {
+            print_line("demand: refused a page at ", page, "");
+            print_line("demand: the reason is ", error.len(), "");
+            None
+        }
+    }
+}
+
 pub fn map_user_page_quiet(
     virt: usize,
     physical: usize,

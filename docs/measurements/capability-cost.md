@@ -76,3 +76,35 @@ It is also not a claim that the model is free. It is a claim that a capability
 check costs about twice an empty loop on this emulator, that refusing costs the
 same as permitting, and that the figures can be taken again from any boot's serial
 log by anyone who wants to disagree.
+
+## Loading a program: the arena, before and after it became lazy
+
+A program is given an arena of 8,192 pages, a surface of 1,000 and a stack of
+1,024. The loader used to map every one of them before the program ran its first
+instruction, one page-table walk at a time.
+
+**Before.** One run, because the cost is minutes: an instrumented build printing
+every 1,024 mapped pages reached page 0x1c00 (7,168 of 8,192) at 95 seconds and
+finished the arena at about 205 seconds. That is the first image; a boot loads
+two.
+
+**After.** The arena is recorded and its pages are mapped on the fault that first
+touches each one (`memory::set_lazy_region`, `memory::demand_page`, and a resume
+path in `fault.rs` that puts the CPU's own frame back and returns to the
+instruction). Three runs of the same image on the same machine, reading the
+kernel's own line before it enters ring 3:
+
+    run 1: loader: about to enter the image, in ring 3 at 736 ms, demand-mapped 0 pages
+    run 2: loader: about to enter the image, in ring 3 at 814 ms, demand-mapped 0 pages
+    run 3: loader: about to enter the image, in ring 3 at 714 ms, demand-mapped 0 pages
+
+Median 736 ms against about 205,000 ms, for the same image and the same boot:
+roughly 280 times less time before the program starts, because the pages it never
+touches are never mapped. The pages it does touch are mapped once each, at the
+fault, which costs a walk and a frame - the same work, done later and only where
+it is needed.
+
+Two honest limits on the comparison. The "before" figure is one run, because each
+run is minutes; the "after" figure is three, and the spread is 100 ms. And both
+are QEMU with TCG on one machine: the ratio says what the work was, not what a
+real processor pays, where a page-table walk is cached and far cheaper.
