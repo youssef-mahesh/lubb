@@ -202,6 +202,23 @@ repositories are not pushed together.
 times its width (the kernel reads the stride everywhere, but no boot here has had
 one), and real hardware, where the firmware picks the mode.
 
+### Why this machine could not take the picture
+
+The frame has to come from a boot that reaches the desktop, and a boot here does
+not, in the time I first gave it. The reason is speed, not a fault: mapping a
+program's arena is one page-table walk per page, and under TCG that is about
+twelve seconds per thousand pages (prints at every 1024 pages, from an
+instrumented build: 0, 0x400, 0x800 ... 0x1c00 inside 95 seconds). A program is
+given 8,192 arena pages, 1,000 surface pages and 1,024 stack pages, so one image
+costs around two minutes of mapping before it runs a single instruction, and the
+boot loads two images. Every "no frame" result earlier in this file came from
+waiting 95 or 200 seconds, which is inside the mapping, not past it.
+
+What this means for the check: the frame capture is not a thing this sandbox can
+do in a bounded run. It runs in CI, where the same boot finishes in about two
+minutes on a runner. The capture is a job on the ghimd branch, and the expected
+frame is written from the boot that produced the PNGs, not from a boot here.
+
 ## 7. The browser, as a port of NetSurf
 
 **Not started.**
