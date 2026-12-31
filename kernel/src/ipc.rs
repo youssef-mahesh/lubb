@@ -69,6 +69,10 @@ enum Object {
 }
 
 impl Object {
+    /// Who made the object. Provenance, not authority: the handle is what says
+    /// what may be done with an object, and the maker's uid decides nothing on
+    /// its own. It is here for the refusal a program reads and for an audit
+    /// later, and nothing refuses a handle because of it.
     fn owner(&self) -> u32 {
         match self {
             Object::Endpoint(endpoint) => endpoint.owner,
@@ -186,20 +190,12 @@ impl Ipc {
             .process_of(thread)
             .and_then(|process| process.handles.resolve(handle))
             .ok_or(IpcError::BadHandle)?;
-        let object = match self.objects.get(index).and_then(|object| object.as_ref()) {
-            Some(object) => object,
-            None => return Err(IpcError::BadHandle),
-        };
-        // The one place a handle is resolved, so the one place ownership is
-        // checked. A check in each operation is a check somebody forgets in the
-        // operation they add next.
-        let uid = self.uid_of(thread).ok_or(IpcError::BadHandle)?;
-        if object.object.owner() != uid {
-            crate::memory::print_line("ipc: owner refused, the object's owner ", object.object.owner() as usize, "");
-            crate::memory::print_line("ipc: owner refused, the caller's uid ", uid as usize, "");
-            return Err(IpcError::NotPermitted);
+        // The object must still be there: a handle whose object was freed names
+        // nothing, whatever its number says.
+        match self.objects.get(index).and_then(|object| object.as_ref()) {
+            Some(_) => Ok(index),
+            None => Err(IpcError::BadHandle),
         }
-        Ok(index)
     }
 
     /// The endpoint a handle names. A handle that names something else is not a
@@ -249,15 +245,13 @@ impl Ipc {
             .process_at(process)
             .and_then(|process| process.handles.entry(handle))
             .ok_or(IpcError::BadHandle)?;
-        let object = match self.objects.get(index).and_then(|held| held.as_ref()) {
-            Some(held) => &held.object,
-            None => return Err(IpcError::BadHandle),
-        };
-        let uid = self.uid_at(process).ok_or(IpcError::BadHandle)?;
-        if object.owner() != uid {
-            return Err(IpcError::NotPermitted);
+        // The object must still be there, and nothing else is asked of it here:
+        // what may be done with it is on the handle, and the maker's uid is
+        // provenance rather than permission.
+        match self.objects.get(index).and_then(|held| held.as_ref()) {
+            Some(_) => Ok((index, rights)),
+            None => Err(IpcError::BadHandle),
         }
-        Ok((index, rights))
     }
 
     /// Installs an open file as an object this process holds by handle. The
@@ -315,6 +309,7 @@ impl Ipc {
             crate::memory::print_line("ipc: file refused, handle ", handle as usize, "");
             crate::memory::print_line("ipc: file refused, process ", process, "");
             crate::memory::print_line("ipc: file refused, object ", index, "");
+            crate::memory::print_line("ipc: file refused, the object's maker ", self.objects[index].as_ref().map(|held| held.object.owner() as usize).unwrap_or(0), "");
             return Err(IpcError::NotPermitted);
         }
         match self.objects.get_mut(index).and_then(|held| held.as_mut()) {

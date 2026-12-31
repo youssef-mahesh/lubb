@@ -1588,12 +1588,16 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // The handle, moved into the other user's table by the transfer - the
         // one operation allowed to move one, and not by the kernel reaching
         // across tables. The transfer succeeds because the sender holds the
-        // handle and TRANSFER on it; what the stranger then cannot do is use
-        // it, because the object is not its process's.
+        // handle and TRANSFER on it. It carries the right to hand it on and not
+        // the right to map it, so what the stranger cannot do is map it: the
+        // handle is in its table and the right is not on the handle. That is the
+        // whole boundary now - the handle and the rights on it - and not the
+        // maker's user number, which is why this is asked for with a handle in
+        // hand.
         let boot_thread = system.sched.current();
         match system
             .ipc
-            .transfer(boot_thread, owned, stranger, abi::ipc::Rights::ALL)
+            .transfer(boot_thread, owned, stranger, abi::ipc::Rights::TRANSFER)
         {
             Ok(handle) => unsafe { FORBIDDEN = handle },
             Err(error) => kernel::memory::print_line(
@@ -2052,9 +2056,9 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     use abi::thread::Threads;
     let system = unsafe { &mut *(arg as *mut kernel::ipc::System) };
     let me = system.sched.current();
-    // The one handle in this table is the one the kernel put there to prove the
-    // ownership rule: a handle that crossed without a message, so that the
-    // refusal that follows is about the right and not about the number.
+    // The one handle in this table is the one the transfer put there: a handle
+    // that crossed with its rights, so that the refusal that follows is about
+    // the right on it and not about the number.
     match system.ipc.first_handle(me) {
         None => boot::debug_print("stranger: its own table is empty, as it should be\n"),
         // SAFETY: written by the boot thread before this one could run.
@@ -2098,15 +2102,15 @@ extern "C" fn ipc_stranger(arg: usize) -> ! {
     } else {
         boot::debug_print("stranger: no handle of its own maps, only the placed one\n");
     }
-    // The handle another user owns, which is in this process's table: the
-    // number resolves, the object exists, and the right is not here.
+    // The handle the transfer put in this process's table: the number resolves,
+    // the object exists, and the right to map it is not on the handle.
     // SAFETY: written by the boot thread before this one could run.
     let forbidden = unsafe { FORBIDDEN };
     if forbidden != u32::MAX {
         match system.map_object(forbidden, 0) {
-            Ok(_) => boot::debug_print("stranger: DEFECT, it mapped another user's object\n"),
+            Ok(_) => boot::debug_print("stranger: DEFECT, it mapped an object it holds no map right on\n"),
             Err(error) => kernel::memory::print_line(
-                "stranger: another user's object, refused ",
+                "stranger: the object without MAP_READ, refused ",
                 error_code(error),
                 "",
             ),
