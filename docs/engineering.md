@@ -171,6 +171,26 @@ without any rights, so a job is split one assertion per step and the assertions
 are written to name themselves; the log needs rights, so the evidence a person
 will need later goes back into the repository as an artifact.
 
+## 8. The machine you build on is part of the build
+
+A toolchain or a tool that lives somewhere a rebuild clears is a session lost, and
+this cost two of them. The rules that came out of it:
+
+- **The toolchain goes somewhere durable.** A rustup install under `$HOME/.cargo`
+  does not survive a rebuilt sandbox; one under `/workspace` (`RUSTUP_HOME`,
+  `CARGO_HOME`) does. A clone lives in `/workspace` for the same reason, and a
+  commit worth keeping is pushed as soon as it exists, because a clone and a
+  credential in a scratch path are one rebuild away from gone.
+- **A tool from a sysroot needs its libraries named.** `xorriso` from a prefix
+  under `/workspace` fails with `libisoburn.so.1: cannot open shared object file`
+  until `LD_LIBRARY_PATH` points at that prefix's `lib/x86_64-linux-gnu`. The same
+  goes for QEMU's module directory. The build is not broken when this happens; the
+  shell is missing two variables.
+- **A partial install can roll back and look like a hang.** The first rustup
+  install here died on a component conflict and rolled back after twenty minutes.
+  Installing without `--component rust-src` took forty seconds; nothing this
+  repository builds needs it.
+
 ## Before a commit
 
 - The six questions are answered for the stage this commit belongs to.
