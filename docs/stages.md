@@ -71,3 +71,37 @@ attaches an HDA device, so nothing in the driver has run against one.
 The stages run in the order above. A stage is done when the emulator shows it and
 the proof is a log line rather than a summary, and each one is merged to the
 default branch on its own, green.
+
+### What stage 2 has found so far, and what it is blocked on
+
+The keyboard is discovered, addressed, its HID interface read (class 3, interrupt IN
+0x81, eight bytes), its endpoint configured and running, and one transfer armed:
+
+    usb: port 6 slot 1 vendor 0x627 product 0x1 usb 2.0, class 0
+    usb: configuration 34 bytes, interface 0 class 3, interrupt in 0x81 8 bytes every 7
+    usb: configure endpoint, code 1
+    usb: SET_PROTOCOL boot
+    usb: SET_IDLE 0
+    usb: armed trb 0x1e0b4000 status 0x8 control 0x30461
+    usb: endpoint one in state 1, trb status 0x8
+
+Five defects were found and fixed on the way, each a real violation: the discovery
+filter that only looked for high-speed devices, the device context array written at
+entry one for every slot, the transfer index shared between devices, the missing
+interrupt-on-completion bit, the missing endpoint id in the transfer TRB, the wrong
+add flags that configured endpoint one *out*, and the input context offset that put
+the endpoint's context in the wrong place.
+
+**The block:** no report arrives, and the emulator cannot be made to send one. A key
+injected through the monitor - `sendkey a`, or QMP `input-send-event` - never reaches
+either keyboard: with the PS/2 drain instrumented, two drains happen at boot and none
+after the injection, and the USB endpoint's TRB stays armed. QMP refuses the
+device-directed form outright: "Device usb-kbd (head 0) is not bound to a QemuConsole".
+This QEMU 6.2 build has no `i8042` machine property, so the PS/2 keyboard cannot be
+turned off to make the USB one the active input handler.
+
+So the driver's remaining question - does the controller execute the armed transfer
+when the device has something to say - cannot be answered in this environment. It
+needs one of: a machine with a USB keyboard and a person to press a key, a QEMU new
+enough to have `-machine q35,i8042=off`, or a QEMU built with USB input binding to a
+console that `input-send-event` can address.
