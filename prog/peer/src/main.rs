@@ -61,23 +61,47 @@ fn write(text: &[u8]) {
 }
 
 /// One check, one line, with the number it produced.
+///
+/// The whole line is built here and written with one call: three calls made
+/// three lines on the serial port, because the kernel prefixes every write with
+/// its own stamp, and a check that reads as three lines is a check nobody
+/// reads twice.
 fn report(label: &[u8], value: i64) {
-    write(label);
-    write(if value < 0 { b" -" } else { b" " });
-    let magnitude = if value < 0 { -value } else { value } as u64;
+    let mut line = [0u8; 96];
+    let mut at = 0;
+    let mut put = |byte: u8| {
+        if at < line.len() {
+            line[at] = byte;
+            at += 1;
+        }
+    };
+    for byte in label {
+        put(*byte);
+    }
+    put(b' ');
+    let magnitude = if value < 0 {
+        put(b'-');
+        (value as i128).unsigned_abs() as u64
+    } else {
+        value as u64
+    };
     let mut digits = [0u8; 20];
-    let mut at = digits.len();
+    let mut count = 0;
     let mut rest = magnitude;
     loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10) as u8;
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
         rest /= 10;
         if rest == 0 {
             break;
         }
     }
-    write(&digits[at..]);
-    write(b"\n");
+    while count > 0 {
+        count -= 1;
+        put(digits[count]);
+    }
+    put(b'\n');
+    write(&line[..at]);
 }
 
 /// Reads one byte through `handle`, returning what the kernel said: one for a
@@ -126,6 +150,7 @@ fn main() -> ! {
     };
     let file = carried[0];
     report(b"peer: the call answered", answered);
+    report(b"peer: the buffer the answer wrote, negative is the reason", carried[0] as i64);
     if answered < 0 || file == 0 {
         write(b"peer: DEFECT, the answer carried no handle\n");
         exit();

@@ -570,9 +570,19 @@ fn file_read(descriptor: i64, pointer: usize, len: usize) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
-    match system.file_mut(process(), descriptor as u32, Rights::READ) {
+    let process = process();
+    match system.file_mut(process, descriptor as u32, Rights::READ) {
         Ok(file) => crate::files::read(file, bytes),
-        Err(err) => error_code(err),
+        Err(err) => {
+            // Which of the three refusals this was, and for which process: a
+            // number that names nothing, an object that is not a file, and a
+            // handle without the right are different defects.
+            let code = error_code(err);
+            crate::memory::print_line("files: read refused, process ", process, "");
+            crate::memory::print_line("files: read refused, handle ", descriptor as usize, "");
+            crate::memory::print_line("files: read refused, reason ", code as usize, "");
+            code
+        }
     }
 }
 
@@ -832,7 +842,14 @@ fn ipc_call_handle(handle: u32, request: u64, pointer: usize) -> i64 {
             out[0..8].copy_from_slice(&(carried as u64).to_le_bytes());
             answer as i64
         }
-        Err(err) => error_code(err),
+        Err(err) => {
+            // The buffer carries the reason. A program that only saw a zero
+            // handle could not tell "the answer carried none" from "the
+            // transfer was refused", and those are different defects.
+            let code = error_code(err);
+            out[0..8].copy_from_slice(&code.to_le_bytes());
+            code
+        }
     }
 }
 

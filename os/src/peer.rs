@@ -38,6 +38,7 @@ static mut PEER_IDENTITY: kernel::process::Identity = kernel::process::Identity 
 /// the peer's second read is proof that a handle outlives the process that gave
 /// it.
 pub extern "C" fn peer_server(_argument: usize) -> ! {
+    kernel::memory::print_line("peer: the server is up on thread ", kernel::thread::current_slot(), "");
     let file = match kernel::files::open(b"FIX100.BIN") {
         Ok(file) => file,
         Err(error) => {
@@ -86,16 +87,13 @@ fn spawn_program(system: &mut kernel::ipc::System, bytes: &[u8], endpoint: u32) 
             return None;
         }
     }
-    // The bootstrap page: one frame, the handle in slot zero, read-only to the
-    // program, written before the process can run.
+    // The bootstrap page: one frame, mapped read-only to the program. It is
+    // filled after the transfer, because the handle the program is given is the
+    // one the transfer installs in its table and not the one the sender held -
+    // those are different numbers, and a program given the sender's number has
+    // a handle that names nothing in its own table.
     let boot_frame = kernel::memory::user_frame().ok()?;
-    let mut words = [0u64; abi::bootstrap::SLOTS];
-    words[abi::bootstrap::HANDLE] = endpoint as u64;
-    let mut raw = [0u8; abi::bootstrap::SLOTS * 8];
-    for (index, word) in words.iter().enumerate() {
-        raw[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
-    }
-    kernel::memory::fill_frame(boot_frame, &raw);
+    kernel::memory::fill_frame(boot_frame, &[0u8; abi::bootstrap::SLOTS * 8]);
     if kernel::memory::map_user_page(abi::bootstrap::PAGE, boot_frame, false, false).is_err() {
         return None;
     }
@@ -109,7 +107,7 @@ fn spawn_program(system: &mut kernel::ipc::System, bytes: &[u8], endpoint: u32) 
     if system.ipc.new_process(thread, 0).is_err() {
         return None;
     }
-    if system
+    let carried = system
         .ipc
         .transfer(
             0,
@@ -117,10 +115,16 @@ fn spawn_program(system: &mut kernel::ipc::System, bytes: &[u8], endpoint: u32) 
             thread,
             Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
         )
-        .is_err()
-    {
-        return None;
+        .ok()?;
+    let mut words = [0u64; abi::bootstrap::SLOTS];
+    words[abi::bootstrap::HANDLE] = carried as u64;
+    let mut raw = [0u8; abi::bootstrap::SLOTS * 8];
+    for (index, word) in words.iter().enumerate() {
+        raw[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
     }
+    // The frame is the kernel's until the program runs, and the direct map is
+    // how the kernel writes it from whatever root is current.
+    kernel::memory::fill_frame(boot_frame, &raw);
     // SAFETY: the identity outlives the process and nothing else writes it.
     let identity = unsafe {
         let slot = &mut *core::ptr::addr_of_mut!(PEER_IDENTITY);
