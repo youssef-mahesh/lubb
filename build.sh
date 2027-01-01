@@ -50,10 +50,14 @@ HASHING
 # directory under target/x86_64-unknown-none/release) while cargo still counts
 # the old object as current. The kernel then comes out of the previous build and
 # a boot tests code that is not in the tree - which is how a fix looked like a
-# failed fix, twice. The mechanism that is measured to work is the mtime itself,
-# so every source of the kernel and its crates is touched here and the build
-# takes what is on disk. The kernel builds in seconds.
-find kernel/src crates os/src -name '*.rs' -exec touch {} +
+# failed fix, twice.
+#
+# A `touch` of the sources is worse, and this is measured rather than feared: on
+# this volume touching crates/abi/src/lib.rs left it full of null bytes and the
+# next build failed on it. So the whole target is cleaned instead. It costs a
+# rebuild of the kernel and its crates, which is seconds, and it cannot damage a
+# source file.
+cargo clean
 
 echo "==> building the kernel"
 # LUBB_FEATURES carries an extra feature for the kernel, for a check that is not
