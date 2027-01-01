@@ -460,7 +460,12 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
                     .push_str(", opening\n");
                 crate::drivers::net::announce(said.as_str().as_bytes());
                 network.report_rings("before the handshake");
-                let opened = network.connect(peer, port as u16, 40001);
+                // A port of its own: 40001 is the one the boot chain's own fetch
+                // uses, and reusing it in the same boot put a fresh SYN on a port
+                // the network still had a closed connection on. The dumps side by
+                // side are what showed it - same source port, different sequence,
+                // and only one of the two was answered.
+                let opened = network.connect(peer, port as u16, 45000);
                 network.report_rings("after the handshake");
                 crate::drivers::net::announce(if opened.is_some() {
                     b"net: the handshake completed\n"
@@ -522,7 +527,27 @@ fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
         Ok(connection) => connection,
         Err(err) => return error_code(err),
     };
-    match crate::drivers::net::with_network(|network| network.receive(connection, bytes)) {
+    let answered = crate::drivers::net::with_network(|network| network.receive(connection, bytes));
+    {
+        let mut said = abi::fmt::Buf::new();
+        said.push_str("net: recv for ")
+            .push_u64(length as u64)
+            .push_str(" bytes answered ");
+        match answered {
+            Some(Some(read)) => {
+                said.push_u64(read as u64);
+            }
+            Some(None) => {
+                said.push_str("nothing yet");
+            }
+            None => {
+                said.push_str("no network");
+            }
+        }
+        said.push_str("\n");
+        crate::drivers::net::announce(said.as_str().as_bytes());
+    }
+    match answered {
         Some(Some(read)) => read as i64,
         _ => EAGAIN,
     }

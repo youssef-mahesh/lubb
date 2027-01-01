@@ -496,6 +496,12 @@ fn tcp_send_wait(
 ) -> Option<Segment> {
     let length = tcp_segment(segment, our_port, port, sequence, acknowledgement, flags);
     let total = ipv4_tcp(frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
+    if flags & 0x02 != 0 {
+        // The syn's bytes, from either path. The boot chain's syn to this same
+        // host is answered every boot and a program's is not, so the two dumps
+        // side by side are the comparison that settles it.
+        hex_rows("net: syn", &frame[..total]);
+    }
     if !card.send(&frame[..total]) {
         // Not transmitted is not the same as not answered, and a program's
         // connection is where that difference costs a boot per guess.
