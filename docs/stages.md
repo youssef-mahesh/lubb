@@ -26,26 +26,42 @@ Reset Recovery, or answers a command with a stalled endpoint has not been tried.
 
 ## 2. USB HID keyboard and mouse
 
-**Not working: no HID device is found at all.** A boot with `usb-kbd` and
-`usb-mouse` attached to the same `qemu-xhci` controller alongside the stick prints
-no USB input line, and the machine line still says:
+**Works, in the emulator, on a machine with no PS/2 controller.** The CI job
+that boots with `i8042=off` and a USB keyboard, presses keys through the monitor
+and reads the guest's own log, passes all thirteen of its assertions:
 
-    machine: input ps2 keyboard and mouse
+    machine: input usb only, no HID driver yet
+    usb: port 6 is a candidate at speed 3
+    usb: configuration 34 bytes, interface 0 class 3, interrupt in 0x81 8 bytes every 7
+    usb: SET_PROTOCOL boot
+    usb: SET_IDLE 0
+    usb: armed trb 0x1de32000 status 0x8 control 0x30461
+    usb: event kind 32, code 13
+    usb: report modifiers 0x0, key 0
 
-`first_hid_port` in `kernel/src/drivers/xhci.rs` is where this starts. It requires
-`speed == 3`, which is high speed only, and it returns the first match, so a
-full-speed keyboard, a SuperSpeed mouse, or a second device on another port are
-all invisible to it.
+and the job was exempt from failing the build for a few hours on 1 January 2027
+and then stopped being exempt in the commit that made it pass, which is what the
+exemption said would happen.
 
-**The CI job for this stage is exempt until the stage lands.** `usb-keyboard` in
-ghimd's `.github/workflows/boot.yml` runs `continue-on-error: true`, and removing
-that exemption is part of this stage's definition of done: the stage is not
-finished until the job passes without it. It is exempt rather than deleted
-because its assertions are already the right ones, and exempt rather than left
-red because a permanently red master teaches everyone to ignore red. Exempted
-1 January 2027. The keyboard path behind it (`SET_PROTOCOL`, the idle rate,
-the armed interrupt endpoint, the report buffer) exists and has never run against a
-device, because no device was ever selected.
+Two defects were the last of it, and both are worth keeping in mind because they
+were not in the keyboard:
+
+1. `first_hid_port` required `speed == 3`, high speed only, on the reasoning that
+   the keyboard was the high-speed device. A keyboard is full-speed on almost
+   every machine ever built, so the driver sat behind a filter that could only
+   ever find a device it had already found.
+2. The event ring has one position and several consumers. The keyboard's poll
+   reads it and puts back what it does not own in a `PENDING` queue;
+   `Rings::pop_event` drains that queue first, and the bulk transfer wait was the
+   one consumer that read the ring directly and never looked at it. With a stick
+   and a keyboard on one controller, the poll could take the stick's completion
+   and the transfer would wait out its 500 ms for an event that had already
+   arrived. The line it printed said "0 ms, 501 events seen" because its two
+   numbers were swapped; the truth was 501 ms and no events, and the fix was to
+   drain the queue first (lubb 67fa2e3).
+
+**Not proven:** a keyboard on real hardware, and a mouse. The mouse path shares
+the report decoding but no mouse has been through it.
 
 ## 3. Network
 
