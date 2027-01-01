@@ -306,6 +306,24 @@ border scan. One row a size:
 | 1280x800 | 640x400, 250 frames | 0 differ | 1,022,600 | 0 / 0 / 0 / 0 |
 | 1920x1080 | 960x540, 507 frames | 0 differ | 1,022,600 | 0 / 0 / 0 / 0 (see below) |
 
+**The composition stays a 1280x800 canvas, scaled to fit.** That is the decision,
+taken after the alternative was put as a question rather than assumed: the canvas
+is the compositor's own grant (`os/src/main.rs`, `SURFACE_PAGES = 1000`, "1280 x 800
+x 4"), not a client window's, and the window grant that follows the screen
+(`kernel/src/windows.rs`, capped at 1280x800) belongs to windows. A native layout at
+each size would mean deciding what gives way at 960x540 - the right panel overhangs
+by 296 px and the command bar sits 236 px below the screen - and that is a look
+question for Youssef, not a threshold to bury in code. So the scale at each size is
+written down here, and the type being soft at the small ones is on purpose:
+
+| screen | scale | composition | bands |
+| --- | --- | --- | --- |
+| 800x600 | 0.625 | 800x500 | 50 top and bottom |
+| 960x540 | 0.675 | 864x540 | 48 left and right |
+| 1024x768 | 0.800 | 1024x640 | 64 top and bottom |
+| 1280x800 | 1.000 | 1280x800 | none |
+| 1920x1080 | 1.000 | 1280x800, centred at 320,140 | the margin is painted |
+
 The readback is `report_frame` in `prog/desktop/src/main.rs`, and it is the same
 claim at both paths now: at 1:1 a destination pixel maps back to the composition by
 subtracting where it lands; scaled, it maps back through the same multiply-and-shift
