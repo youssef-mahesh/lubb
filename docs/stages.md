@@ -35,7 +35,15 @@ no USB input line, and the machine line still says:
 `first_hid_port` in `kernel/src/drivers/xhci.rs` is where this starts. It requires
 `speed == 3`, which is high speed only, and it returns the first match, so a
 full-speed keyboard, a SuperSpeed mouse, or a second device on another port are
-all invisible to it. The keyboard path behind it (`SET_PROTOCOL`, the idle rate,
+all invisible to it.
+
+**The CI job for this stage is exempt until the stage lands.** `usb-keyboard` in
+ghimd's `.github/workflows/boot.yml` runs `continue-on-error: true`, and removing
+that exemption is part of this stage's definition of done: the stage is not
+finished until the job passes without it. It is exempt rather than deleted
+because its assertions are already the right ones, and exempt rather than left
+red because a permanently red master teaches everyone to ignore red. Exempted
+1 January 2027. The keyboard path behind it (`SET_PROTOCOL`, the idle rate,
 the armed interrupt endpoint, the report buffer) exists and has never run against a
 device, because no device was ever selected.
 
