@@ -6,6 +6,8 @@
 # Needs: rustup (nightly + the x86_64-unknown-none target, see README) and
 # xorriso. Produces build/kernel.iso.
 set -euo pipefail
+START_STAMP=$(mktemp)
+touch "$START_STAMP"
 cd "$(dirname "$0")"
 
 KERNEL=target/x86_64-unknown-none/release/lubb
@@ -97,4 +99,17 @@ xorriso -as mkisofs \
     --protective-msdos-label \
     "$ISO_ROOT" -o "$ISO"
 
+# The done line is not decoration: a boot harness that is handed an ISO which
+# was never written boots firmware and produces an empty serial log, which looks
+# exactly like a program that crashed before it printed. Measured on 1 Jan 2027,
+# twice. So the ISO is checked here, and a missing or stale one fails the build
+# rather than reaching a harness.
+if [ ! -s "$ISO" ]; then
+    echo "build: FAILED, $ISO was not written" >&2
+    exit 1
+fi
+if [ "$ISO" -ot "$START_STAMP" ]; then
+    echo "build: FAILED, $ISO was not written by this run" >&2
+    exit 1
+fi
 echo "==> done: $ISO"
