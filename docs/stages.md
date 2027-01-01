@@ -324,6 +324,11 @@ written down here, and the type being soft at the small ones is on purpose:
 | 1280x800 | 1.000 | 1280x800 | none |
 | 1920x1080 | 1.000 | 1280x800, centred at 320,140 | the margin is painted |
 
+The size where the scaling actually bites is 800x600, at 0.625: that is the screen
+the softness question has to answer for if it is ever asked, not 960x540, which is
+neither a mode this firmware offers nor a common screen. 960x540 stays in the table
+only as the arithmetic it is.
+
 The readback is `report_frame` in `prog/desktop/src/main.rs`, and it is the same
 claim at both paths now: at 1:1 a destination pixel maps back to the composition by
 subtracting where it lands; scaled, it maps back through the same multiply-and-shift
