@@ -466,6 +466,19 @@ at it for one build and pointing it back afterwards.
   is painted separately (ghimd 9ea1b6c). Five wrappers fold on his page; 9 of its 19
   declarations are in style attributes, 10 are in classes and are not read; a masked
   element holding text needs an offscreen layer.
+- **The fade was measured twice, and the second measurement is the one that counts.**
+  Against a frame with no mask code the right edge looked like it stopped at 0.30 of
+  its unmasked brightness instead of reaching zero. The masks themselves multiply to
+  **0.007** there - the fold prints each mask's factor at the image's centre, its
+  right edge and near its bottom, and the product of the three - so the photograph is
+  gone and what the 0.30 was showing is the space photograph underneath it: two
+  different things compared, not a fade that failed. The same instrument says the band
+  near the bottom brightens because the photo is 0.400 opaque there on the two
+  background copies and 0.210 on the portrait, which is what the stylesheet's own
+  stops ask for (ghimd 2d7635a).
+- **A separate defect, not a mask one:** a horizontal seam across the photograph,
+  visible in frames from before any mask code existed. Its own line, so it is not
+  lost inside a mask report.
 - The stylesheet's media queries were measured because the layout numbers depend on
   them: litehtml understands the range syntax `@media (width>=80rem)` as well as
   `(min-width:1280px)`, so `xl:` rules are in force (`media-probe.html`).
