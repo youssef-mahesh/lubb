@@ -422,7 +422,12 @@ at it for one build and pointing it back afterwards.
 
 1. **The CSS surface that needs no offscreen layer**: border-radius on fills and
    borders, box-shadow, position: fixed, clip-path, conic gradients, masks written in
-   classes rather than style attributes. Each on a neutral probe page, not on his
+   classes rather than style attributes.
+   Done so far: box-shadow (patch 0003), position: fixed (already correct in the
+   port; proved rather than changed, `fixed-probe.html`), clip-path (patch 0004,
+   `clip-path-probe.html`: inset, rounded inset, polygon, circle, ellipse and a
+   clipped parent's child all sampled where the header predicted them; text under a
+   clip is cut to the shape's bounding box and is not yet measured). Each on a neutral probe page, not on his
    page. In litehtml's property table none of these exist except border-radius, so
    each is a patch to the vendored engine built up one property at a time, each
    proved before the next is added, so a regression bisects to a property. For every
