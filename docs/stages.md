@@ -292,14 +292,52 @@ switched to a saved context that was not there and panicked in the scheduler, so
 it was backed out rather than left in; the fix is to find out which thread was
 waiting on slot 13 and why the exit does not wake it.
 
-**Not proven:** the desktop's own frame at each of these sizes. The change to the
-desktop is built (`/tmp/g3-cap`, `prog/desktop/src/main.rs`) and green, but the
-frame it draws changes - a 640x400 client surface is not a 320x200 one - so
-`expected/boot.txt` has to be regenerated from a boot that reaches the desktop, and
-a local TCG boot on this machine does not reach it inside 95 seconds (it is still
-running the kernel's own tests; the CI job allows 180 seconds on a faster runner).
-Until that frame is captured, the desktop half is not claimed, and the two
-repositories are not pushed together.
+**The desktop's own frame, at four sizes, measured on the runner.** The system
+repository's `boot` job boots at the shipped 1280x800, `scaling` rebuilds the image
+with `limine.conf` asking for 1024x768, and `scaling-sizes` does the same for
+800x600 and 1920x1080. Each job asserts, in separate steps, the kernel's surface
+line for that screen, the desktop's canvas-versus-screen readback at zero, and the
+border scan. One row a size:
+
+| screen | kernel's surface | canvas vs screen | pixels on screen | bands top/bottom/left/right |
+| --- | --- | --- | --- | --- |
+| 800x600 | 400x300, 118 frames | 0 differ | 399,377 | 50 / 50 / 0 / 0 |
+| 1024x768 | 512x384, 192 frames | 0 differ | 654,997 | 64 / 64 / 0 / 0 |
+| 1280x800 | 640x400, 250 frames | 0 differ | 1,022,600 | 0 / 0 / 0 / 0 |
+| 1920x1080 | 960x540, 507 frames | **389,110 differ, first 1280,140** | - | 0 / 280 / 0 / 640 |
+
+The readback is `report_frame` in `prog/desktop/src/main.rs`, and it is the same
+claim at both paths now: at 1:1 a destination pixel maps back to the composition by
+subtracting where it lands; scaled, it maps back through the same multiply-and-shift
+`scale_rect` uses, so the comparison cannot disagree with the copy by rounding. The
+desktop's line ends `drawn scaled` or `drawn one to one`, so a log says which path
+produced the numbers. The bands are counted by `tools/check-borders.py` from the
+dumped framebuffer: the rows and columns that hold nothing at all, which is the
+question a person notices and a hash cannot answer.
+
+**Open at 1920x1080, and not dressed up.** The frame there shows the composition at
+the top left of a larger screen - 0 rows above it, 280 below, 0 columns left, 640
+right - so the desktop is not centred on a screen bigger than itself, and 389,110
+pixels differ between the composition and the display with the first at (1280,140).
+The count does not close against any rectangle the numbers so far suggest: 320
+columns by 800 rows would be 256,000, 260 rows by 1280 would be 332,800. What the
+picture does show is a complete desktop, not a clipped one, so the shape of what
+differs is still unknown and the next change is to print the destination rectangle,
+the canvas bounds and the first few differing coordinates rather than to guess from
+one pixel.
+
+The deeper fault behind it is not in doubt: the kernel grants a window surface that
+follows the screen (960x540 at 1920x1080), and the desktop composes a constant
+1280x800. A composition that is a constant while the grant is not cannot be right at
+any screen larger than the design, and making the desktop compose at the surface it
+was granted is the next piece of work. It is not a reflow: the panels' proportions
+follow the space they are given. If the design cannot survive 960x540 without
+decisions about what collapses, that decision goes to Youssef rather than being made
+quietly - the look is his.
+
+**Not tried:** a screen smaller than 320x200, a screen whose stride is not four
+times its width (the kernel reads the stride everywhere, but no boot here has had
+one), and real hardware, where the firmware picks the mode.
 
 **Not tried:** a screen smaller than 320x200, a screen whose stride is not four
 times its width (the kernel reads the stride everywhere, but no boot here has had
