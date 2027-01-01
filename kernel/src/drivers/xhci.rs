@@ -1932,12 +1932,17 @@ fn bulk(disk: &mut UsbDisk, inward: bool, buffer: usize, length: usize) -> bool 
         }
         if waited > 500 {
             let mut text = abi::fmt::Buf::new();
+            // The two numbers were the other way round, and the line read as
+            // "0 ms, 501 events seen" when the truth was 501 ms and no events at
+            // all - which sends the next reader after a flood of bad events
+            // instead of a device that never answered. A diagnostic that swaps
+            // its own numbers is worse than no diagnostic.
             text.push_str("usb: DEFECT, a bulk transfer on endpoint ")
                 .push_u64(dci as u64)
-                .push_str(" was never answered; ")
-                .push_u64(seen as u64)
-                .push_str(" ms, ")
+                .push_str(" was never answered after ")
                 .push_u64(crate::machine::millis().saturating_sub(started))
+                .push_str(" ms, with ")
+                .push_u64(seen as u64)
                 .push_str(" events seen, last type ")
                 .push_u64(seen_type as u64)
                 .push_str(" code ")
