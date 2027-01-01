@@ -432,7 +432,13 @@ at it for one build and pointing it back afterwards.
    leaves 104 dark pixels outside itself but inside its box, which is the
    approximation the offscreen layer removes). Patch 0004 is inert on his page: the
    only clip-path in it is Tailwind's .sr-only, no element pushes one, and the
-   frames with and without the patch are byte identical. Each on a neutral probe page, not on his
+   frames with and without the patch are byte identical. Mask-image (patch 0005)
+   now reaches the engine from class rules as well as from style attributes, proved
+   on `mask-class-probe.html`: the class-sourced mask and the inline one are
+   pixel-identical over 40000 pixels, and both differ from the unmasked control by
+   9160 pixels. On his page it changes no visible pixel yet - nine more mask
+   declarations are now seen and all nine are declined by the fold's own rule (one
+   image and no text), which is the case the offscreen layer exists for. Each on a neutral probe page, not on his
    page. In litehtml's property table none of these exist except border-radius, so
    each is a patch to the vendored engine built up one property at a time, each
    proved before the next is added, so a regression bisects to a property. For every
