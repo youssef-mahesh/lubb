@@ -1,0 +1,86 @@
+name: parity
+
+# Two files in crates/abi must be the same bytes in both repositories: the handle
+# table and the object rights. ghimd's boot job checked it when it checked the
+# kernel out, and this runs the same check from the kernel's side, so a push to
+# either repository is caught by whichever one moved. ADR 0003 records why the
+# files are carried twice instead of being converged.
+#
+# Removed in lubb 05e5f83 ("contract: ADR 0003 points at the tool master already
+# has"), a commit about an ADR, and restored here. Since that commit every push
+# to this repository ran no check at all, which is how a gate disappears without
+# anyone deciding to remove it.
+#
+# Restored with two changes, both of them stated rather than silent:
+#   - the check compares the files itself. The workflow asked for
+#     tools/check-abi-parity.sh, a name ADR 0003 superseded with
+#     tools/compare-contract.sh, and neither tool has ever been in the ghimd tree.
+#   - the whole-contract tool is exempted by name, with the date and the
+#     condition that removes the exemption, because a permanently red job is a
+#     job nobody reads.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  the-abi-the-two-trees-share:
+    name: the ABI is the same in both trees
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: the kernel
+        uses: actions/checkout@v4
+
+      - name: the system
+        uses: actions/checkout@v4
+        with:
+          repository: youssef-mahesh/ghimd
+          path: ghimd
+
+      - name: the two security-relevant files are the same bytes
+        run: |
+          set -eu
+          status=0
+          for file in crates/abi/src/ipc.rs crates/abi/src/memory.rs; do
+            if [ ! -f "$file" ]; then
+              echo "the kernel tree has no $file" >&2
+              status=1
+              continue
+            fi
+            if [ ! -f "ghimd/$file" ]; then
+              echo "the system tree has no $file" >&2
+              status=1
+              continue
+            fi
+            if cmp -s "$file" "ghimd/$file"; then
+              echo "$file: the same bytes in both trees"
+            else
+              echo "::error file=$file::$file differs between the two trees"
+              echo "ADR 0003 decision 1: a change to it is two commits, one in each" >&2
+              echo "tree, in the same round. The difference:" >&2
+              diff -u "ghimd/$file" "$file" | head -60 >&2 || true
+              status=1
+            fi
+          done
+          exit $status
+
+      # EXEMPT, 1 January 2027, and the exemption is removed in the commit that
+      # lands the tool. ADR 0003 decision 2 names tools/compare-contract.sh to
+      # compare the whole contract - crates/abi and crates/elf - against the
+      # other tree, failing on any difference docs/contract-expected.txt does not
+      # record. That tool has never existed in either tree, so this step has
+      # nothing to run; it says so out loud rather than passing quietly, and the
+      # step above still enforces the part of the ADR that can be enforced today.
+      - name: the whole contract, when its tool exists
+        run: |
+          set -eu
+          if [ -x ./ghimd/tools/compare-contract.sh ]; then
+            ./ghimd/tools/compare-contract.sh .
+            exit 0
+          fi
+          echo "EXEMPT (1 January 2027): ghimd has no tools/compare-contract.sh."
+          echo "ADR 0003 decision 2 names it; it was never written, so nothing was"
+          echo "removed here. Until it lands, this job checks ipc.rs and memory.rs"
+          echo "byte for byte, and the rest of the contract is unchecked."
+          echo "The exemption ends in the commit that adds the tool."
