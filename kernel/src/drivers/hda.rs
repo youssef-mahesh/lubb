@@ -46,11 +46,53 @@ const CORBSTS: usize = 0x4d;
 const CORBSIZE: usize = 0x4e;
 const RIRBLBASE: usize = 0x50;
 const RIRBUBASE: usize = 0x54;
-const RIRBRP: usize = 0x58;
-const RIRBCTL: usize = 0x5a;
-const RIRBSTS: usize = 0x5b;
-const RIRBWP: usize = 0x5c;
+/// The response ring's write pointer. Bit 15 is its reset and the only bit that
+/// is writable; the pointer itself reads zero after the reset.
+///
+/// This block was mapped two registers early - write pointer at 0x5c, control
+/// byte at 0x5a - because the width probe above was read as if 0x58 were a
+/// pointer and 0x5a a control byte. What the wrong map cost: the byte meant for
+/// RIRBCTL went into RINTCNT, so the response ring's DMA was never enabled and
+/// every answer the codec gave was dropped, while the register read back as the
+/// write pointer was really RIRBCTL, which reads zero and looks exactly like a
+/// controller that answered nothing. One wrong offset, two symptoms, and the
+/// symptom that got chased was the second one.
+const RIRBWP: usize = 0x58;
+/// The response interrupt count. QEMU's intel_hda_corb_run returns before it
+/// reads the first command entry while `rirb_count == rirb_cnt`, and at reset
+/// both are zero: a driver that never writes this register has a command ring
+/// that accepts a write pointer and consumes nothing. Linux writes one here in
+/// azx_init_cmd_io, and on this controller that write is what makes the command
+/// ring run at all, not an interrupt tuning knob.
+const RINTCNT: usize = 0x5a;
+const RIRBCTL: usize = 0x5c;
+const RIRBSTS: usize = 0x5d;
 const RIRBSIZE: usize = 0x5e;
+
+/// The two control registers' bits, and the reason both rings sat idle for
+/// three boots.
+///
+/// This driver wrote 0x01 into CORBCTL and called it the DMA enable, and 0x01
+/// into RIRBCTL and called it the same. Both bits are the *interrupt* enables.
+/// QEMU 6.2's own header, hw/audio/intel-hda-defs.h, says it plainly:
+///
+///     #define ICH6_CORBCTL_RUN   (1 << 1) /* enable DMA */
+///     #define ICH6_CORBCTL_CMEIE (1 << 0) /* enable memory error irq */
+///     #define ICH6_RBCTL_IRQ_EN  (1 << 0) /* enable IRQ */
+///     #define ICH6_RBCTL_DMA_EN  (1 << 1) /* enable DMA */
+///
+/// and the controller's debug output said the same thing in one line: writing
+/// 0x01 to CORBCTL produced "intel_hda_corb_run: !run", writing 0x02 produced
+/// "intel_hda_corb_run: corb ring empty". So the command ring never ran, and
+/// every response the codec did give was dropped at "rirb dma disabled, drop
+/// codec response". A driver that enables the interrupt it does not use and
+/// leaves the DMA it needs off is a driver that looks exactly like a dead codec.
+const CORBCTL_RUN: u8 = 0x02;
+const RIRBCTL_DMA_EN: u8 = 0x02;
+const RIRBCTL_IRQ_EN: u8 = 0x01;
+/// The response ring's status: bit zero is the response interrupt, bit two is an
+/// overrun. Both are cleared by writing one to them.
+const RIRBSTS_CLEAR: u8 = 0x05;
 /// Output streams are descriptors four to seven, input streams zero to three.
 ///
 /// The specification numbers the eight stream descriptors and lets the codec's
@@ -193,6 +235,11 @@ impl Ring {
                 let response = unsafe {
                     core::ptr::read_volatile(crate::memory::direct(self.rirb + index * 8) as *const u32)
                 };
+                // Collect the response, which is what an interrupt handler would
+                // do and what lets the controller read the next command: with
+                // the status bit left set, rirb_count stays at its limit and the
+                // command ring stops dead after one verb.
+                registers.write8(RIRBSTS, RIRBSTS_CLEAR);
                 return Some(response);
             }
         }
@@ -200,10 +247,20 @@ impl Ring {
     }
 }
 
-/// One verb, through whichever interface answers: the immediate one first,
-/// because it does, and the command ring second, because the specification's
-/// main road is the ring and a driver that only knows the side road is a driver
-/// that stops working on a controller without one.
+/// How many verbs each interface answered. A ring that is never asked a
+/// question is a ring that never fails, and these numbers are what prove the
+/// main road was the one travelled rather than the side road that always works.
+static RING_VERBS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static IMMEDIATE_VERBS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// One verb, through whichever interface answers: the command ring first, which
+/// is the specification's main road, and the immediate interface second, which
+/// is a side road some controllers have and others do not.
+///
+/// The order was the other way round, and it hid whether the ring worked at all:
+/// the immediate interface answered everything, so the ring was never asked a
+/// question it could fail. A driver that prefers its fallback is a driver whose
+/// main path is untested.
 fn verb(
     ring: &mut Ring,
     registers: &Registers,
@@ -212,10 +269,15 @@ fn verb(
     verb: u16,
     payload: u16,
 ) -> Option<u32> {
-    if let Some(answer) = immediate(registers, codec, node, verb, payload) {
+    if let Some(answer) = ring.command(registers, codec, node, verb, payload) {
+        RING_VERBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return Some(answer);
     }
-    ring.command(registers, codec, node, verb, payload)
+    let answer = immediate(registers, codec, node, verb, payload);
+    if answer.is_some() {
+        IMMEDIATE_VERBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    answer
 }
 
 fn parameter(ring: &mut Ring, registers: &Registers, codec: u8, node: u8, id: u16) -> u32 {
@@ -390,46 +452,100 @@ pub fn play(bar: u64, size: u64) {
         Ok(frame) => frame,
         Err(_) => return,
     };
+    // Both frames are zeroed before the controller is told where they are: a
+    // frame that still holds an old verb is a command the controller executes
+    // the moment its write pointer moves past it, and "the ring played something
+    // nobody asked for" costs a day to find.
+    for offset in 0..256usize {
+        // SAFETY: the frames are ours, both are one page, and 256 entries of
+        // four and eight bytes are inside a page.
+        unsafe {
+            (crate::memory::direct(corb + offset * 4) as *mut u32).write_volatile(0);
+            (crate::memory::direct(rirb + offset * 8) as *mut u32).write_volatile(0);
+            (crate::memory::direct(rirb + offset * 8 + 4) as *mut u32).write_volatile(0);
+        }
+    }
     registers.write8(CORBWP, 0);
     registers.write32(CORBLBASE, (corb as u32) & !0x7f);
     registers.write32(CORBUBASE, (corb >> 32) as u32);
     registers.write8(CORBSIZE, 0x02);
     registers.write8(CORBWP, 0);
+    // CORBRP's bit 15 is the ring's reset. The specification says the bit clears
+    // itself; this controller keeps it set until software writes the pointer
+    // back to zero, so the write of zero below is not belt and braces but the
+    // thing that ends the reset. Linux writes both, unconditionally, in
+    // azx_init_cmd_io.
     registers.write16(CORBRP, 0x8000);
-    for _ in 0..10_000 {
-        if registers.read16(CORBRP) & 0x8000 == 0 {
-            break;
-        }
-    }
+    let corbrp_reset = registers.read16(CORBRP);
     registers.write16(CORBRP, 0);
-    // Bit zero is the command ring's DMA enable. A ring whose DMA is off takes
+    let corbrp_clear = registers.read16(CORBRP);
+    // Bit one is the command ring's DMA enable; bit zero is the memory error
+    // interrupt, which this driver does not use. A ring whose DMA is off takes
     // every write to its write pointer and processes none of them.
-    registers.write8(CORBCTL, 0x01);
+    registers.write8(CORBCTL, CORBCTL_RUN);
 
-    registers.write16(RIRBWP, 0);
+    // The response write pointer is reset by writing bit 15; the pointer itself
+    // reads zero afterwards. Writing zero here - which is what this did - asks
+    // the controller for nothing at all.
+    registers.write16(RIRBWP, 0x8000);
+    let rirbwp_reset = registers.read16(RIRBWP);
     registers.write32(RIRBLBASE, (rirb as u32) & !0x7f);
     registers.write32(RIRBUBASE, (rirb >> 32) as u32);
     registers.write8(RIRBSIZE, 0x02);
-    // Bit zero is the response ring's DMA enable, the same as the command
-    // ring's; bit one is its interrupt control. This wrote bit one, so the
-    // controller accepted commands and never wrote a response anywhere: the
-    // write pointer moved, the read pointer did not, and the codec's vendor id
-    // read back as all ones because nothing had been read at all.
-    registers.write8(RIRBCTL, 0x01);
+    // One response per interrupt, which is Linux's setting and also the reason
+    // the ring stopped after exactly one verb: QEMU's intel_hda_corb_run refuses
+    // to read the command ring again while rirb_count == rirb_cnt, and the count
+    // is only reset by clearing the response ring's interrupt status. So the
+    // interrupt is enabled here not to be delivered - INTCTL stays off, and no
+    // interrupt line is routed - but because the status bit it sets is the only
+    // way to tell the controller that a response has been collected.
+    registers.write16(RINTCNT, 1);
+    // Bit one is the response ring's DMA enable, the same as the command
+    // ring's; bit zero is its interrupt control, which this driver polls rather
+    // than serves but still needs, for the reason above.
+    registers.write8(RIRBCTL, RIRBCTL_DMA_EN | RIRBCTL_IRQ_EN);
+    registers.write8(RIRBSTS, RIRBSTS_CLEAR);
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: corbrp after reset ")
+            .push_hex(corbrp_reset as u64)
+            .push_str(", after clear ")
+            .push_hex(corbrp_clear as u64)
+            .push_str(", rirbwp after reset ")
+            .push_hex(rirbwp_reset as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
+    // One number a line: the formatter's buffer truncates a long line, and a
+    // truncated line is where two runs of this driver were lost.
     {
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: corbctl ")
             .push_hex(registers.read8(CORBCTL) as u64)
             .push_str(" rirbctl ")
             .push_hex(registers.read8(RIRBCTL) as u64)
+            .push_str(" rintcnt ")
+            .push_hex(registers.read16(RINTCNT) as u64)
+            .push_str(" corbwp ")
+            .push_hex(registers.read8(CORBWP) as u64)
+            .push_str(" rirbwp ")
+            .push_hex(registers.read16(RIRBWP) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
     }
 
-    // The response ring's real size: the register ignores writes on this
-    // controller, and its reset value of 0 means two entries.
+    // The ring sizes as the controller reports them, not as they were asked for:
+    // these registers ignore writes on this controller and keep their reset
+    // value, so the index arithmetic has to use the read-back number. Bits 3-0
+    // are the size in use: zero is two entries, one is sixteen, two is 256.
+    let corb_size = registers.read8(CORBSIZE);
+    let entries = match corb_size & 0x0f {
+        0 => 2,
+        1 => 16,
+        _ => 256,
+    };
     let response_size = registers.read8(RIRBSIZE);
-    let responses = match response_size & 0x3 {
+    let responses = match response_size & 0x0f {
         0 => 2,
         1 => 16,
         _ => 256,
@@ -437,7 +553,7 @@ pub fn play(bar: u64, size: u64) {
     let mut ring = Ring {
         corb,
         rirb,
-        entries: 256,
+        entries,
         responses,
         write: 0,
         read: 0,
@@ -455,9 +571,13 @@ pub fn play(bar: u64, size: u64) {
             .push_hex(registers.read32(RIRBUBASE) as u64)
             .push_str(", corb size ")
             .push_hex(registers.read8(CORBSIZE) as u64)
-            .push_str(", rirb size ")
+            .push_str(" (")
+            .push_u64(entries as u64)
+            .push_str(" entries), rirb size ")
             .push_hex(registers.read8(RIRBSIZE) as u64)
-            .push_str("\n");
+            .push_str(" (")
+            .push_u64(responses as u64)
+            .push_str(" entries)\n");
         text.push_str("hda: before: rirbwp ")
             .push_hex(registers.read16(RIRBWP) as u64)
             .push_str(" corbrp ")
@@ -487,7 +607,9 @@ pub fn play(bar: u64, size: u64) {
         text.push_str("\n");
         line(text.as_str().as_bytes());
     }
+    let ring_before = RING_VERBS.load(core::sync::atomic::Ordering::Relaxed);
     let vendor = parameter(&mut ring, &registers, codec, 0, 0x00);
+    let ring_after = RING_VERBS.load(core::sync::atomic::Ordering::Relaxed);
     {
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: after one command corbwp reads ")
@@ -496,6 +618,9 @@ pub fn play(bar: u64, size: u64) {
         line(text.as_str().as_bytes());
     }
     {
+        // The pointers after one command, and which interface answered it: a
+        // verb that came back through the side road says nothing about the ring,
+        // and this line is what tells the two apart without a second boot.
         let mut text = abi::fmt::Buf::new();
         text.push_str("hda: after: corbrp ")
             .push_hex(registers.read16(CORBRP) as u64)
@@ -505,6 +630,8 @@ pub fn play(bar: u64, size: u64) {
             .push_hex(registers.read8(CORBSTS) as u64)
             .push_str(" rirbsts ")
             .push_hex(registers.read8(RIRBSTS) as u64)
+            .push_str(" ring verbs ")
+            .push_u64(ring_after.wrapping_sub(ring_before) as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
     }
@@ -592,6 +719,28 @@ pub fn play(bar: u64, size: u64) {
         let connections = parameter(&mut ring, &registers, codec, at, 0x0e);
         let count = (connections & 0x7f) as u8;
         if count == 0 {
+            // A pin whose connection list is empty names nothing to walk to.
+            // QEMU's hda-duplex codec is exactly that: node 5 reports 0x0 for
+            // its list and is wired to the converter behind the controller's
+            // back. Stopping here - which is what this did - leaves the path as
+            // the pin alone, so the converter's amplifier is never unmuted and
+            // the pin is never told which converter it drives; the tone played
+            // anyway because this codec's reset values happen to be permissive.
+            // The converter the widget walk found is the only candidate, so the
+            // path ends there, and the number says why.
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("hda: node ")
+                .push_u64(at as u64)
+                .push_str(" says its connection list is ")
+                .push_hex(connections as u64)
+                .push_str(", so the path goes straight to converter ")
+                .push_u64(converter as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            if length < path.len() {
+                path[length] = converter;
+                length += 1;
+            }
             break;
         }
         let list = parameter(&mut ring, &registers, codec, at, 0x0e);
@@ -809,4 +958,16 @@ pub fn play(bar: u64, size: u64) {
         .push_hex(status as u64)
         .push_str("\n");
     line(text.as_str().as_bytes());
+    {
+        // Which road every verb in this run took. A driver whose ring answered
+        // every one of them is a driver whose main path works; one that fell
+        // back is one whose ring is still a guess.
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: verbs through the ring ")
+            .push_u64(RING_VERBS.load(core::sync::atomic::Ordering::Relaxed) as u64)
+            .push_str(", through the immediate interface ")
+            .push_u64(IMMEDIATE_VERBS.load(core::sync::atomic::Ordering::Relaxed) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
 }

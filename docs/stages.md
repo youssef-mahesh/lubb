@@ -124,40 +124,63 @@ byte the refused-write test checks.
 
 ## 5. Sound: the HDA driver
 
-**Works: the controller plays a tone and the emulator records it.** Five defects, in
-the order they blocked each other:
+**Works: the controller plays a tone, the command ring answers every verb, and the
+emulator records it.** The defects, in the order they blocked each other:
 
-1. `RIRBCTL` bit zero is the response ring's DMA enable. The driver wrote bit one, the
-   interrupt control, so commands were accepted and no response was ever written.
-2. The command ring's write pointer names the last entry written and the controller
-   reads the entry after it. The driver wrote at the pointer and moved it afterwards.
-3. The immediate command interface needs the verb in ICW and then the busy bit in ICS,
-   and the second write is what sends it. With that the codec answered:
-   `hda: the immediate command interface says vendor 0x1af40022`.
-4. The format readback used `GET_PARAMETER 0x0a`, which returns the formats a widget
-   *supports*, so every format looked wrong. `GET_STREAM_FORMAT` is verb `0x0A00`.
-5. Two that made the stream run and carry nothing: output streams are descriptors four
-   to seven - QEMU's `intel_hda_xfer` looks for an output stream among `d->st + 4` -
-   so a stream on descriptor zero runs and never reaches the codec; and the amplifier
-   was told to mute itself (`SET_AMP_GAIN_MUTE` with bit 15 set), so the codec carried
-   the stream and multiplied it by zero.
+1. `RIRBCTL` bit one is the response ring's DMA enable and bit zero is its interrupt
+   enable. The driver wrote `0x01` and called it the DMA enable, so every response the
+   codec gave was dropped at QEMU's `intel_hda_response` ("rirb dma disabled, drop
+   codec response").
+2. `CORBCTL` has the same two bits in the same order: bit one runs the command ring,
+   bit zero is the memory error interrupt. The driver wrote `0x01` here too, so the
+   ring took every write to its write pointer and read none of them. QEMU's
+   `hw/audio/intel-hda-defs.h` says it in two lines - `ICH6_CORBCTL_RUN (1 << 1)`,
+   `ICH6_RBCTL_DMA_EN (1 << 1)` - and its debug output said it in one: `0x01` gives
+   `intel_hda_corb_run: !run`, `0x02` gives `corb ring empty`.
+3. The response ring's registers were mapped two early: the write pointer at `0x5c`
+   and the control byte at `0x5a`, which is `RINTCNT`. So the register read back as the
+   write pointer was really the control byte, and the one that looked like a dead codec
+   was the one nobody had written to.
+4. `RINTCNT` is not an interrupt tuning knob on this controller: `intel_hda_corb_run`
+   returns before it reads the first entry while `rirb_count == rirb_cnt`, and both are
+   zero at reset. Linux writes one here in `azx_init_cmd_io`; without it the command
+   ring consumes nothing however correct everything else is.
+5. With one response per interrupt, the ring stops dead after exactly one verb unless
+   software clears the response ring's status. The driver polls, so it clears `RIRBSTS`
+   after each response - what an interrupt handler would do - and the count resets.
+6. The pin reports an empty connection list (`hda: node 5 says its connection list is
+   0x0`), so the walk from the pin had nowhere to go and stopped at the pin: the
+   converter's amplifier was never unmuted and the pin was never told which converter it
+   drives. The tone played anyway, because this codec's reset values happen to be
+   permissive. The path now ends at the converter the widget walk found, and the log
+   says `hda: the path from the pin 5 <- 1`.
 
-The proof is outside the driver. The emulator records the codec's output to a file:
+Earlier defects, still in the driver and still explained there: the immediate command
+interface needs the verb in `ICW` and then the busy bit in `ICS`, and the second write
+is what sends it; `GET_PARAMETER 0x0a` returns the formats a widget *supports*, so the
+format readback is `GET_STREAM_FORMAT` `0x0A00`; output streams are descriptors four to
+seven, because QEMU's `intel_hda_xfer` looks for an output stream among `d->st + 4`; and
+the amplifier was told to mute itself (`SET_AMP_GAIN_MUTE` with bit 15 set).
+
+The proof is outside the driver, and it is two numbers rather than one. Which road the
+verbs took:
+
+    hda: verbs through the ring 20, through the immediate interface 0
+
+and what the codec was given, from the emulator's own recording:
 
     $ qemu-system-x86_64 ... -device ich9-intel-hda \
         -device hda-duplex,audiodev=snd -audiodev wav,id=snd,path=/tmp/out.wav
-    hda: played to position 47540 of 48000, status 0x24
+    hda: played to position 46008 of 48000, status 0x24
+    /tmp/out.wav: 20092 frames at 44100 Hz, 20816 of 40184 samples non-zero, peak 8000
 
-and the file the emulator wrote holds the tone:
-
-    frames 20835, non-zero samples 21578, maximum 7999, first eight: (7999, 7999, ...)
-
-7999 is the amplitude the kernel's triangle is computed at, so the number that proves
-the sound is the sound's own number and not the driver's.
+8000 is the amplitude the kernel's triangle is computed at, so the number that proves
+the sound is the sound's own number and not the driver's. The job that runs this is
+`sound` in the system repository's `boot.yml`, one step per assertion.
 
 **Not done:** one stream, one format, one tone; no mixer, no volume control, no
-recording, and the ring path (CORB/RIRB) still does not answer - every verb goes
-through the immediate interface.
+recording, no interrupt delivery (the driver polls the write pointer), and the
+immediate command interface is still tried second, as a fallback, rather than removed.
 
 ## 6. Scaling: any screen size, and the system works it out itself
 
