@@ -1250,6 +1250,10 @@ struct Card {
     tx_next: usize,
     rx_ring: usize,
     rx_buffers: [usize; DESCRIPTORS],
+    /// The descriptor the receive path looks at next. Frames are taken in the
+    /// order the card wrote them, which is the only order that keeps a byte
+    /// stream a byte stream across the end of the ring.
+    rx_next: usize,
 }
 
 impl Card {
@@ -1305,48 +1309,81 @@ impl Card {
 
     /// One frame in, from the ring the card fills. Returns the length and
     /// leaves the bytes in `out`.
+    ///
+    /// Two things here are the difference between a stream and a pile of
+    /// frames. Frames are taken in the order the card wrote them, so a frame in
+    /// descriptor seven is delivered before one in descriptor zero. And the tail
+    /// is moved past every descriptor that still holds a frame, because the tail
+    /// is the first descriptor the card may write to: pointing it back at the
+    /// descriptor just consumed hands the card the next queued frame as scratch
+    /// and destroys it.
+    ///
+    /// That is what happened to the third segment of a TLS flight. The card had
+    /// queued two frames while the client was chewing through the first one, and
+    /// the tail went back one descriptor instead of forward two. The record
+    /// arrived 1055 bytes short, the client waited, the peer retransmitted the
+    /// start of the flight, and the handshake failed with a tag computed over
+    /// the wrong bytes - a MAC failure with the key schedule entirely innocent.
     fn receive(&mut self, out: &mut [u8], passes: u64) -> Option<usize> {
         let mut waited = 0u64;
         while waited < passes {
-            for index in 0..DESCRIPTORS {
-                // SAFETY: the ring is the kernel's own frame.
-                let status = unsafe {
-                    core::ptr::read_volatile(
-                        crate::memory::direct(self.rx_ring).add(index * 16 + 12),
-                    )
-                };
-                if status & 1 == 0 {
-                    continue;
-                }
-                // SAFETY: as above; the length is the descriptor's second word.
-                let length = unsafe {
-                    core::ptr::read_volatile(
-                        crate::memory::direct(self.rx_ring).add(index * 16 + 8) as *const u16,
-                    )
-                } as usize;
-                let length = length.min(BUFFER).min(out.len());
-                crate::memory::flush_lines(self.rx_buffers[index], length);
-                // SAFETY: the buffer is a frame the kernel owns and the length
-                // was clamped to it and to the caller's slice.
-                unsafe {
-                    let source = crate::memory::direct(self.rx_buffers[index]);
-                    for offset in 0..length {
-                        out[offset] = core::ptr::read_volatile(source.add(offset));
-                    }
-                }
-                // Hand the descriptor back so the ring keeps working.
-                // SAFETY: the ring is the kernel's own frame.
-                unsafe {
-                    core::ptr::write_volatile(
-                        crate::memory::direct(self.rx_ring).add(index * 16 + 12),
-                        0,
-                    );
-                }
-                crate::memory::flush_lines(self.rx_ring, DESCRIPTORS * 16);
-                self.write(RDT, index as u32);
-                return Some(length);
+            let index = self.rx_next;
+            // SAFETY: the ring is the kernel's own frame.
+            let status = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(self.rx_ring).add(index * 16 + 12))
+            };
+            if status & 1 == 0 {
+                waited += 1;
+                continue;
             }
-            waited += 1;
+            // SAFETY: as above; the length is the descriptor's second word.
+            let length = unsafe {
+                core::ptr::read_volatile(
+                    crate::memory::direct(self.rx_ring).add(index * 16 + 8) as *const u16,
+                )
+            } as usize;
+            let length = length.min(BUFFER);
+            if length > out.len() {
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: a frame of ")
+                    .push_u64(length as u64)
+                    .push_str(" bytes does not fit a buffer of ")
+                    .push_u64(out.len() as u64)
+                    .push_str(", dropped whole\n");
+                line(said.as_str().as_bytes());
+            }
+            let take = length.min(out.len());
+            crate::memory::flush_lines(self.rx_buffers[index], take);
+            // SAFETY: the buffer is a frame the kernel owns and the length
+            // was clamped to it and to the caller's slice.
+            unsafe {
+                let source = crate::memory::direct(self.rx_buffers[index]);
+                for offset in 0..take {
+                    out[offset] = core::ptr::read_volatile(source.add(offset));
+                }
+            }
+            // Hand the descriptor back so the ring keeps working.
+            // SAFETY: the ring is the kernel's own frame.
+            unsafe {
+                core::ptr::write_volatile(
+                    crate::memory::direct(self.rx_ring).add(index * 16 + 12),
+                    0,
+                );
+            }
+            crate::memory::flush_lines(self.rx_ring, DESCRIPTORS * 16);
+            self.rx_next = (index + 1) % DESCRIPTORS;
+            // The tail is the last descriptor the card may write to, and it goes
+            // one behind the read cursor: everything from the card's head round
+            // to there is free, and everything from the cursor onward is a frame
+            // that has not been read yet. The ring is brought up with the tail on
+            // the last descriptor, which is the same rule with nothing read yet.
+            //
+            // A tail set to the first *free* descriptor instead was measured to
+            // stop the card dead: with the ring drained that leaves the head and
+            // the tail equal and no descriptor the card may write to, and the
+            // next boot could not open a connection at all.
+            self.write(RDT, ((self.rx_next + DESCRIPTORS - 1) % DESCRIPTORS) as u32);
+            return Some(take);
         }
         None
     }
@@ -1483,6 +1520,7 @@ pub fn start(bar: u64) {
         tx_next: 0,
         rx_ring,
         rx_buffers,
+        rx_next: 0,
     };
 
     // The receive descriptors point at their buffers; the frames came back
@@ -2041,19 +2079,76 @@ impl Network {
             if size == 0 {
                 continue;
             }
+            if segment.sequence != connection.acknowledgement {
+                // Bytes already read, or a segment from beyond a gap. Neither
+                // can go into the stream where they arrive: one is a repeat,
+                // the other would leave a hole. Acknowledging the last byte we
+                // do hold is the answer to both - it stops the peer resending
+                // what we have and asks for what is missing - and it is the
+                // reason a duplicated flight cannot poison the stream.
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: out of order, seq ")
+                    .push_u64(segment.sequence as u64)
+                    .push_str(" where the stream is at ")
+                    .push_u64(connection.acknowledgement as u64)
+                    .push_str(", acknowledged and dropped\n");
+                line(said.as_str().as_bytes());
+                self.acknowledge(connection);
+                continue;
+            }
             let take = size.min(out.len());
             out[..take].copy_from_slice(&frame[start..start + take]);
             connection.acknowledgement = segment.sequence.wrapping_add(size as u32);
             if size > take {
                 // The rest of the record is kept for the next read instead of
                 // being acknowledged and forgotten.
-                let rest = size - take;
-                connection.pending[..rest].copy_from_slice(&frame[start + take..start + size]);
+                let rest = (size - take).min(connection.pending.len());
+                connection.pending[..rest].copy_from_slice(&frame[start + take..start + take + rest]);
                 connection.pending_at = 0;
                 connection.pending_length = rest;
             }
+            // The peer is told what arrived before the program has finished
+            // reading it. A flight of three segments is not a flight a peer
+            // resends when the first one is acknowledged, and a record half read
+            // is a record a peer has no reason to complete: the client was
+            // waiting 1055 bytes that had arrived, been acknowledged by nobody,
+            // and been overwritten in the ring.
+            self.acknowledge(connection);
             return Some(take);
         }
+    }
+
+    /// A bare acknowledgement: our sequence where it is, the peer's where their
+    /// bytes have got to. A segment that carries data and nothing of ours is
+    /// answered with one of these, because TCP has no other way to say
+    /// "received".
+    fn acknowledge(&mut self, connection: &mut Connection) -> bool {
+        let mut frame = [0u8; BUFFER];
+        let mut segment = [0u8; 20];
+        let length = tcp_segment(
+            &mut segment,
+            connection.our_port,
+            connection.port,
+            connection.sequence,
+            connection.acknowledgement,
+            0x10,
+        );
+        let total = ipv4_tcp(
+            &mut frame,
+            self.mac,
+            self.gateway_mac,
+            self.our_ip,
+            connection.peer,
+            &segment[..length],
+        );
+        {
+            let mut said = abi::fmt::Buf::new();
+            said.push_str("net: ack up to ")
+                .push_u64(connection.acknowledgement as u64)
+                .push_str("\n");
+            line(said.as_str().as_bytes());
+        }
+        self.card.send(&frame[..total])
     }
 
     /// What the card's rings think they are doing. Four numbers, because the
@@ -2205,9 +2300,9 @@ impl Network {
             }
             // A reply that acknowledges our bytes and carries none of its own
             // leaves their sequence where it was, which is the case here: data
-            // from the peer is what `receive` handles.
-            connection.acknowledgement = reply.sequence;
-            // Whatever came with the acknowledgement is kept, not dropped.
+            // from the peer is what `receive` handles. Whatever it does carry is
+            // kept, and the acknowledgement moves past it as well - acknowledging
+            // only the segment's first byte is how the same bytes arrive twice.
             if let Some((start, size)) = payload_of(&frame, received) {
                 if size > 0 {
                     let room = connection.pending.len() - connection.pending_length;
@@ -2216,6 +2311,7 @@ impl Network {
                         .copy_from_slice(&frame[start..start + take]);
                     connection.pending_length += take;
                 }
+                connection.acknowledgement = reply.sequence.wrapping_add(size as u32);
             }
             if reply.acknowledgement == wanted {
                 connection.sequence = wanted;
