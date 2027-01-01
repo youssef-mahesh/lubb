@@ -479,6 +479,14 @@ at it for one build and pointing it back afterwards.
 - **A separate defect, not a mask one:** a horizontal seam across the photograph,
   visible in frames from before any mask code existed. Its own line, so it is not
   lost inside a mask report.
+- `position: fixed` **already works and needed no code**: litehtml has it in its table
+  and honours it. Proved by `fixed-probe.html`, which asks the question that is
+  measurable without scrolling - a fixed element inside a positioned ancestor - and
+  answers it in four samples: the fixed bar at (20,20) while its parent sits at
+  (200,300), the absolute child beside it at (220,320), the container's own grey at
+  (400,400), white outside both. What it does not say, because it cannot, is what
+  fixed will mean once the document scrolls: there is no scrolling, so everything
+  below the screen is not drawn (ghimd 880cc01).
 - The stylesheet's media queries were measured because the layout numbers depend on
   them: litehtml understands the range syntax `@media (width>=80rem)` as well as
   `(min-width:1280px)`, so `xl:` rules are in force (`media-probe.html`).
