@@ -420,23 +420,41 @@ at it for one build and pointing it back afterwards.
 
 ### Order of work
 
-1. **The CSS surface, generally**: border-radius on fills and borders, box-shadow,
-   transform, filter, position: fixed, clip-path, conic gradients, masks written in
-   classes rather than style attributes, and text inside a masked subtree. Each on a
-   neutral probe page, not on his page.
-2. **Input, before JavaScript.** The browser has no input path at all today:
+1. **The CSS surface that needs no offscreen layer**: border-radius on fills and
+   borders, box-shadow, position: fixed, clip-path, conic gradients, masks written in
+   classes rather than style attributes. Each on a neutral probe page, not on his
+   page. In litehtml's property table none of these exist except border-radius, so
+   each is a patch to the vendored engine built up one property at a time, each
+   proved before the next is added, so a regression bisects to a property. For every
+   property the patch notes say whether it is a table entry or a real port change,
+   and one sentence on what the browser still does not do with it: a property that is
+   parsed and then ignored is worse than one that is missing, because the page looks
+   nearly right.
+2. **The offscreen layer, and the three things queued behind it.** These are the
+   properties that cannot be drawn correctly by painting each primitive directly onto
+   the screen, and they are named together here so the layer is designed once against
+   three known customers instead of being rediscovered by each in turn:
+   - `opacity` - group compositing, not a per-primitive alpha: a parent at 0.5 with
+     two overlapping opaque children shows the overlap through itself, and
+     multiplying each primitive's alpha gives a different picture wherever children
+     overlap, which on an ordinary page is most of the time.
+   - `filter` - a blur is a convolution over a region, not spans.
+   - text inside a masked subtree - a mask applies to the subtree's rendered result,
+     and text is rendered by a different paint call than the images the fold covers.
+   Everything that does not need the layer goes first, which is why item 1 exists.
+3. **Input, before JavaScript.** The browser has no input path at all today:
    `on_mouse_event` is an empty stub and nothing reads a key. The platform has it -
    a program reads key events from the ring in the machine page exactly as the
    desktop does (`abi::machine::decode_key`) - so this is plumbing, not new
    capability. It comes before JavaScript because a script that cannot see a click or
    a keystroke is a script that runs once at load, which is not a browser.
-3. **JavaScript**, as a comparison with numbers before any code: QuickJS (MIT)
+4. **JavaScript**, as a comparison with numbers before any code: QuickJS (MIT)
    against Boa (MIT) and anything else permissively licensed and small enough -
    how it is called from Rust, what it needs from the platform (time, randomness,
    allocation), how much the image grows, how much of the language it passes, and
    whether a document and a DOM shim can be handed to it without a browser framework.
    A recommendation, not a choice made alone.
-4. **What makes it a browser and appears on no feature list**: form controls that
+5. **What makes it a browser and appears on no feature list**: form controls that
    accept typing, scrolling, following a link, going back.
 
 ### What is done and measured
