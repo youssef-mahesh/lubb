@@ -931,20 +931,39 @@ pub fn play(bar: u64, size: u64) {
         .push_str("\n");
     line(text.as_str().as_bytes());
 
-    // Let it play out: a quarter of a second is 250 milliseconds, and the
-    // controller's own position register is what says how far it got.
-    for _ in 0..40 {
-        let position = registers.read32(stream + 0x04);
-        if position >= (total * 4) as u32 {
-            break;
-        }
-        // Ten milliseconds of spinning on the time stamp counter: the clock
-        // rate is not known here and a fixed count is enough to let a quarter
-        // of a second of samples drain.
+    // Let it start, and report where the device says it got to.
+    //
+    // Three attempts at waiting for this stream to finish, all measured:
+    // forty polls of ten milliseconds reported 46008 of 48000 here and 4116 on
+    // the CI runner, where the recording left behind held the tone at full
+    // amplitude - the stream had not stalled, the wait had ended. Twenty thousand
+    // polls that stopped only when the position stopped moving reported 1772 of
+    // 48000 and a recording twenty-two seconds long. A one-second wait and twenty
+    // hundred-millisecond ones reported 22432. The reason is not this driver: the
+    // emulator advances this register on the host's clock, and a guest spinning
+    // in a tight loop starves the timer that moves it, so waiting harder moves it
+    // less. What the position is good for is proving the stream runs and the codec
+    // is consuming this buffer; what proves the tone is the recording.
+    let length = (total * 4) as u32;
+    let mut position_now = 0u32;
+    for _ in 0..4 {
         let start = crate::boot::rdtsc();
-        while crate::boot::rdtsc() - start < 30_000_000 {
+        while crate::boot::rdtsc() - start < 100_000_000 {
             core::hint::spin_loop();
         }
+        position_now = registers.read32(stream + 0x04);
+        if position_now >= length {
+            break;
+        }
+    }
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("hda: the stream moved ")
+            .push_u64(position_now as u64)
+            .push_str(" of ")
+            .push_u64(length as u64)
+            .push_str(" bytes while this driver watched, and the recording is the proof of the tone\n");
+        line(text.as_str().as_bytes());
     }
     let position = registers.read32(stream + 0x04);
     let status = registers.read8(stream + 0x03);
