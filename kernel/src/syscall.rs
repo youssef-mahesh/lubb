@@ -465,7 +465,18 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
                 // the network still had a closed connection on. The dumps side by
                 // side are what showed it - same source port, different sequence,
                 // and only one of the two was answered.
-                let opened = network.connect(peer, port as u16, 45000);
+                // A source port per connection. One port for every connection
+                // looked fine until a second one was opened in the same boot: the
+                // network still had the first one's closed connection on 45000 and
+                // dropped the new SYN, which is exactly what the boot chain's own
+                // fetch taught once already.
+                static mut NEXT_PORT: u16 = 45000;
+                let our_port = unsafe {
+                    let port = NEXT_PORT;
+                    NEXT_PORT = if NEXT_PORT >= 45999 { 45000 } else { NEXT_PORT + 1 };
+                    port
+                };
+                let opened = network.connect(peer, port as u16, our_port);
                 network.report_rings("after the handshake");
                 crate::drivers::net::announce(if opened.is_some() {
                     b"net: the handshake completed\n"
