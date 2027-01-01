@@ -45,12 +45,15 @@ for byte in open(sys.argv[1], "rb").read():
 print("==> program image %d (fnv-1a 64), %d bytes" % (hash, len(open(sys.argv[1], "rb").read())))
 HASHING
 
-# cargo fingerprints the embedded image by its timestamp, and a program rebuilt
-# inside the same second can look unchanged to it - which is how a frame came
-# back looking like a failed fix when it was a stale image. Dropping the crate's
-# fingerprints makes the kernel take the bytes on disk every time; a `touch` of
-# the source does not (and on some volumes leaves the file momentarily zeroed).
-cargo clean -p lubb-os
+# cargo decides what to rebuild by mtime, and `cargo clean -p lubb-os` cannot be
+# relied on here: it reports "Removed 0 files" (there is no .fingerprint or deps
+# directory under target/x86_64-unknown-none/release) while cargo still counts
+# the old object as current. The kernel then comes out of the previous build and
+# a boot tests code that is not in the tree - which is how a fix looked like a
+# failed fix, twice. The mechanism that is measured to work is the mtime itself,
+# so every source of the kernel and its crates is touched here and the build
+# takes what is on disk. The kernel builds in seconds.
+find kernel/src crates os/src -name '*.rs' -exec touch {} +
 
 echo "==> building the kernel"
 # LUBB_FEATURES carries an extra feature for the kernel, for a check that is not

@@ -124,7 +124,12 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
     kernel::memory::print_line("loader: run_image read the image and built the space ", space, "");
     kernel::memory::switch_to_root(space);
     let mut mapped = 0usize;
-    for segment in image.segments() {
+    for (index, segment) in image.segments().iter().enumerate() {
+        // What the loader believes it copied, so the host can check it against
+        // the file's own program headers: an image that does not start is either
+        // bytes that are not the file's, or code that is. This number is the
+        // first half of that question, printed before the program is entered.
+        let mut copied: u64 = 0xcbf2_9ce4_8422_2325;
         let pages = ((segment.memsz + elf::PAGE - 1) / elf::PAGE) as usize;
         for page in 0..pages {
         let frame = kernel::memory::user_frame().expect("a frame for the program");
@@ -133,6 +138,9 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
         if within > 0 {
             let from = segment.offset as usize + start;
             kernel::memory::fill_frame(frame, &bytes[from..from + within]);
+            for byte in &bytes[from..from + within] {
+                copied = (copied ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
         }
         let virt = segment.vaddr as usize + start;
         if let Err(error) =
@@ -143,6 +151,10 @@ fn run_image(bytes: &[u8], boot_millis: u64) {
         }
         mapped += 1;
         }
+        kernel::memory::print_line("loader: segment ", index, "");
+        kernel::memory::print_line("loader: segment vaddr ", segment.vaddr as usize, "");
+        kernel::memory::print_line("loader: segment filesz ", segment.filesz as usize, "");
+        kernel::memory::print_line("loader: segment fnv ", copied as usize, "");
     }
     kernel::memory::print_line("loader: run_image mapped the segments, pages ", mapped, "");
     kernel::memory::print_line("loader: segments mapped, pages ", mapped, "");
