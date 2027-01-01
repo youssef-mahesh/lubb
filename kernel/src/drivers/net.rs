@@ -1947,6 +1947,13 @@ pub struct Connection {
     pub our_port: u16,
     sequence: u32,
     acknowledgement: u32,
+    /// Bytes that arrived while the connection was waiting for something else.
+    /// A send waits for its acknowledgement, and the peer's first data segment
+    /// often carries that acknowledgement: throwing the data away there is how
+    /// a TLS handshake stalls with the ServerHello already on the wire.
+    pending: [u8; 2048],
+    pending_at: usize,
+    pending_length: usize,
 }
 
 impl Network {
@@ -1960,6 +1967,22 @@ impl Network {
     /// yet" and is not an error: a program polls, because blocking here would
     /// stop the frame loop the desktop is drawn from.
     pub fn receive(&mut self, connection: &mut Connection, out: &mut [u8]) -> Option<usize> {
+        // What is already in hand comes first: a segment that arrived with an
+        // acknowledgement was kept, and a caller asking for five bytes of a
+        // record header must get them from there.
+        if connection.pending_at < connection.pending_length {
+            let available = connection.pending_length - connection.pending_at;
+            let take = available.min(out.len());
+            out[..take].copy_from_slice(
+                &connection.pending[connection.pending_at..connection.pending_at + take],
+            );
+            connection.pending_at += take;
+            if connection.pending_at == connection.pending_length {
+                connection.pending_at = 0;
+                connection.pending_length = 0;
+            }
+            return Some(take);
+        }
         let mut frame = [0u8; BUFFER];
         // A bounded wait, not a spin: a program that polls in a tight loop
         // burns its retries before the reply has crossed the wire, which is what
@@ -2021,6 +2044,14 @@ impl Network {
             let take = size.min(out.len());
             out[..take].copy_from_slice(&frame[start..start + take]);
             connection.acknowledgement = segment.sequence.wrapping_add(size as u32);
+            if size > take {
+                // The rest of the record is kept for the next read instead of
+                // being acknowledged and forgotten.
+                let rest = size - take;
+                connection.pending[..rest].copy_from_slice(&frame[start + take..start + size]);
+                connection.pending_at = 0;
+                connection.pending_length = rest;
+            }
             return Some(take);
         }
     }
@@ -2110,6 +2141,9 @@ impl Network {
             our_port,
             sequence: our,
             acknowledgement: their,
+            pending: [0u8; 2048],
+            pending_at: 0,
+            pending_length: 0,
         })
     }
 
@@ -2140,6 +2174,23 @@ impl Network {
             connection.peer,
             &segment[..length],
         );
+        {
+            let mut said = abi::fmt::Buf::new();
+            said.push_str("net: sending ")
+                .push_u64(payload.len() as u64)
+                .push_str(" bytes on ")
+                .push_u64(connection.our_port as u64)
+                .push_str(" -> ")
+                .push_u64(connection.port as u64)
+                .push_str(" seq ")
+                .push_u64(connection.sequence as u64)
+                .push_str(", first bytes ");
+            for index in 0..payload.len().min(12) {
+                said.push_hex(payload[index] as u64).push_str(" ");
+            }
+            said.push_str("\n");
+            line(said.as_str().as_bytes());
+        }
         if !self.card.send(&frame[..total]) {
             return None;
         }
@@ -2156,6 +2207,16 @@ impl Network {
             // leaves their sequence where it was, which is the case here: data
             // from the peer is what `receive` handles.
             connection.acknowledgement = reply.sequence;
+            // Whatever came with the acknowledgement is kept, not dropped.
+            if let Some((start, size)) = payload_of(&frame, received) {
+                if size > 0 {
+                    let room = connection.pending.len() - connection.pending_length;
+                    let take = size.min(room);
+                    connection.pending[connection.pending_length..connection.pending_length + take]
+                        .copy_from_slice(&frame[start..start + take]);
+                    connection.pending_length += take;
+                }
+            }
             if reply.acknowledgement == wanted {
                 connection.sequence = wanted;
                 return Some(payload.len());
