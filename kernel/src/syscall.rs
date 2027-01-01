@@ -56,6 +56,14 @@ pub const WINDOW_ATTACH: u64 = 41;
 pub const WINDOW_PRESENT: u64 = 42;
 pub const WINDOW_INFO: u64 = 43;
 pub const WINDOW_COUNT: u64 = 44;
+/// The network, as a program sees it: a name and a port become a connection
+/// handle, and the handle carries what may be done with it. A program never
+/// sees an address, a card, or another program's connection - the same shape the
+/// file and window calls already have, for the same reason.
+pub const NET_CONNECT: u64 = 50;
+pub const NET_SEND: u64 = 51;
+pub const NET_RECV: u64 = 52;
+pub const NET_CLOSE: u64 = 53;
 
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
@@ -399,6 +407,10 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         WINDOW_PRESENT => window_present(a as u32),
         WINDOW_INFO => window_info(a as u32, b as usize),
         WINDOW_COUNT => crate::windows::count() as i64,
+        NET_CONNECT => net_connect(a as usize, b as usize, c as u32),
+        NET_SEND => net_send(a as i64, b as usize, c as usize),
+        NET_RECV => net_recv(a as i64, b as usize, c as usize),
+        NET_CLOSE => net_close(a as i64),
         EXIT => exit(a as i32),
         YIELD => yield_now(),
         IPC_CALL => ipc_call(a as u32, b),
@@ -407,6 +419,122 @@ pub extern "C" fn syscall_dispatch(number: u64, a: u64, b: u64, c: u64, d: u64, 
         _ => ENOSYS,
     };
     result as u64
+}
+
+/// Ask for a connection by name and port, and get a handle to it.
+///
+/// The name is resolved here because the resolver and the routing table are
+/// here; the program asks for a name, which is what it knows. A connection that
+/// does not open is EAGAIN rather than a handle that looks open: the difference
+/// between "nothing yet" and "here is something" is the whole value of a handle.
+fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
+    let name = match user_range(name_pointer, name_length) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    if port == 0 || port > 65535 {
+        return EINVAL;
+    }
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let opened = crate::drivers::net::with_network(|network| {
+        let mut said = abi::fmt::Buf::new();
+        said.push_str("net: a program asked for ")
+            .push_str(core::str::from_utf8(name).unwrap_or("?"))
+            .push_str(" on port ")
+            .push_u64(port as u64)
+            .push_str("\n");
+        crate::drivers::net::announce(said.as_str().as_bytes());
+        match network.resolve(name) {
+            Some(peer) => {
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: that name is ")
+                    .push_u64(peer[0] as u64)
+                    .push_str(".")
+                    .push_u64(peer[1] as u64)
+                    .push_str(".")
+                    .push_u64(peer[2] as u64)
+                    .push_str(".")
+                    .push_u64(peer[3] as u64)
+                    .push_str(", opening\n");
+                crate::drivers::net::announce(said.as_str().as_bytes());
+                let opened = network.connect(peer, port as u16, 40001);
+                crate::drivers::net::announce(if opened.is_some() {
+                    b"net: the handshake completed\n"
+                } else {
+                    b"net: the handshake did not complete\n"
+                });
+                opened
+            }
+            None => {
+                crate::drivers::net::announce(b"net: that name did not resolve\n");
+                None
+            }
+        }
+    });
+    match opened {
+        Some(Some(connection)) => {
+            // A connection is sendable and receivable and handable on, and
+            // nothing else: no right to close another program's connection, no
+            // right to reach the card.
+            let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
+            match system.ipc.install_connection_in(process(), connection, rights) {
+                Ok(handle) => handle as i64,
+                Err(err) => error_code(err),
+            }
+        }
+        _ => EAGAIN,
+    }
+}
+
+fn net_send(handle: i64, pointer: usize, length: usize) -> i64 {
+    let bytes = match user_range(pointer, length) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let process = process();
+    let connection = match system.ipc.connection_mut_in(process, handle as u32, Rights::WRITE) {
+        Ok(connection) => connection,
+        Err(err) => return error_code(err),
+    };
+    match crate::drivers::net::with_network(|network| network.send(connection, bytes)) {
+        Some(Some(written)) => written as i64,
+        _ => EAGAIN,
+    }
+}
+
+fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
+    let bytes = match user_range(pointer, length) {
+        Some(bytes) => bytes,
+        None => return EINVAL,
+    };
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let process = process();
+    let connection = match system.ipc.connection_mut_in(process, handle as u32, Rights::READ) {
+        Ok(connection) => connection,
+        Err(err) => return error_code(err),
+    };
+    match crate::drivers::net::with_network(|network| network.receive(connection, bytes)) {
+        Some(Some(read)) => read as i64,
+        _ => EAGAIN,
+    }
+}
+
+fn net_close(handle: i64) -> i64 {
+    use abi::ipc::Endpoints;
+    match system() {
+        Some(system) => match system.close(handle as u32) {
+            Ok(()) => 0,
+            Err(err) => error_code(err),
+        },
+        None => EBADF,
+    }
 }
 
 /// The IPC calls, on the primitive the kernel already has.

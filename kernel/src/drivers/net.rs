@@ -561,20 +561,40 @@ fn tcp_send_payload(
 /// Sources: RFC 1035 sections 4.1 (the message format), 4.1.4 (the question)
 /// and 3.1 (the resource record), and RFC 3596 for the same layout with 28 as
 /// the address type.
-fn dns_query(card: &mut Card, mac: [u8; 6], gateway_mac: [u8; 6], our_ip: [u8; 4]) -> Option<[u8; 4]> {
+fn dns_query(
+    card: &mut Card,
+    mac: [u8; 6],
+    gateway_mac: [u8; 6],
+    our_ip: [u8; 4],
+    name: &[u8],
+) -> Option<[u8; 4]> {
     const ID: u16 = 0x4c42;
-    let mut query = [0u8; 40];
+    let mut query = [0u8; 260];
     put_u16(&mut query, 0, ID);
     // Recursion desired: slirp's name server does the walking, which is what
     // makes this a question rather than a resolver.
     put_u16(&mut query, 2, 0x0100);
     put_u16(&mut query, 4, 1);
     let mut at = 12usize;
-    for label in [b"example".as_slice(), b"com".as_slice()] {
-        query[at] = label.len() as u8;
-        at += 1;
-        query[at..at + label.len()].copy_from_slice(label);
-        at += label.len();
+    // The name is what the caller asked for, split into labels at the dots. A
+    // name longer than the buffer is refused rather than truncated: a truncated
+    // name is a question about a different machine.
+    if name.len() > 200 {
+        return None;
+    }
+    let mut label_start = 0usize;
+    for index in 0..=name.len() {
+        if index == name.len() || name[index] == b'.' {
+            let label = &name[label_start..index];
+            if label.is_empty() || label.len() > 63 {
+                return None;
+            }
+            query[at] = label.len() as u8;
+            at += 1;
+            query[at..at + label.len()].copy_from_slice(label);
+            at += label.len();
+            label_start = index + 1;
+        }
     }
     query[at] = 0;
     at += 1;
@@ -1821,7 +1841,7 @@ pub fn start(bar: u64) {
                                 // network that will complete a handshake.
                                 tcp_exchange(&mut card, mac, gateway_mac, address, DNS_IP, 53);
                                 let asked = crate::boot::rdtsc();
-                                if let Some(server) = dns_query(&mut card, mac, gateway_mac, address) {
+                                if let Some(server) = dns_query(&mut card, mac, gateway_mac, address, b"example.com") {
                                     let mut text = abi::fmt::Buf::new();
                                     text.push_str("net: dns answered in ")
                                         .push_u64(milliseconds(crate::boot::rdtsc() - asked))
@@ -1884,6 +1904,13 @@ pub struct Network {
 /// Written once, at the end of the boot chain, before any program runs.
 static mut NETWORK: Option<Network> = None;
 
+/// Say a line from outside this module, on the same serial channel and with the
+/// same framing as everything else here. The syscall layer is where a program's
+/// request arrives, and a refusal there has to be readable here.
+pub fn announce(text: &[u8]) {
+    line(text);
+}
+
 fn hold(network: Network) {
     // SAFETY: this runs once on the boot path, on one core, before ring 3
     // starts, and nothing else writes it.
@@ -1914,6 +1941,51 @@ pub struct Connection {
 }
 
 impl Network {
+    /// The address a name resolves to, through the same question the boot chain
+    /// asks. A name that does not resolve is `None`, which is an answer.
+    pub fn resolve(&mut self, name: &[u8]) -> Option<[u8; 4]> {
+        dns_query(&mut self.card, self.mac, self.gateway_mac, self.our_ip, name)
+    }
+
+    /// Read what the peer has sent, if anything is waiting. `None` is "nothing
+    /// yet" and is not an error: a program polls, because blocking here would
+    /// stop the frame loop the desktop is drawn from.
+    pub fn receive(&mut self, connection: &mut Connection, out: &mut [u8]) -> Option<usize> {
+        let mut frame = [0u8; BUFFER];
+        // A bounded wait, not a spin: a program that polls in a tight loop
+        // burns its retries before the reply has crossed the wire, which is what
+        // the first ring-3 fetch did - two thousand reads, no bytes, five
+        // milliseconds. Twenty milliseconds is long enough for a local network
+        // and short enough that a frame loop still paints.
+        let started = crate::boot::rdtsc();
+        let budget = 20 * TICKS_PER_MILLISECOND;
+        loop {
+            if crate::boot::rdtsc() - started > budget {
+                return None;
+            }
+            let received = match self.card.receive(&mut frame, 4_000_000) {
+                Some(received) => received,
+                None => continue,
+            };
+            let Some(segment) = segment_of(&frame, received) else {
+                continue;
+            };
+            if segment.source_port != connection.port || segment.target_port != connection.our_port {
+                continue;
+            }
+            let Some((start, size)) = payload_of(&frame, received) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            let take = size.min(out.len());
+            out[..take].copy_from_slice(&frame[start..start + take]);
+            connection.acknowledgement = segment.sequence.wrapping_add(size as u32);
+            return Some(take);
+        }
+    }
+
     /// Open a connection: SYN, the peer's SYN/ACK, and our acknowledgement of
     /// it. Everything the handshake needs is checked, and a handshake that does
     /// not complete is a refusal rather than a connection that looks open.
@@ -1921,20 +1993,49 @@ impl Network {
         let mut frame = [0u8; BUFFER];
         let mut segment = [0u8; 20];
         let sequence: u32 = 1000;
-        let syn = tcp_send_wait(
-            &mut self.card,
-            self.mac,
-            self.gateway_mac,
-            self.our_ip,
-            peer,
-            port,
-            our_port,
-            sequence,
-            0,
-            0x02,
-            &mut frame,
-            &mut segment,
-        )?;
+        // Three attempts, because the first SYN of a boot can be lost: the card
+        // has just finished the boot chain's own exchange and the first frame a
+        // program sends is sometimes the one that goes missing. One lost
+        // handshake is not a refusal, and a program that cannot tell the two
+        // apart will retry in the wrong place.
+        let mut answered = None;
+        for _ in 0..3 {
+            answered = tcp_send_wait(
+                &mut self.card,
+                self.mac,
+                self.gateway_mac,
+                self.our_ip,
+                peer,
+                port,
+                our_port,
+                sequence,
+                0,
+                0x02,
+                &mut frame,
+                &mut segment,
+            );
+            if answered.is_some() {
+                break;
+            }
+        }
+        let syn = match answered {
+            Some(syn) => syn,
+            None => {
+                line(b"net: no answer to the syn from a program's connection\n");
+                return None;
+            }
+        };
+        let mut said = abi::fmt::Buf::new();
+        said.push_str("net: syn/ack flags ")
+            .push_hex(syn.flags as u64)
+            .push_str(", sequence ")
+            .push_u64(syn.sequence as u64)
+            .push_str(", acknowledgement ")
+            .push_u64(syn.acknowledgement as u64)
+            .push_str(", wanted ")
+            .push_u64(sequence.wrapping_add(1) as u64)
+            .push_str("\n");
+        line(said.as_str().as_bytes());
         if syn.flags & 0x12 != 0x12 || syn.acknowledgement != sequence + 1 {
             return None;
         }

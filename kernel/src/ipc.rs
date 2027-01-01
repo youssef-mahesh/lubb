@@ -66,6 +66,11 @@ enum Object {
     /// a descriptor means everywhere else. What a holder may do with it is the
     /// rights on the handle, not a flag in here.
     File { file: File, owner: u32 },
+    /// An open connection. Its sequence numbers live here, so two handles to one
+    /// connection share one stream - the same reason a file's position lives in
+    /// the object. What a holder may do with it is the rights on the handle:
+    /// READ is receive and WRITE is send, and nothing else is a connection.
+    Connection { connection: crate::drivers::net::Connection, owner: u32 },
 }
 
 impl Object {
@@ -79,6 +84,7 @@ impl Object {
             Object::Memory { owner, .. } => *owner,
             Object::File { owner, .. } => *owner,
             Object::Window { owner, .. } => *owner,
+            Object::Connection { owner, .. } => *owner,
         }
     }
 }
@@ -281,6 +287,44 @@ impl Ipc {
         }
         let owner = self.uid_at(process).unwrap_or(0);
         self.install_in(process, Object::File { file, owner }, rights)
+    }
+
+    /// Give a process a handle to a connection. The rights are the authority:
+    /// a handle with READ may receive, one with WRITE may send, and a handle
+    /// with neither is a connection a program can hold but not use.
+    pub fn install_connection_in(
+        &mut self,
+        process: usize,
+        connection: crate::drivers::net::Connection,
+        rights: Rights,
+    ) -> Result<Handle, IpcError> {
+        if self.process_at(process).is_none() {
+            crate::memory::print_line("ipc: no process to install in ", process, "");
+            return Err(IpcError::BadHandle);
+        }
+        let owner = self.uid_at(process).unwrap_or(0);
+        self.install_in(process, Object::Connection { connection, owner }, rights)
+    }
+
+    /// The connection a handle names, if it names one and carries the rights
+    /// asked for. The refusal is the same shape as the file one, and it says
+    /// which of the two it was: a missing handle is not a handle of the wrong
+    /// kind, and a program's bug is not a program's guess.
+    pub fn connection_mut_in(
+        &mut self,
+        process: usize,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<&mut crate::drivers::net::Connection, IpcError> {
+        let (index, held_rights) = self.resolve_in(process, handle)?;
+        if !held_rights.contains(rights) {
+            return Err(IpcError::NotPermitted);
+        }
+        let held = self.objects[index].as_mut().ok_or(IpcError::BadHandle)?;
+        match held.object {
+            Object::Connection { ref mut connection, .. } => Ok(connection),
+            _ => Err(IpcError::WrongType),
+        }
     }
 
     /// The file a handle names, if it names one and the handle carries every
