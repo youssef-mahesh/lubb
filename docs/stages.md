@@ -397,7 +397,55 @@ frame is written from the boot that produced the PNGs, not from a boot here.
 
 ## 7. The browser, as a port of NetSurf
 
-**Not started.**
+**Started: it renders the page, and this is the first measured list of what is
+missing.** The doc said "Not started" while the program already parsed, laid out and
+painted the page and verified its certificate, which is the sort of sentence that
+makes a later reader stop looking.
+
+What is there, from the frame and the log of a boot with it as the program:
+
+- Lexbor parses the page (vendored, built freestanding, BSD-2-Clause) and the tree
+  is walked;
+- the page's layout, type, colours, images and buttons are painted: the 1024x768
+  frame shows the black column, the large name, the description, both buttons, the
+  photograph, the nav row, and the trust line under it;
+- TLS 1.3 is verified against the bundled Mozilla anchors, and the line on the
+  screen is that handshake's own result.
+
+What the browser is made of, so the gaps can be split by who owns them: Lexbor for
+HTML, a 4,401-line port in `prog/browser/port` for the rest, and a paint interface of
+three calls - `ghimd_paint_rect`, `ghimd_paint_image`, `ghimd_paint_text`. There is
+no JavaScript engine and no CSS engine in the tree; whatever the page's CSS does,
+the port does.
+
+The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
+
+| the page uses | times | where the gap is |
+| --- | --- | --- |
+| `<script>` | 3 | **engine**: no JavaScript engine exists here |
+| `transition` | 130 | **engine**: needs a frame clock and interpolated properties |
+| `transform` | 82 | **port**: the paint interface has no transform |
+| `flex` | 71 | **port**: laid out by the port's own code, not a CSS engine |
+| `grid` | 25 | **port**: same |
+| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**: gradients are the port's to rasterise |
+| `filter` | 20 | **port**: no filter stage |
+| `webp` | 22 | **port**: the images decode, from the frame |
+| `animation` | 11 | **engine**: same clock as `transition` |
+| `border-radius` | 9 | **port** |
+| `box-shadow` | 10 | **port** |
+| `position: fixed` | 4 | **port** |
+| `backdrop-filter` | 2 | **engine**: needs what is behind the element |
+| `clip-path` | 1 | **port** |
+
+The split matters because they are different amounts of work: a port gap is code in
+this tree with a frame to check it against, and an engine gap is a component the
+tree does not have - a JavaScript engine is not a weekend, and a filter stage that
+can read the pixels behind an element is a compositor change.
+
+The order: the port gaps first, one at a time, each with a frame looked at, because
+they are what the page's appearance is made of; the engine gaps after, and the
+JavaScript one named to Youssef as its own decision when it comes up, since it is
+the largest single piece left in the whole project.
 
 ## The order, and the rule
 
