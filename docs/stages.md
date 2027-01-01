@@ -429,6 +429,30 @@ and linear and radial gradients are drawn as runs of one colour per row, proved 
 a boot of `prog/browser/page/gradient-probe.html` whose sampled pixels are within
 1-2 of 255 of the value the CSS implies (ghimd b6a8556).
 
+**Masks are folded, where the port can see them.** `mask-image` written in a style
+attribute is read by the port and multiplied into the alpha of every image inside
+the masked element (ghimd 9ea1b6c). That is exact, not an approximation: a mask is a
+function of position and each image in the subtree is painted separately. It is what
+draws the hero: the page's three stacked photographs - a blurred copy of the
+background, a sharp copy, and the portrait, all in the same box - fade into the page
+on the left, the right and the bottom. Measured against the same page with no mask
+code: at y=300 the left edge runs 0.24, 0.29, 0.31, 0.39, 0.55, 0.72, 0.83, 0.90,
+0.96, 0.99 and the right edge 0.90, 0.70, 0.38, 0.15, 0.14, the space background
+behind is untouched, and the bottom fade matches the stylesheet's own stops (opaque
+until 150 px from the bottom, transparent 34 px from it).
+
+Two gaps remain, both written down rather than guessed at: a masked element that
+holds **text** needs an offscreen layer, and a `mask-image` written in the
+stylesheet rather than in a style attribute is not read at all - **10 of the page's
+19 declarations are in classes**, including `.hero-dissolve` and `.hero-copy-scrim`.
+
+**The stylesheet's media queries were measured too, because the earlier numbers
+depend on them.** Its breakpoints are written in the range syntax,
+`@media (width>=80rem)`, not `(min-width:1280px)`. litehtml understands both: one
+boot of `prog/browser/page/media-probe.html` left three boxes red, green and blue,
+so the `xl:` rules are in force and the layout measured at 1280 is the variant the
+page intends.
+
 **The first gradient measurement changed the plan, and this is why the count below
 is not the work.** The page has 19 `mask-image` declarations and **no**
 `background-image` gradient at all: its gradients are masks over photographs, not
@@ -446,7 +470,7 @@ The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
 | `transform` | 82 | **port**: the paint interface has no transform |
 | `flex` | 71 | **litehtml**: its CSS subset decides, not this tree |
 | `grid` | 25 | **litehtml**: same |
-| `mask-image` | 19 | **litehtml**: no mask support in the library, so these are the gradients the page actually has |
+| `mask-image` | 19 | **port + litehtml**: 9 in style attributes fold into the images (ghimd 9ea1b6c); 10 in classes are not read, and a masked element holding text needs an offscreen layer |
 | `linear-gradient` / `radial-gradient` | 23 / 10 | **port**: drawn (ghimd b6a8556), but they are the mask values, so nothing calls them yet |
 | `filter` | 20 | **port**: no filter stage |
 | `webp` | 22 | **port**: the images decode, from the frame |
