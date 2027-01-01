@@ -1953,7 +1953,14 @@ fn bulk(disk: &mut UsbDisk, inward: bool, buffer: usize, length: usize) -> bool 
             line(text.as_str().as_bytes());
             return false;
         }
-        if let Some((status, control)) = next_event() {
+        // The stash first, for the same reason `Rings::pop_event` takes it
+        // first: the keyboard's poll reads the one event ring too, and anything
+        // it takes and does not own goes back in this queue. Reading the ring
+        // directly here loses a bulk completion to the poll - which is exactly
+        // the failure the keyboard job found on the runner: the stick worked for
+        // a while, then a transfer waited 501 ms and saw no events at all, while
+        // the keyboard was being serviced.
+        if let Some((status, control)) = take_pending().or_else(next_event) {
             seen += 1;
             seen_type = (control >> 10) & 0x3f;
             seen_code = (status >> 24) & 0xff;
