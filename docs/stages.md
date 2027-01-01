@@ -319,7 +319,7 @@ written down here, and the type being soft at the small ones is on purpose:
 | screen | scale | composition | bands |
 | --- | --- | --- | --- |
 | 800x600 | 0.625 | 800x500 | 50 top and bottom |
-| 960x540 | 0.675 | 864x540 | 48 left and right |
+| 960x540 | 0.675 | 864x540 | 48 left and right (arithmetic, not a boot: the firmware has no 960x540 mode and fell back to 1280x800 when asked) |
 | 1024x768 | 0.800 | 1024x640 | 64 top and bottom |
 | 1280x800 | 1.000 | 1280x800 | none |
 | 1920x1080 | 1.000 | 1280x800, centred at 320,140 | the margin is painted |
