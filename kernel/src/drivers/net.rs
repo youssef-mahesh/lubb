@@ -1835,6 +1835,16 @@ pub fn start(bar: u64) {
                                         .push_str(" ms\n");
                                     line(text.as_str().as_bytes());
                                 }
+                                // The card does not disappear when this chain
+                                // ends. It is held here so a program can hold a
+                                // connection later, and the boot chain becomes
+                                // the first client instead of the only one.
+                                hold(Network {
+                                    card,
+                                    mac,
+                                    gateway_mac,
+                                    our_ip: address,
+                                });
                                 return;
                             }
                             if kind == 6 {
@@ -1855,6 +1865,145 @@ fn get_u32(source: &[u8], offset: usize) -> u32 {
         | ((source[offset + 1] as u32) << 16)
         | ((source[offset + 2] as u32) << 8)
         | source[offset + 3] as u32
+}
+
+/// The network after boot: the card, the addresses it was given, and - in the
+/// next step - the connections a program holds.
+///
+/// It exists because the boot chain used to end with `return` and take the card
+/// with it, which made the network a thing that happened once rather than a
+/// thing a program can use. Keeping it is the first half of that change; the
+/// syscalls are the second, and docs/sockets.md says what shape they take.
+pub struct Network {
+    card: Card,
+    mac: [u8; 6],
+    gateway_mac: [u8; 6],
+    our_ip: [u8; 4],
+}
+
+/// Written once, at the end of the boot chain, before any program runs.
+static mut NETWORK: Option<Network> = None;
+
+fn hold(network: Network) {
+    // SAFETY: this runs once on the boot path, on one core, before ring 3
+    // starts, and nothing else writes it.
+    unsafe {
+        NETWORK = Some(network);
+    }
+    line(b"net: the card is held after boot, so a program can hold a connection\n");
+}
+
+/// The network, for a caller that needs it. `None` before the chain has run and
+/// on a machine with no card, which is the honest answer in both cases.
+pub fn with_network<R>(body: impl FnOnce(&mut Network) -> R) -> Option<R> {
+    // SAFETY: written once before ring 3 and read only from the syscall path,
+    // on one core. A second writer would be a second boot.
+    unsafe { NETWORK.as_mut().map(body) }
+}
+
+/// A connection a program holds: the peer, the ports, and where the two
+/// sequence numbers have got to. The handshake is the one the boot chain
+/// already performs; what is new is that the result is an object rather than a
+/// run of prints.
+pub struct Connection {
+    pub peer: [u8; 4],
+    pub port: u16,
+    pub our_port: u16,
+    sequence: u32,
+    acknowledgement: u32,
+}
+
+impl Network {
+    /// Open a connection: SYN, the peer's SYN/ACK, and our acknowledgement of
+    /// it. Everything the handshake needs is checked, and a handshake that does
+    /// not complete is a refusal rather than a connection that looks open.
+    pub fn connect(&mut self, peer: [u8; 4], port: u16, our_port: u16) -> Option<Connection> {
+        let mut frame = [0u8; BUFFER];
+        let mut segment = [0u8; 20];
+        let sequence: u32 = 1000;
+        let syn = tcp_send_wait(
+            &mut self.card,
+            self.mac,
+            self.gateway_mac,
+            self.our_ip,
+            peer,
+            port,
+            our_port,
+            sequence,
+            0,
+            0x02,
+            &mut frame,
+            &mut segment,
+        )?;
+        if syn.flags & 0x12 != 0x12 || syn.acknowledgement != sequence + 1 {
+            return None;
+        }
+        let our = sequence + 1;
+        let their = syn.sequence + 1;
+        let length = tcp_segment(&mut segment, our_port, port, our, their, 0x10);
+        let total = ipv4_tcp(&mut frame, self.mac, self.gateway_mac, self.our_ip, peer, &segment[..length]);
+        if !self.card.send(&frame[..total]) {
+            return None;
+        }
+        Some(Connection {
+            peer,
+            port,
+            our_port,
+            sequence: our,
+            acknowledgement: their,
+        })
+    }
+
+    /// Write bytes to the peer and wait for the acknowledgement that says they
+    /// arrived. The acknowledgement number is the proof, as it is in the boot
+    /// chain: TCP acknowledges bytes, so an acknowledgement of our sequence plus
+    /// the length says the peer took all of them.
+    pub fn send(&mut self, connection: &mut Connection, payload: &[u8]) -> Option<usize> {
+        if payload.is_empty() || payload.len() > 1024 {
+            return None;
+        }
+        let mut frame = [0u8; BUFFER];
+        let mut segment = [0u8; 1200];
+        let length = tcp_segment_with(
+            &mut segment,
+            connection.our_port,
+            connection.port,
+            connection.sequence,
+            connection.acknowledgement,
+            0x18,
+            payload,
+        );
+        let total = ipv4_tcp(
+            &mut frame,
+            self.mac,
+            self.gateway_mac,
+            self.our_ip,
+            connection.peer,
+            &segment[..length],
+        );
+        if !self.card.send(&frame[..total]) {
+            return None;
+        }
+        let wanted = connection.sequence.wrapping_add(payload.len() as u32);
+        for _ in 0..8 {
+            let received = self.card.receive(&mut frame, 4_000_000)?;
+            let Some(reply) = segment_of(&frame, received) else {
+                continue;
+            };
+            if reply.source_port != connection.port || reply.target_port != connection.our_port {
+                continue;
+            }
+            // A reply that acknowledges our bytes and carries none of its own
+            // leaves their sequence where it was, which is the case here: data
+            // from the peer is what `receive` handles.
+            connection.acknowledgement = reply.sequence;
+            if reply.acknowledgement == wanted {
+                connection.sequence = wanted;
+                return Some(payload.len());
+            }
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
