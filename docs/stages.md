@@ -420,12 +420,22 @@ plus a webp decoder. There is no JavaScript engine. Layout is litehtml's, so a
 missing flex or grid property is a question about that library's CSS subset, not
 about code in this tree.
 
-The port's own header lists what it does thinly, and two of its three lines are
-still true: borders are four solid edges, and `draw_linear_gradient` paints the
-first stop's colour because there is no gradient renderer. The third is stale - it
-says "this browser has no image decoder", and there is one (`ghimd_decode_webp`),
-which is why the frame shows the photograph. A comment that lists gaps has to be
-kept as honestly as the code, or the next reader trusts a gap that is closed.
+The port's own header listed what it does thinly and was wrong in two of its three
+lines: there is an image decoder (`ghimd_decode_webp`, which is why the frame shows
+the photograph), and the gradient functions drew nothing at all rather than the
+first stop. A comment that lists gaps has to be kept as honestly as the code, or the
+next reader trusts a gap that is closed. Both are fixed: the decoder line is gone,
+and linear and radial gradients are drawn as runs of one colour per row, proved by
+a boot of `prog/browser/page/gradient-probe.html` whose sampled pixels are within
+1-2 of 255 of the value the CSS implies (ghimd b6a8556).
+
+**The first gradient measurement changed the plan, and this is why the count below
+is not the work.** The page has 19 `mask-image` declarations and **no**
+`background-image` gradient at all: its gradients are masks over photographs, not
+backgrounds, and litehtml has no mask support in any file. So the renderer just
+written is a prerequisite that nothing on this page calls yet, and the real gap is
+masking - a library gap, not a port one. The 23 `linear-gradient` and 10
+`radial-gradient` occurrences are the mask values, not background paints.
 
 The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
 
@@ -436,7 +446,8 @@ The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
 | `transform` | 82 | **port**: the paint interface has no transform |
 | `flex` | 71 | **litehtml**: its CSS subset decides, not this tree |
 | `grid` | 25 | **litehtml**: same |
-| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**, and written down in the port: the first stop fills the box |
+| `mask-image` | 19 | **litehtml**: no mask support in the library, so these are the gradients the page actually has |
+| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**: drawn (ghimd b6a8556), but they are the mask values, so nothing calls them yet |
 | `filter` | 20 | **port**: no filter stage |
 | `webp` | 22 | **port**: the images decode, from the frame |
 | `animation` | 11 | **engine**: same clock as `transition` |
