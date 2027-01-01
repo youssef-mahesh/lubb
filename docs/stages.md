@@ -412,11 +412,20 @@ What is there, from the frame and the log of a boot with it as the program:
 - TLS 1.3 is verified against the bundled Mozilla anchors, and the line on the
   screen is that handshake's own result.
 
-What the browser is made of, so the gaps can be split by who owns them: Lexbor for
-HTML, a 4,401-line port in `prog/browser/port` for the rest, and a paint interface of
-three calls - `ghimd_paint_rect`, `ghimd_paint_image`, `ghimd_paint_text`. There is
-no JavaScript engine and no CSS engine in the tree; whatever the page's CSS does,
-the port does.
+What the browser is made of, so the gaps can be split by who owns them: **Lexbor**
+for HTML (BSD-2-Clause), **litehtml** for CSS layout (BSD-3-Clause), a 4,401-line
+port in `prog/browser/port` that implements litehtml's `document_container`, and a
+Rust paint interface of `ghimd_paint_rect`, `ghimd_paint_image`, `ghimd_paint_text`
+plus a webp decoder. There is no JavaScript engine. Layout is litehtml's, so a
+missing flex or grid property is a question about that library's CSS subset, not
+about code in this tree.
+
+The port's own header lists what it does thinly, and two of its three lines are
+still true: borders are four solid edges, and `draw_linear_gradient` paints the
+first stop's colour because there is no gradient renderer. The third is stale - it
+says "this browser has no image decoder", and there is one (`ghimd_decode_webp`),
+which is why the frame shows the photograph. A comment that lists gaps has to be
+kept as honestly as the code, or the next reader trusts a gap that is closed.
 
 The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
 
@@ -425,14 +434,14 @@ The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
 | `<script>` | 3 | **engine**: no JavaScript engine exists here |
 | `transition` | 130 | **engine**: needs a frame clock and interpolated properties |
 | `transform` | 82 | **port**: the paint interface has no transform |
-| `flex` | 71 | **port**: laid out by the port's own code, not a CSS engine |
-| `grid` | 25 | **port**: same |
-| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**: gradients are the port's to rasterise |
+| `flex` | 71 | **litehtml**: its CSS subset decides, not this tree |
+| `grid` | 25 | **litehtml**: same |
+| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**, and written down in the port: the first stop fills the box |
 | `filter` | 20 | **port**: no filter stage |
 | `webp` | 22 | **port**: the images decode, from the frame |
 | `animation` | 11 | **engine**: same clock as `transition` |
-| `border-radius` | 9 | **port** |
-| `box-shadow` | 10 | **port** |
+| `border-radius` | 9 | **port**: the paint call is a rectangle; rounding is the port's to build |
+| `box-shadow` | 10 | **port**: same |
 | `position: fixed` | 4 | **port** |
 | `backdrop-filter` | 2 | **engine**: needs what is behind the element |
 | `clip-path` | 1 | **port** |
