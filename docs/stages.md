@@ -427,7 +427,12 @@ at it for one build and pointing it back afterwards.
    port; proved rather than changed, `fixed-probe.html`), clip-path (patch 0004,
    `clip-path-probe.html`: inset, rounded inset, polygon, circle, ellipse and a
    clipped parent's child all sampled where the header predicted them; text under a
-   clip is cut to the shape's bounding box and is not yet measured). Each on a neutral probe page, not on his
+   clip is cut to the shape's bounding box, measured on `text-clip-probe.html`: a
+   rectangle cuts text exactly (0 dark pixels past its edge) and a rounded shape
+   leaves 104 dark pixels outside itself but inside its box, which is the
+   approximation the offscreen layer removes). Patch 0004 is inert on his page: the
+   only clip-path in it is Tailwind's .sr-only, no element pushes one, and the
+   frames with and without the patch are byte identical. Each on a neutral probe page, not on his
    page. In litehtml's property table none of these exist except border-radius, so
    each is a patch to the vendored engine built up one property at a time, each
    proved before the next is added, so a regression bisects to a property. For every
