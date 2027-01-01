@@ -497,6 +497,9 @@ fn tcp_send_wait(
     let length = tcp_segment(segment, our_port, port, sequence, acknowledgement, flags);
     let total = ipv4_tcp(frame, mac, gateway_mac, our_ip, peer, &segment[..length]);
     if !card.send(&frame[..total]) {
+        // Not transmitted is not the same as not answered, and a program's
+        // connection is where that difference costs a boot per guess.
+        line(b"net: tcp, a segment was not transmitted\n");
         return None;
     }
     for _ in 0..8 {
@@ -1968,14 +1971,44 @@ impl Network {
                 None => continue,
             };
             let Some(segment) = segment_of(&frame, received) else {
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: a frame of ")
+                    .push_u64(received as u64)
+                    .push_str(" bytes that is not a tcp segment\n");
+                line(said.as_str().as_bytes());
                 continue;
             };
+            {
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: rx ")
+                    .push_u64(segment.source_port as u64)
+                    .push_str(" -> ")
+                    .push_u64(segment.target_port as u64)
+                    .push_str(" flags ")
+                    .push_hex(segment.flags as u64)
+                    .push_str(" seq ")
+                    .push_u64(segment.sequence as u64)
+                    .push_str("\n");
+                line(said.as_str().as_bytes());
+            }
             if segment.source_port != connection.port || segment.target_port != connection.our_port {
                 continue;
             }
             let Some((start, size)) = payload_of(&frame, received) else {
+                line(b"net: a tcp segment with no payload at all\n");
                 continue;
             };
+            {
+                let mut said = abi::fmt::Buf::new();
+                said.push_str("net: payload ")
+                    .push_u64(size as u64)
+                    .push_str(" bytes at ")
+                    .push_u64(start as u64)
+                    .push_str(" in a frame of ")
+                    .push_u64(received as u64)
+                    .push_str("\n");
+                line(said.as_str().as_bytes());
+            }
             if size == 0 {
                 continue;
             }
@@ -1984,6 +2017,25 @@ impl Network {
             connection.acknowledgement = segment.sequence.wrapping_add(size as u32);
             return Some(take);
         }
+    }
+
+    /// What the card's rings think they are doing. Four numbers, because the
+    /// difference between "the segment never left" and "the answer never came"
+    /// is exactly the difference between these four moving and not.
+    pub fn report_rings(&self, when: &str) {
+        let mut said = abi::fmt::Buf::new();
+        said.push_str("net: rings ")
+            .push_str(when)
+            .push_str(" td h/t ")
+            .push_u64(self.card.read(TDH) as u64)
+            .push_str("/")
+            .push_u64(self.card.read(TDT) as u64)
+            .push_str(" rd h/t ")
+            .push_u64(self.card.read(RDH) as u64)
+            .push_str("/")
+            .push_u64(self.card.read(RDT) as u64)
+            .push_str("\n");
+        line(said.as_str().as_bytes());
     }
 
     /// Open a connection: SYN, the peer's SYN/ACK, and our acknowledgement of

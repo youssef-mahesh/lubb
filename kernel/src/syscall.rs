@@ -459,7 +459,9 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
                     .push_u64(peer[3] as u64)
                     .push_str(", opening\n");
                 crate::drivers::net::announce(said.as_str().as_bytes());
+                network.report_rings("before the handshake");
                 let opened = network.connect(peer, port as u16, 40001);
+                network.report_rings("after the handshake");
                 crate::drivers::net::announce(if opened.is_some() {
                     b"net: the handshake completed\n"
                 } else {
