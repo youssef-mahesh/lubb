@@ -395,101 +395,75 @@ do in a bounded run. It runs in CI, where the same boot finishes in about two
 minutes on a runner. The capture is a job on the ghimd branch, and the expected
 frame is written from the boot that produced the PNGs, not from a boot here.
 
-## 7. The browser, as a port of NetSurf
+## 7. The browser: a browser, not a renderer for one page
 
-**Started: it renders the page, and this is the first measured list of what is
-missing.** The doc said "Not started" while the program already parsed, laid out and
-painted the page and verified its certificate, which is the sort of sentence that
-makes a later reader stop looking.
+**Target changed on 1 January 2027, in Youssef's words: "fix the browser so it works
+as a browser, normally and completely - forget about my page."** His site stops being
+the specification. It becomes one page in a test set. The feature list comes from what
+an ordinary page uses, and every claim is paired with a frame or a sampled number, on
+more than one page.
 
-What is there, from the frame and the log of a boot with it as the program:
+What the browser is made of: **Lexbor** for HTML (BSD-2-Clause), **litehtml** for CSS
+layout (BSD-3-Clause), a 4,401-line port in `prog/browser/port` implementing
+litehtml's `document_container`, and a Rust paint interface of `ghimd_paint_rect`,
+`ghimd_paint_image`, `ghimd_paint_text` plus a webp decoder. No JavaScript engine.
 
-- Lexbor parses the page (vendored, built freestanding, BSD-2-Clause) and the tree
-  is walked;
-- the page's layout, type, colours, images and buttons are painted: the 1024x768
-  frame shows the black column, the large name, the description, both buttons, the
-  photograph, the nav row, and the trust line under it;
-- TLS 1.3 is verified against the bundled Mozilla anchors, and the line on the
-  screen is that handshake's own result.
+### The instrument
 
-What the browser is made of, so the gaps can be split by who owns them: **Lexbor**
-for HTML (BSD-2-Clause), **litehtml** for CSS layout (BSD-3-Clause), a 4,401-line
-port in `prog/browser/port` that implements litehtml's `document_container`, and a
-Rust paint interface of `ghimd_paint_rect`, `ghimd_paint_image`, `ghimd_paint_text`
-plus a webp decoder. There is no JavaScript engine. Layout is litehtml's, so a
-missing flex or grid property is a question about that library's CSS subset, not
-about code in this tree.
+A **probe page**: HTML with a known answer, built for one boot, sampled out of the
+screendump in 255 levels, and committed next to the answer it gave. The two that
+exist are the model: `prog/browser/page/gradient-probe.html` (five boxes, every
+sampled value within 1-2 of the arithmetic, plus a solid control that excludes the
+paint path) and `prog/browser/page/media-probe.html` (three media query forms, one
+colour each). A probe is used by pointing `const PAGE` in `prog/browser/src/main.rs`
+at it for one build and pointing it back afterwards.
 
-The port's own header listed what it does thinly and was wrong in two of its three
-lines: there is an image decoder (`ghimd_decode_webp`, which is why the frame shows
-the photograph), and the gradient functions drew nothing at all rather than the
-first stop. A comment that lists gaps has to be kept as honestly as the code, or the
-next reader trusts a gap that is closed. Both are fixed: the decoder line is gone,
-and linear and radial gradients are drawn as runs of one colour per row, proved by
-a boot of `prog/browser/page/gradient-probe.html` whose sampled pixels are within
-1-2 of 255 of the value the CSS implies (ghimd b6a8556).
+### Order of work
 
-**Masks are folded, where the port can see them.** `mask-image` written in a style
-attribute is read by the port and multiplied into the alpha of every image inside
-the masked element (ghimd 9ea1b6c). That is exact, not an approximation: a mask is a
-function of position and each image in the subtree is painted separately. It is what
-draws the hero: the page's three stacked photographs - a blurred copy of the
-background, a sharp copy, and the portrait, all in the same box - fade into the page
-on the left, the right and the bottom. Measured against the same page with no mask
-code: at y=300 the left edge runs 0.24, 0.29, 0.31, 0.39, 0.55, 0.72, 0.83, 0.90,
-0.96, 0.99 and the right edge 0.90, 0.70, 0.38, 0.15, 0.14, the space background
-behind is untouched, and the bottom fade matches the stylesheet's own stops (opaque
-until 150 px from the bottom, transparent 34 px from it).
+1. **The CSS surface, generally**: border-radius on fills and borders, box-shadow,
+   transform, filter, position: fixed, clip-path, conic gradients, masks written in
+   classes rather than style attributes, and text inside a masked subtree. Each on a
+   neutral probe page, not on his page.
+2. **Input, before JavaScript.** The browser has no input path at all today:
+   `on_mouse_event` is an empty stub and nothing reads a key. The platform has it -
+   a program reads key events from the ring in the machine page exactly as the
+   desktop does (`abi::machine::decode_key`) - so this is plumbing, not new
+   capability. It comes before JavaScript because a script that cannot see a click or
+   a keystroke is a script that runs once at load, which is not a browser.
+3. **JavaScript**, as a comparison with numbers before any code: QuickJS (MIT)
+   against Boa (MIT) and anything else permissively licensed and small enough -
+   how it is called from Rust, what it needs from the platform (time, randomness,
+   allocation), how much the image grows, how much of the language it passes, and
+   whether a document and a DOM shim can be handed to it without a browser framework.
+   A recommendation, not a choice made alone.
+4. **What makes it a browser and appears on no feature list**: form controls that
+   accept typing, scrolling, following a link, going back.
 
-Two gaps remain, both written down rather than guessed at: a masked element that
-holds **text** needs an offscreen layer, and a `mask-image` written in the
-stylesheet rather than in a style attribute is not read at all - **10 of the page's
-19 declarations are in classes**, including `.hero-dissolve` and `.hero-copy-scrim`.
+### What is done and measured
 
-**The stylesheet's media queries were measured too, because the earlier numbers
-depend on them.** Its breakpoints are written in the range syntax,
-`@media (width>=80rem)`, not `(min-width:1280px)`. litehtml understands both: one
-boot of `prog/browser/page/media-probe.html` left three boxes red, green and blue,
-so the `xl:` rules are in force and the layout measured at 1280 is the variant the
-page intends.
+- Linear and radial gradients, drawn as runs of one colour per row, proved by
+  `gradient-probe.html` (ghimd b6a8556).
+- `mask-image` written in a style attribute folds into the alpha of every image in
+  the masked subtree, which is exact: a mask is a function of position and each image
+  is painted separately (ghimd 9ea1b6c). Five wrappers fold on his page; 9 of its 19
+  declarations are in style attributes, 10 are in classes and are not read; a masked
+  element holding text needs an offscreen layer.
+- The stylesheet's media queries were measured because the layout numbers depend on
+  them: litehtml understands the range syntax `@media (width>=80rem)` as well as
+  `(min-width:1280px)`, so `xl:` rules are in force (`media-probe.html`).
+- The browser builds on this machine in 16 s after a port edit and 50 s cold, because
+  its build script now keeps its objects in `target/cobj` (ghimd c7d8926), so a gap
+  costs a boot rather than a CI round trip.
 
-**The first gradient measurement changed the plan, and this is why the count below
-is not the work.** The page has 19 `mask-image` declarations and **no**
-`background-image` gradient at all: its gradients are masks over photographs, not
-backgrounds, and litehtml has no mask support in any file. So the renderer just
-written is a prerequisite that nothing on this page calls yet, and the real gap is
-masking - a library gap, not a port one. The 23 `linear-gradient` and 10
-`radial-gradient` occurrences are the mask values, not background paints.
+### Where his page stands, as one page among several
 
-The page itself (`prog/browser/page/index.html`, 81,678 bytes), counted:
+It renders: type, colours, images, the hero photograph dissolving into the page on
+three sides, the trust line from a real TLS 1.3 handshake. Its remaining gaps were
+counted on 1 January and are now a subset of the general list above: 82 transforms,
+20 filters, 10 box-shadows, 4 `position: fixed`, 1 `clip-path`, 10 class-sourced
+masks, 3 script tags, 130 transitions and 11 animations (no frame clock), and 2
+`backdrop-filter`. Flex and grid are litehtml's CSS subset, not this tree's work.
 
-| the page uses | times | where the gap is |
-| --- | --- | --- |
-| `<script>` | 3 | **engine**: no JavaScript engine exists here |
-| `transition` | 130 | **engine**: needs a frame clock and interpolated properties |
-| `transform` | 82 | **port**: the paint interface has no transform |
-| `flex` | 71 | **litehtml**: its CSS subset decides, not this tree |
-| `grid` | 25 | **litehtml**: same |
-| `mask-image` | 19 | **port + litehtml**: 9 in style attributes fold into the images (ghimd 9ea1b6c); 10 in classes are not read, and a masked element holding text needs an offscreen layer |
-| `linear-gradient` / `radial-gradient` | 23 / 10 | **port**: drawn (ghimd b6a8556), but they are the mask values, so nothing calls them yet |
-| `filter` | 20 | **port**: no filter stage |
-| `webp` | 22 | **port**: the images decode, from the frame |
-| `animation` | 11 | **engine**: same clock as `transition` |
-| `border-radius` | 9 | **port**: the paint call is a rectangle; rounding is the port's to build |
-| `box-shadow` | 10 | **port**: same |
-| `position: fixed` | 4 | **port** |
-| `backdrop-filter` | 2 | **engine**: needs what is behind the element |
-| `clip-path` | 1 | **port** |
-
-The split matters because they are different amounts of work: a port gap is code in
-this tree with a frame to check it against, and an engine gap is a component the
-tree does not have - a JavaScript engine is not a weekend, and a filter stage that
-can read the pixels behind an element is a compositor change.
-
-The order: the port gaps first, one at a time, each with a frame looked at, because
-they are what the page's appearance is made of; the engine gaps after, and the
-JavaScript one named to Youssef as its own decision when it comes up, since it is
-the largest single piece left in the whole project.
 
 ## The order, and the rule
 
