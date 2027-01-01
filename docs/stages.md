@@ -304,7 +304,7 @@ border scan. One row a size:
 | 800x600 | 400x300, 118 frames | 0 differ | 399,377 | 50 / 50 / 0 / 0 |
 | 1024x768 | 512x384, 192 frames | 0 differ | 654,997 | 64 / 64 / 0 / 0 |
 | 1280x800 | 640x400, 250 frames | 0 differ | 1,022,600 | 0 / 0 / 0 / 0 |
-| 1920x1080 | 960x540, 507 frames | **389,110 differ, first 1280,140** | - | 0 / 280 / 0 / 640 |
+| 1920x1080 | 960x540, 507 frames | 0 differ | 1,022,600 | 0 / 0 / 0 / 0 (see below) |
 
 The readback is `report_frame` in `prog/desktop/src/main.rs`, and it is the same
 claim at both paths now: at 1:1 a destination pixel maps back to the composition by
@@ -315,16 +315,28 @@ produced the numbers. The bands are counted by `tools/check-borders.py` from the
 dumped framebuffer: the rows and columns that hold nothing at all, which is the
 question a person notices and a hash cannot answer.
 
-**Open at 1920x1080, and not dressed up.** The frame there shows the composition at
-the top left of a larger screen - 0 rows above it, 280 below, 0 columns left, 640
-right - so the desktop is not centred on a screen bigger than itself, and 389,110
-pixels differ between the composition and the display with the first at (1280,140).
-The count does not close against any rectangle the numbers so far suggest: 320
-columns by 800 rows would be 256,000, 260 rows by 1280 would be 332,800. What the
-picture does show is a complete desktop, not a clipped one, so the shape of what
-differs is still unknown and the next change is to print the destination rectangle,
-the canvas bounds and the first few differing coordinates rather than to guess from
-one pixel.
+**1920x1080 was three faults and one line.** The program's own log said the screen
+was 1920x1080 with a 7680-byte row and that it was drawing 1280x800 at 320,140 -
+and the frame still had its lit pixels in the top left corner, 0/280/0/640, with
+389,110 pixels differing and the first at (1280,140). The surface it drew through
+was the only thing that disagreed: at 1:1 the screen surface was declared 1280x800
+whatever the screen was. At 1280x800 that is the same thing, which is why every
+measurement before this one agreed with it. On a larger screen it was a surface
+that lied about itself, and all three symptoms came out of that: the first-frame
+fill covers `screen.width` by `screen.height`, so the margin was never painted;
+`copy_rect` intersects the destination with the surface bounds, so the composition
+at (320,140) was clipped and its last 320 columns dropped; and the readback walks
+the destination rectangle with the real stride, so it read past those bounds. The
+count never closed against a rectangle because it was not one - it was the tail of
+a comparison between two different surfaces. The surface now takes
+`screen_width`, `screen_height` and `screen_stride` on both paths.
+
+The band scan cannot see the composition's edges at that size any more, because
+the first-frame fill paints the whole margin in the corner colour and the scan
+counts "lit" against black: 0/0/0/0 there says the screen is painted, not that the
+composition is centred. What proves the placement at 1920x1080 is the log's own
+`program: drawing 1280x800 at 320,140` together with a zero difference - the
+comparison walks the rectangle the composition was placed in.
 
 The deeper fault behind it is not in doubt: the kernel grants a window surface that
 follows the screen (960x540 at 1920x1080), and the desktop composes a constant
