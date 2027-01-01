@@ -446,7 +446,17 @@ at it for one build and pointing it back afterwards.
    and one sentence on what the browser still does not do with it: a property that is
    parsed and then ignored is worse than one that is missing, because the page looks
    nearly right.
-2. **The offscreen layer, and the three things queued behind it.** These are the
+2. **The offscreen layer, and the three things queued behind it.**
+   Started: the layer itself is in (ghimd de3cb8b, patch 0006 for `opacity`, design
+   in `docs/browser-offscreen-layer.md`). The blend's acceptance test passed before
+   any customer was looked at - a group at full strength against the same content
+   with no group, 40000 pixels identical, 0 different, with a real buffer allocated
+   and composited. Opacity as group compositing is the first customer and it is
+   proved: the overlap of two half-covered children is (127,127,255), which is the
+   group composited once, not the (127,63,191) a per-primitive alpha would give.
+   Known limitation, measured: an absolutely positioned descendant is drawn after
+   its parent's group has closed, so it escapes the group. Blurred shadows, filters
+   and text inside a mask are still to do. These are the
    properties that cannot be drawn correctly by painting each primitive directly onto
    the screen, and they are named together here so the layer is designed once against
    three known customers instead of being rediscovered by each in turn:
