@@ -305,7 +305,30 @@ impl Ps2 {
         // The mouse reports up as positive; the screen's y grows downwards.
         self.x = (self.x + dx).clamp(0, width - 1);
         self.y = (self.y - dy).clamp(0, height - 1);
-        self.buttons = flags & 0b111;
+        // A button is an event with the place it happened at, not a bit a
+        // program has to diff between frames: a press and a release inside one
+        // frame are two events, and a diff sees neither.
+        let buttons = flags & 0b111;
+        let changed = buttons ^ self.buttons;
+        if changed != 0 {
+            for (bit, button) in [
+                (1u8, abi::service::Button::Left),
+                (2u8, abi::service::Button::Right),
+                (4u8, abi::service::Button::Middle),
+            ] {
+                if changed & bit != 0 {
+                    crate::core::interrupts::push(abi::service::Event::Button(
+                        abi::service::ButtonEvent {
+                            x: self.x,
+                            y: self.y,
+                            button,
+                            pressed: buttons & bit != 0,
+                        },
+                    ));
+                }
+            }
+        }
+        self.buttons = buttons;
 
         // A pointer that does not move is either a mouse that is not there or a
         // packet that is not arriving, and the two look identical from the

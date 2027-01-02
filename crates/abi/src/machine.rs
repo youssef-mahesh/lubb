@@ -134,6 +134,72 @@ pub const KEY_RING_SLOTS: usize = 448;
 /// The key is in the low sixteen bits - the character itself for a character
 /// key, and a number for the rest - then the pressed flag, then the modifiers.
 /// One u64 an event is what makes the ring a straight write.
+/// The kind of a slot in the input ring, in the top two bits. A key's own
+/// encoding leaves those bits zero, so a ring written before this existed
+/// still decodes as keys.
+pub const KIND_KEY: u64 = 0;
+pub const KIND_BUTTON: u64 = 1;
+pub const KIND_SCROLL: u64 = 2;
+
+/// One event as a slot: a key by its own encoding, a button as its position,
+/// which button and whether it went down, a scroll as its position and delta.
+///
+/// One ring, one word, a kind in the top bits: a program that only reads keys
+/// reads kind zero and is unaffected, and a program that reads everything
+/// decodes one word with one function instead of guessing from byte streams.
+pub fn encode_event(event: crate::service::Event) -> u64 {
+    use crate::service::Event;
+    match event {
+        Event::Key(key) => encode_key(key),
+        Event::Button(button) => {
+            let index = match button.button {
+                crate::service::Button::Left => 0u64,
+                crate::service::Button::Right => 1,
+                crate::service::Button::Middle => 2,
+            };
+            (KIND_BUTTON << 62)
+                | ((button.x as u64 & 0x3fff))
+                | ((button.y as u64 & 0x3fff) << 14)
+                | (index << 28)
+                | ((button.pressed as u64) << 30)
+        }
+        Event::Scroll(scroll) => {
+            (KIND_SCROLL << 62)
+                | ((scroll.x as u64 & 0x3fff))
+                | ((scroll.y as u64 & 0x3fff) << 14)
+                | (((scroll.delta as i64 as u64) & 0xffff) << 28)
+        }
+    }
+}
+
+/// The same slot, back as an event. A key's kind is zero, which is also what an
+/// unwritten slot reads, so a zero slot is a key event of no key - which is
+/// what `KeyEvent::NONE` is for.
+pub fn decode_event(slot: u64) -> crate::service::Event {
+    use crate::service::{Button, ButtonEvent, Event, ScrollEvent};
+    let kind = slot >> 62;
+    let x = (slot & 0x3fff) as i32;
+    let y = ((slot >> 14) & 0x3fff) as i32;
+    match kind {
+        KIND_BUTTON => Event::Button(ButtonEvent {
+            x,
+            y,
+            button: match (slot >> 28) & 0x3 {
+                0 => Button::Left,
+                1 => Button::Right,
+                _ => Button::Middle,
+            },
+            pressed: (slot >> 30) & 1 != 0,
+        }),
+        KIND_SCROLL => Event::Scroll(ScrollEvent {
+            x,
+            y,
+            delta: (((slot >> 28) & 0xffff) as u16 as i16) as i32,
+        }),
+        _ => Event::Key(decode_key(slot)),
+    }
+}
+
 pub fn encode_key(event: crate::service::KeyEvent) -> u64 {
     use crate::service::Key;
     let code: u64 = match event.key {

@@ -9,12 +9,12 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use abi::service::KeyEvent;
+use abi::service::{Event, KeyEvent};
 
 /// Room for a burst of typing between two frames.
 const QUEUE: usize = 128;
 
-static mut EVENTS: [KeyEvent; QUEUE] = [KeyEvent::NONE; QUEUE];
+static mut EVENTS: [Event; QUEUE] = [Event::NONE; QUEUE];
 static HEAD: AtomicUsize = AtomicUsize::new(0);
 static TAIL: AtomicUsize = AtomicUsize::new(0);
 /// Events dropped because the queue was full. A count nobody reads would be
@@ -23,7 +23,7 @@ static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 /// Queues one key event. Called from the interrupt handler, so it never waits
 /// and never allocates.
-pub fn push(event: KeyEvent) {
+pub fn push(event: Event) {
     let head = HEAD.load(Ordering::Relaxed);
     let tail = TAIL.load(Ordering::Acquire);
     if head.wrapping_sub(tail) >= QUEUE {
@@ -36,7 +36,7 @@ pub fn push(event: KeyEvent) {
     HEAD.store(head.wrapping_add(1), Ordering::Release);
 }
 
-pub fn pop() -> Option<KeyEvent> {
+pub fn pop() -> Option<Event> {
     let tail = TAIL.load(Ordering::Relaxed);
     if tail == HEAD.load(Ordering::Acquire) {
         return None;

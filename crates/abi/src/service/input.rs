@@ -32,7 +32,7 @@ impl Modifiers {
     };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KeyEvent {
     pub key: Key,
     pub pressed: bool,
@@ -60,11 +60,74 @@ impl Pointer {
     pub const LEFT: u8 = 1;
 }
 
+/// A pointer button, at the place it was pressed or released. A button is an
+/// event, not a bit to diff: a press and a release inside one frame are two
+/// events, and a program that compares the button field between frames sees
+/// neither.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ButtonEvent {
+    pub x: i32,
+    pub y: i32,
+    pub button: Button,
+    pub pressed: bool,
+}
+
+/// One turn of the wheel, at the place it happened. Positive is down the page,
+/// which is the direction a reader means by scrolling down.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScrollEvent {
+    pub x: i32,
+    pub y: i32,
+    pub delta: i32,
+}
+
+/// Everything the machine can tell a program happened. One queue, one type: a
+/// program that has to guess what happened from a mix of byte streams pays for
+/// that guess in every input feature it adds later.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    Key(KeyEvent),
+    Button(ButtonEvent),
+    Scroll(ScrollEvent),
+}
+
+impl Event {
+    pub const NONE: Event = Event::Key(KeyEvent::NONE);
+
+    pub fn as_key(&self) -> Option<KeyEvent> {
+        match self {
+            Event::Key(event) => Some(*event),
+            _ => None,
+        }
+    }
+
+    pub fn as_button(&self) -> Option<ButtonEvent> {
+        match self {
+            Event::Button(event) => Some(*event),
+            _ => None,
+        }
+    }
+
+    pub fn as_scroll(&self) -> Option<ScrollEvent> {
+        match self {
+            Event::Scroll(event) => Some(*event),
+            _ => None,
+        }
+    }
+}
+
 /// A fixed-size queue of the events that arrived since the last frame. A
 /// kernel does not allocate, and a frame that produced more than this many
 /// events has bigger problems than the ones it drops.
 pub struct Events {
-    items: [KeyEvent; Events::CAPACITY],
+    items: [Event; Events::CAPACITY],
     count: usize,
 }
 
@@ -73,16 +136,28 @@ impl Events {
 
     pub const fn new() -> Self {
         Self {
-            items: [KeyEvent::NONE; Self::CAPACITY],
+            items: [Event::NONE; Self::CAPACITY],
             count: 0,
         }
     }
 
-    pub fn push(&mut self, event: KeyEvent) {
+    pub fn push(&mut self, event: Event) {
         if self.count < Self::CAPACITY {
             self.items[self.count] = event;
             self.count += 1;
         }
+    }
+
+    pub fn push_key(&mut self, event: KeyEvent) {
+        self.push(Event::Key(event));
+    }
+
+    pub fn push_button(&mut self, event: ButtonEvent) {
+        self.push(Event::Button(event));
+    }
+
+    pub fn push_scroll(&mut self, event: ScrollEvent) {
+        self.push(Event::Scroll(event));
     }
 
     pub fn len(&self) -> usize {
@@ -93,8 +168,16 @@ impl Events {
         self.count == 0
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &KeyEvent> {
+    pub fn iter(&self) -> impl Iterator<Item = &Event> {
         self.items[..self.count].iter()
+    }
+
+    /// Only the keys, for a consumer that has not moved to the wider queue yet.
+    pub fn keys(&self) -> impl Iterator<Item = &KeyEvent> {
+        self.items[..self.count].iter().filter_map(|event| match event {
+            Event::Key(key) => Some(key),
+            _ => None,
+        })
     }
 
     pub fn clear(&mut self) {

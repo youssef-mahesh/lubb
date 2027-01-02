@@ -18,7 +18,10 @@ pub mod storage;
 
 pub use clock::{ClockService, WallClock};
 pub use display::{DisplayInfo, DisplayService};
-pub use input::{Events, InputService, Key, KeyEvent, Modifiers, Pointer};
+pub use input::{
+    Button, ButtonEvent, Event, Events, InputService, Key, KeyEvent, Modifiers, Pointer,
+    ScrollEvent,
+};
 pub use mock::Mock;
 pub use power::PowerService;
 pub use storage::{Entry, EntryKind, StorageService};

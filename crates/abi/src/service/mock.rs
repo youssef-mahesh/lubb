@@ -69,7 +69,7 @@ impl Mock {
 impl InputService for Mock {
     fn poll(&mut self, events: &mut Events) {
         for index in 0..self.pending_count {
-            events.push(self.pending[index]);
+            events.push_key(self.pending[index]);
         }
         self.pending_count = 0;
     }

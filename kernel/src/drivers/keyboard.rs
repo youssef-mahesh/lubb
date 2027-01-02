@@ -34,7 +34,7 @@ pub fn bytes() -> u64 {
 pub fn feed(byte: u8) {
     BYTES.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
     if let Some(event) = keyboard().byte(byte) {
-        crate::core::interrupts::push(event);
+        crate::core::interrupts::push(abi::service::Event::Key(event));
     }
 }
 

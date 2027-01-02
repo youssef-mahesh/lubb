@@ -197,7 +197,7 @@ pub fn update() {
         let mut keys = KEY_COUNT_STATE.load(Ordering::Relaxed);
         while let Some(event) = crate::core::interrupts::pop() {
             let slot = abi::machine::KEY_RING + (keys as usize % abi::machine::KEY_RING_SLOTS);
-            core::ptr::write_volatile(base.add(slot), abi::machine::encode_key(event));
+            core::ptr::write_volatile(base.add(slot), abi::machine::encode_event(event));
             keys += 1;
         }
         KEY_COUNT_STATE.store(keys, Ordering::Relaxed);
