@@ -425,19 +425,17 @@ pub fn probe(bar: u64) -> Summary {
         .push_u64(usb::controller::scratchpad_array_bytes(scratchpads) as u64)
         .push_str(" bytes\n");
     line(text.as_str().as_bytes());
-    if context != 32 {
+    // A refusal says what the controller declared as well as what this driver
+    // does, because on a machine nobody here can boot the two readings a person
+    // needs to tell apart are "refused, and here is the register value that did
+    // it" and "never got that far".
+    if context != 32 || scratchpads != 0 {
         let mut text = abi::fmt::Buf::new();
-        text.push_str("xhci: DEFECT, this controller declares ")
+        text.push_str("xhci: DEFECT, declared contexts ")
             .push_u64(context as u64)
-            .push_str("-byte contexts and this driver lays out 32-byte ones, so nothing is driven\n");
-        line(text.as_str().as_bytes());
-        return nothing;
-    }
-    if scratchpads != 0 {
-        let mut text = abi::fmt::Buf::new();
-        text.push_str("xhci: DEFECT, this controller wants ")
+            .push_str(" bytes each and scratchpad buffers ")
             .push_u64(scratchpads as u64)
-            .push_str(" scratchpad buffers and this driver sets none up, so nothing is driven\n");
+            .push_str("; this driver lays out 32-byte contexts and sets up no scratchpads, so nothing is driven\n");
         line(text.as_str().as_bytes());
         return nothing;
     }

@@ -224,10 +224,14 @@ tested on the host.
 
     cargo test -p lubb-usb --target x86_64-unknown-linux-gnu
 
-That harness paid for itself on the boot after it was written: the scratchpad
-count read bits 4:0 of HCSPARAMS2, which are the isochronous scheduling
-threshold, and reported fifteen scratchpad buffers on QEMU's controller, which
-wants none. The test now carries that value.
+That harness paid for itself on the first boot after it was written, and the
+logs are the receipt: `logs/usb3.log` has
+`xhci: contexts 32 bytes each, scratchpad buffers 15`, and `logs/usb4.log` has
+`scratchpad buffers 0` for the same controller. The count had read bits 4:0 of
+HCSPARAMS2, which are the isochronous scheduling threshold, and the new refusal
+would have turned USB off on every machine, including the one where it works.
+The low field is bits 31:27, and the test now carries QEMU's own value so it
+cannot come back.
 
 What is still boot-proved only: the long-name and path code in `src/fs.rs`, and
 everything in `drivers/` that touches a controller. The next candidate for the
