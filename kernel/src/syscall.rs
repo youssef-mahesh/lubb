@@ -443,11 +443,25 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
     #[cfg(feature = "smoltcp-net")]
     {
         if let Ok(text) = core::str::from_utf8(name) {
-            if let Some(handle) = crate::drivers::net::with_network(|network| {
+            let opened = crate::drivers::net::with_network(|network| {
                 network.connect_for_program(text, port as u16)
-            }) {
-                return handle;
+            });
+            if let Some(Some(connection)) = opened {
+                let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
+                return match system.ipc.install_connection_in(process(), connection, rights) {
+                    Ok(handle) => {
+                        // The handle is the program's whole view of the
+                        // connection, so it is printed once here and again on
+                        // the first send and the first receive: three lines
+                        // with the same number are what shows the program kept
+                        // one connection across three syscalls.
+                        announce_handle(0, "the program's connection is handle", handle);
+                        handle as i64
+                    }
+                    Err(err) => error_code(err),
+                };
             }
+            return EBADF;
         }
     }
     #[allow(unreachable_code)]
@@ -519,6 +533,38 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
     }
 }
 
+/// Say a handle once, the first time a syscall reaches a connection through it.
+///
+/// The first send and the first receive are the ones worth seeing: after that
+/// the same handle would be a line per poll.
+fn announce_handle(kind: usize, what: &str, handle: u32) {
+    static mut SAID: [[u32; 8]; 3] = [[u32::MAX; 8]; 3];
+    // SAFETY: one core, and this only ever sets a slot to the handle it is
+    // called with.
+    let first = unsafe {
+        let said = &mut (*core::ptr::addr_of_mut!(SAID))[kind];
+        match said.iter().position(|seen| *seen == handle) {
+            Some(_) => false,
+            None => match said.iter().position(|seen| *seen == u32::MAX) {
+                Some(free) => {
+                    said[free] = handle;
+                    true
+                }
+                None => false,
+            },
+        }
+    };
+    if first {
+        let mut said = abi::fmt::Buf::new();
+        said.push_str("net: ")
+            .push_str(what)
+            .push_str(" ")
+            .push_u64(handle as u64)
+            .push_str("\n");
+        crate::drivers::net::announce(said.as_str().as_bytes());
+    }
+}
+
 fn net_send(handle: i64, pointer: usize, length: usize) -> i64 {
     let bytes = match user_range(pointer, length) {
         Some(bytes) => bytes,
@@ -532,6 +578,7 @@ fn net_send(handle: i64, pointer: usize, length: usize) -> i64 {
         Ok(connection) => connection,
         Err(err) => return error_code(err),
     };
+    announce_handle(1, "the program sends on handle", handle as u32);
     match crate::drivers::net::with_network(|network| network.send(connection, bytes)) {
         Some(Some(written)) => written as i64,
         _ => EAGAIN,
@@ -551,6 +598,7 @@ fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
         Ok(connection) => connection,
         Err(err) => return error_code(err),
     };
+    announce_handle(2, "the program receives on handle", handle as u32);
     let answered = crate::drivers::net::with_network(|network| network.receive(connection, bytes));
     {
         let mut said = abi::fmt::Buf::new();
@@ -579,12 +627,24 @@ fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
 
 fn net_close(handle: i64) -> i64 {
     use abi::ipc::Endpoints;
-    match system() {
-        Some(system) => match system.close(handle as u32) {
-            Ok(()) => 0,
-            Err(err) => error_code(err),
-        },
-        None => EBADF,
+    let Some(system) = system() else {
+        return EBADF;
+    };
+    let process = process();
+    // A connection a program gives up is a FIN, not a leak. The handle is about
+    // to be dropped, and the socket the stack holds has to go with it: the
+    // third connection of a boot was refused EAGAIN because the process's
+    // eight-object table was full of two connections nothing would ever use.
+    let names_connection = system
+        .ipc
+        .connection_mut_in(process, handle as u32, Rights::READ)
+        .is_ok();
+    if names_connection {
+        crate::drivers::net::with_network(|network| network.close_for_program());
+    }
+    match system.close(handle as u32) {
+        Ok(()) => 0,
+        Err(err) => error_code(err),
     }
 }
 

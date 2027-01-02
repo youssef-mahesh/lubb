@@ -1989,10 +1989,33 @@ impl Network {
     }
 
     /// A program's connect, with smoltcp doing the work. Here rather than in
-    /// the syscall layer so the card never leaves this module.
+    /// the syscall layer so the card never leaves this module. The connection
+    /// object is the same one the hand-written path returns, because the IPC
+    /// layer hands it to the program the same way - only the owner differs.
     #[cfg(feature = "smoltcp-net")]
-    pub fn connect_for_program(&mut self, name: &str, port: u16) -> i64 {
-        program::connect(&mut self.card, name, port)
+    pub fn connect_for_program(&mut self, name: &str, port: u16) -> Option<Connection> {
+        program::connect(&mut self.card, name, port)?;
+        let (peer, port) = program::peer()?;
+        Some(Connection {
+            peer,
+            port,
+            our_port: 0,
+            smoltcp: true,
+            sequence: 0,
+            acknowledgement: 0,
+            pending: [0; 2048],
+            pending_at: 0,
+            pending_length: 0,
+        })
+    }
+
+    /// The program gave its connection up: send the FIN and stop holding the
+    /// socket. Without this the process's handle table filled with connections
+    /// nothing would ever use again, and the third connection of a boot could
+    /// not be installed at all (it came back EAGAIN, the table's NoRoom).
+    #[cfg(feature = "smoltcp-net")]
+    pub fn close_for_program(&mut self) -> bool {
+        program::close(&mut self.card)
     }
 }
 
@@ -2010,6 +2033,10 @@ pub struct Connection {
     pub peer: [u8; 4],
     pub port: u16,
     pub our_port: u16,
+    /// Which stack owns this connection. True means smoltcp holds it, in the
+    /// program module, and the sequence numbers below are not used: the fields
+    /// stay until step three deletes the hand-written path that needs them.
+    pub smoltcp: bool,
     sequence: u32,
     acknowledgement: u32,
     /// Bytes that arrived while the connection was waiting for something else.
@@ -2032,6 +2059,10 @@ impl Network {
     /// yet" and is not an error: a program polls, because blocking here would
     /// stop the frame loop the desktop is drawn from.
     pub fn receive(&mut self, connection: &mut Connection, out: &mut [u8]) -> Option<usize> {
+        #[cfg(feature = "smoltcp-net")]
+        if connection.smoltcp {
+            return program::receive(&mut self.card, out);
+        }
         // What is already in hand comes first: a segment that arrived with an
         // acknowledgement was kept, and a caller asking for five bytes of a
         // record header must get them from there.
@@ -2258,6 +2289,7 @@ impl Network {
             return None;
         }
         Some(Connection {
+            smoltcp: false,
             peer,
             port,
             our_port,
@@ -2274,6 +2306,10 @@ impl Network {
     /// chain: TCP acknowledges bytes, so an acknowledgement of our sequence plus
     /// the length says the peer took all of them.
     pub fn send(&mut self, connection: &mut Connection, payload: &[u8]) -> Option<usize> {
+        #[cfg(feature = "smoltcp-net")]
+        if connection.smoltcp {
+            return program::send(&mut self.card, payload);
+        }
         if payload.is_empty() || payload.len() > 1024 {
             return None;
         }
@@ -2465,9 +2501,53 @@ pub mod program {
     use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
     use smoltcp::socket::{dhcpv4, dns, tcp};
     use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, Ipv4Address};
+    use smoltcp::iface::SocketHandle;
 
     const DNS_SERVER: [u8; 4] = [10, 0, 2, 3];
     const STAGE_BUDGET_MS: u64 = 8_000;
+    const MAX_SOCKETS: usize = 4;
+
+    /// The connection a program holds, alive between syscalls. One program at a
+    /// time: the browser opens one connection and asks for one page, and a
+    /// second connection would be a second owner of the same card. When that
+    /// changes, this becomes a table, and the table is where the next reader
+    /// should look.
+    struct Program {
+        interface: Interface,
+        sockets: SocketSet<'static>,
+        socket: SocketHandle,
+        peer: Ipv4Address,
+        port: u16,
+        sent: usize,
+        received: usize,
+    }
+
+    static mut STORAGE: [SocketStorage<'static>; MAX_SOCKETS] = [SocketStorage::EMPTY; MAX_SOCKETS];
+    static mut QUERIES: [Option<dns::DnsQuery>; 1] = [None];
+    static mut SERVERS: [IpAddress; 1] = [IpAddress::Ipv4(Ipv4Address::new(
+        DNS_SERVER[0], DNS_SERVER[1], DNS_SERVER[2], DNS_SERVER[3],
+    ))];
+    static mut RECEIVE: [u8; 8192] = [0; 8192];
+    static mut SEND: [u8; 8192] = [0; 8192];
+    static mut PROGRAM: Option<Program> = None;
+
+    /// The connection's state as a word, for a bounded wait that has to say
+    /// what it was waiting on. A number would be cheaper and unreadable.
+    fn state_name(state: tcp::State) -> &'static str {
+        match state {
+            tcp::State::Closed => "closed",
+            tcp::State::Listen => "listen",
+            tcp::State::SynSent => "syn sent",
+            tcp::State::SynReceived => "syn received",
+            tcp::State::Established => "established",
+            tcp::State::FinWait1 => "fin wait 1",
+            tcp::State::FinWait2 => "fin wait 2",
+            tcp::State::CloseWait => "close wait",
+            tcp::State::Closing => "closing",
+            tcp::State::LastAck => "last ack",
+            tcp::State::TimeWait => "time wait",
+        }
+    }
 
     fn say(text: &str) {
         let mut out = abi::fmt::Buf::new();
@@ -2514,21 +2594,40 @@ pub mod program {
         STAGE_BUDGET_MS * super::TICKS_PER_MILLISECOND
     }
 
-    /// Connect a program's name and port, with smoltcp doing the address, the
-    /// name and the handshake. Returns 1 for a connection that was established
-    /// and closed here, or a negative error.
-    pub fn connect(card: &mut Card, name: &str, port: u16) -> i64 {
+    /// Bring up the address, the name and the connection, and keep it: the
+    /// interface, the sockets and the socket handle outlive this call, which is
+    /// what makes a program's send and receive possible at all.
+    pub fn connect(card: &mut Card, name: &str, port: u16) -> Option<()> {
+        // SAFETY: one program at a time, one core, and the syscall path is the
+        // only caller. Dropping the old state first is what makes the second
+        // connect in a boot start from a clean interface rather than a closed
+        // connection's leftovers.
+        unsafe { PROGRAM = None };
         let mac = card.mac;
         let mut device = CardDevice::new(card);
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let mut interface = Interface::new(config, &mut device, now());
         interface.set_any_ip(true);
 
-        let mut storage = [SocketStorage::EMPTY; 4];
-        let mut sockets = SocketSet::new(&mut storage[..]);
-        let mut queries = [None, None];
-        let mut http_rx = [0u8; 2048];
-        let mut http_tx = [0u8; 512];
+        // SAFETY: the storage is a static array owned by this module and used
+        // by exactly one SocketSet at a time; the old set was dropped above.
+        let storage: &'static mut [SocketStorage<'static>] =
+            unsafe { &mut *core::ptr::addr_of_mut!(STORAGE) };
+        // smoltcp's SocketSet::new does not clear the storage it is handed: it
+        // only records which slot each added socket took. A second connect in
+        // the same boot therefore started with the first connection's three
+        // sockets still in the array, and adding the fifth socket in a
+        // four-slot array panicked the kernel. Found by the second connect this
+        // boot makes, the browser's name-check attempt.
+        for slot in storage.iter_mut() {
+            *slot = SocketStorage::EMPTY;
+        }
+        let mut sockets = SocketSet::new(storage);
+        // SAFETY: the same single-owner argument as the storage: these live for
+        // the boot and one connection at a time uses them.
+        let queries: &'static mut [Option<dns::DnsQuery>] =
+            unsafe { &mut *core::ptr::addr_of_mut!(QUERIES) };
+        let servers: &'static [IpAddress] = unsafe { &*core::ptr::addr_of!(SERVERS) };
 
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let started = crate::boot::rdtsc();
@@ -2552,17 +2651,16 @@ pub mod program {
         }
         let Some(address) = address else {
             say("DEFECT, smoltcp never got an address from dhcp for a program");
-            return -1;
+            return None;
         };
         say_stage("the address is", address, elapsed_ms(started));
 
-        let servers = [IpAddress::v4(DNS_SERVER[0], DNS_SERVER[1], DNS_SERVER[2], DNS_SERVER[3])];
-        let dns_socket = sockets.add(dns::Socket::new(&servers, &mut queries[..]));
+        let dns_socket = sockets.add(dns::Socket::new(servers, queries));
         let started = crate::boot::rdtsc();
         let query = loop {
             if crate::boot::rdtsc() - started > budget() {
                 say("DEFECT, the dns query for a program never finished");
-                return -2;
+                return None;
             }
             interface.poll(now(), &mut device, &mut sockets);
             let socket = sockets.get_mut::<dns::Socket>(dns_socket);
@@ -2573,34 +2671,46 @@ pub mod program {
         let peer = loop {
             if crate::boot::rdtsc() - started > budget() {
                 say("DEFECT, the dns answer for a program never arrived");
-                return -3;
+                return None;
             }
             interface.poll(now(), &mut device, &mut sockets);
             let socket = sockets.get_mut::<dns::Socket>(dns_socket);
-            match socket.get_query_result(query) {
-                Ok(addresses) => {
-                    if let Some(first) = addresses.first().and_then(|a| as_v4(*a)) {
-                        break first;
-                    }
+            if let Ok(addresses) = socket.get_query_result(query) {
+                if let Some(first) = addresses.first().and_then(|a| as_v4(*a)) {
+                    break first;
                 }
-                Err(_) => {}
             }
         };
         say_stage("the name resolves to", peer, elapsed_ms(started));
 
+        // SAFETY: as for the storage above; one connection at a time.
+        let receive: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(RECEIVE) };
+        let send: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(SEND) };
         let socket = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut http_rx[..]),
-            tcp::SocketBuffer::new(&mut http_tx[..]),
+            tcp::SocketBuffer::new(receive),
+            tcp::SocketBuffer::new(send),
         ));
         let started = crate::boot::rdtsc();
         loop {
             if crate::boot::rdtsc() - started > budget() {
-                say("DEFECT, the connect to a program's peer never completed");
-                return -4;
+                let state = sockets.get_mut::<tcp::Socket>(socket).state();
+                let mut out = abi::fmt::Buf::new();
+                out.push_str("DEFECT, the connect to a program's peer never completed, state ")
+                    .push_str(state_name(state))
+                    .push_str(" after ")
+                    .push_u64(elapsed_ms(started))
+                    .push_str(" ms\n");
+                line(out.as_str().as_bytes());
+                return None;
             }
             interface.poll(now(), &mut device, &mut sockets);
             let connection = sockets.get_mut::<tcp::Socket>(socket);
-            if connection.is_active() {
+            // Established, not merely active: is_active is true from the moment
+            // the SYN is sent, and the first version of this line said
+            // "connected after 23 ms" while the SYN-ACK was still in flight.
+            // The program's first send then found the socket unable to send and
+            // was refused, which is what made the difference visible.
+            if connection.state() == tcp::State::Established {
                 let mut out = abi::fmt::Buf::new();
                 out.push_str("net: connected to ")
                     .push_str(ipv4_text(peer).as_str())
@@ -2610,23 +2720,151 @@ pub mod program {
                     .push_u64(elapsed_ms(started))
                     .push_str(" ms\n");
                 line(out.as_str().as_bytes());
-                connection.close();
-                for _ in 0..200 {
-                    interface.poll(now(), &mut device, &mut sockets);
-                }
-                say("the connection was closed; nothing holds it across syscalls yet");
-                return 1;
+                break;
             }
             if !connection.is_open() && !connection.is_active() {
+                // A local port of its own per connection. A fixed 49152 worked
+                // for the first connection of a boot and then the third one's
+                // SYN was never answered at all: the peer still had a
+                // connection on that source port from a different sequence
+                // number, and dropped the new SYN as stale. The hand-written
+                // path learned this the same way; smoltcp does not choose the
+                // local port, so the caller does.
+                // SAFETY: one core, one program at a time.
+                let local = unsafe {
+                    static mut NEXT_LOCAL: u16 = 49152;
+                    let port = NEXT_LOCAL;
+                    NEXT_LOCAL = if NEXT_LOCAL >= 60000 { 49152 } else { NEXT_LOCAL + 1 };
+                    port
+                };
                 if connection
-                    .connect(interface.context(), (IpAddress::Ipv4(peer), port), 49152)
+                    .connect(interface.context(), (IpAddress::Ipv4(peer), port), local)
                     .is_err()
                 {
                     say("DEFECT, smoltcp refused to start the connection");
-                    return -5;
+                    return None;
                 }
             }
         }
+        // SAFETY: as above; the previous state was dropped at the top.
+        unsafe {
+            PROGRAM = Some(Program {
+                interface,
+                sockets,
+                socket,
+                peer,
+                port,
+                sent: 0,
+                received: 0,
+            })
+        };
+        Some(())
+    }
+
+    /// Bytes out, on the connection the program was given. Returns how many the
+    /// socket took, and prints the running count so a zero is visible.
+    pub fn send(card: &mut Card, bytes: &[u8]) -> Option<usize> {
+        // SAFETY: one core, one program, and the syscall path is the only
+        // caller; nothing else borrows PROGRAM.
+        let program = unsafe { (*core::ptr::addr_of_mut!(PROGRAM)).as_mut() }?;
+        let mut device = CardDevice::new(card);
+        for _ in 0..64 {
+            program.interface.poll(now(), &mut device, &mut program.sockets);
+            let connection = program.sockets.get_mut::<tcp::Socket>(program.socket);
+            if connection.may_send() {
+                if let Ok(sent) = connection.send_slice(bytes) {
+                    program.sent += sent;
+                    let mut out = abi::fmt::Buf::new();
+                    out.push_str("net: the program sent ")
+                        .push_u64(sent as u64)
+                        .push_str(" of ")
+                        .push_u64(bytes.len() as u64)
+                        .push_str(" bytes, ")
+                        .push_u64(program.sent as u64)
+                        .push_str(" in all\n");
+                    line(out.as_str().as_bytes());
+                    return Some(sent);
+                }
+            }
+        }
+        let state = program.sockets.get_mut::<tcp::Socket>(program.socket).state();
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("DEFECT, the connection would not take ")
+            .push_u64(bytes.len() as u64)
+            .push_str(" bytes, state ")
+            .push_str(state_name(state))
+            .push_str("\n");
+        line(out.as_str().as_bytes());
+        None
+    }
+
+    /// Bytes in, from the connection the program holds. Returns what arrived,
+    /// or zero when nothing has yet - a poll, not a block.
+    pub fn receive(card: &mut Card, out: &mut [u8]) -> Option<usize> {
+        // SAFETY: as in `send`.
+        let program = unsafe { (*core::ptr::addr_of_mut!(PROGRAM)).as_mut() }?;
+        let mut device = CardDevice::new(card);
+        for _ in 0..64 {
+            program.interface.poll(now(), &mut device, &mut program.sockets);
+            let connection = program.sockets.get_mut::<tcp::Socket>(program.socket);
+            if connection.can_recv() {
+                if let Ok(received) = connection.recv_slice(out) {
+                    program.received += received;
+                    let mut text = abi::fmt::Buf::new();
+                    text.push_str("net: the program received ")
+                        .push_u64(received as u64)
+                        .push_str(" bytes, ")
+                        .push_u64(program.received as u64)
+                        .push_str(" in all\n");
+                    line(text.as_str().as_bytes());
+                    return Some(received);
+                }
+            }
+            if !connection.is_open() && !connection.is_active() {
+                return Some(0);
+            }
+            // Nothing to wait for once the peer has closed: the wait is for
+            // bytes, and there will be none.
+            if !connection.may_recv() && connection.can_recv() == false {
+                return Some(0);
+            }
+        }
+        Some(0)
+    }
+
+    /// Give the connection up: a FIN, a few polls to let it go, and the state
+    /// dropped. The counts come out here because this is the last place they
+    /// exist: a connection's totals are the only evidence a program used it.
+    pub fn close(card: &mut Card) -> bool {
+        // SAFETY: one core, one program, and the syscall path is the only
+        // caller; nothing else borrows PROGRAM.
+        let program = unsafe { (*core::ptr::addr_of_mut!(PROGRAM)).as_mut() };
+        let Some(program) = program else {
+            return false;
+        };
+        let mut device = CardDevice::new(card);
+        program.sockets.get_mut::<tcp::Socket>(program.socket).close();
+        for _ in 0..16 {
+            program.interface.poll(now(), &mut device, &mut program.sockets);
+        }
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("net: the program closed the connection, ")
+            .push_u64(program.sent as u64)
+            .push_str(" bytes out and ")
+            .push_u64(program.received as u64)
+            .push_str(" bytes in\n");
+        line(out.as_str().as_bytes());
+        // SAFETY: as above; the socket is closed and the state goes with it.
+        unsafe { PROGRAM = None };
+        true
+    }
+
+    /// Where the connection points, for the connection object the syscall layer
+    /// hands a program.
+    pub fn peer() -> Option<([u8; 4], u16)> {
+        // SAFETY: as above.
+        let program = unsafe { (*core::ptr::addr_of!(PROGRAM)).as_ref() }?;
+        Some((program.peer.octets(), program.port))
     }
 }
 
