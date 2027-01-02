@@ -201,3 +201,22 @@ this cost two of them. The rules that came out of it:
 - If a dependency was added: it is permissive, `DEPENDENCIES.md` was regenerated, and the
   artifact check still passes.
 - If a non-obvious choice was made: there is an ADR for it, with its revisit conditions.
+
+## Known debt: the kernel crate has no host-test harness
+
+`kernel` has no `tests/` directory, no `#[cfg(test)]` modules and no
+dev-dependencies. Everything in it is proved by a boot, which is the right proof
+for a driver talking to real hardware but a poor one for logic that does not
+touch a device - a name parser, a signature rule, a FAT arithmetic.
+
+It was paid for once already. On 2 January 2027 a 16-bit mask on the AHCI port
+signature turned an optical drive into a disk, and the only way to see it was to
+boot: the fix now carries a check that prints on every boot
+(`ahci: the signature rule holds: a drive is a disk, an ATAPI device is not`),
+which is a boot-time test standing in for a unit test.
+
+The debt is recorded rather than silently accepted: the first piece of kernel
+logic that is pure - the long-name and path code in `src/fs.rs` is the obvious
+candidate - should come with a host harness, `cargo test -p lubb-kernel
+--target x86_64-unknown-linux-gnu` over an in-memory `Blocks`, and this section
+should be deleted in the commit that adds it.
