@@ -514,15 +514,26 @@ fn net_send(handle: i64, pointer: usize, length: usize) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
-    let process = process();
-    let connection = match system.ipc.connection_mut_in(process, handle as u32, Rights::WRITE) {
-        Ok(connection) => connection,
-        Err(err) => return error_code(err),
-    };
-    announce_handle(1, "the program sends on handle", handle as u32);
-    match crate::drivers::net::with_network(|network| network.send(connection, bytes)) {
-        Some(Some(written)) => written as i64,
-        _ => EAGAIN,
+    // No feature, no stack: there is nothing to send on, and EBADF is the truth
+    // rather than a path that cannot work. This is the configuration ghimd's CI
+    // builds lubb in, so it has to compile even though nothing uses it.
+    #[cfg(not(feature = "smoltcp-net"))]
+    {
+        let _ = (system, handle, bytes);
+        return EBADF;
+    }
+    #[cfg(feature = "smoltcp-net")]
+    {
+        let process = process();
+        let connection = match system.ipc.connection_mut_in(process, handle as u32, Rights::WRITE) {
+            Ok(connection) => connection,
+            Err(err) => return error_code(err),
+        };
+        announce_handle(1, "the program sends on handle", handle as u32);
+        match crate::drivers::net::with_network(|network| network.send(connection, bytes)) {
+            Some(Some(written)) => written as i64,
+            _ => EAGAIN,
+        }
     }
 }
 
@@ -534,6 +545,13 @@ fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
+    #[cfg(not(feature = "smoltcp-net"))]
+    {
+        let _ = (system, handle, bytes);
+        return EBADF;
+    }
+    #[cfg(feature = "smoltcp-net")]
+    {
     let process = process();
     let connection = match system.ipc.connection_mut_in(process, handle as u32, Rights::READ) {
         Ok(connection) => connection,
@@ -564,6 +582,7 @@ fn net_recv(handle: i64, pointer: usize, length: usize) -> i64 {
         Some(Some(read)) => read as i64,
         _ => EAGAIN,
     }
+    }
 }
 
 fn net_close(handle: i64) -> i64 {
@@ -581,7 +600,10 @@ fn net_close(handle: i64) -> i64 {
         .connection_mut_in(process, handle as u32, Rights::READ)
         .is_ok();
     if names_connection {
+        #[cfg(feature = "smoltcp-net")]
         crate::drivers::net::with_network(|network| network.close_for_program());
+        #[cfg(not(feature = "smoltcp-net"))]
+        let _ = handle;
     }
     match system.close(handle as u32) {
         Ok(()) => 0,
