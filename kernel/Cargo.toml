@@ -35,5 +35,6 @@ smoltcp = { version = "0.14.0", default-features = false, optional = true, featu
     "proto-dns",
 ] }
 ring = { path = "../crates/ring" }
+usb = { package = "lubb-usb", path = "../crates/usb" }
 abi = { package = "lubb-abi", path = "../crates/abi" }
 memory = { package = "lubb-memory", path = "../crates/memory" }

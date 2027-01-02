@@ -53,6 +53,7 @@ version = "0.1.0"
 dependencies = [
  "lubb-abi",
  "lubb-memory",
+ "lubb-usb",
  "ring",
  "smoltcp",
 ]
@@ -69,6 +70,10 @@ dependencies = [
  "lubb-elf",
  "lubb-kernel",
 ]
+
+[[package]]
+name = "lubb-usb"
+version = "0.1.0"
 
 [[package]]
 name = "managed"

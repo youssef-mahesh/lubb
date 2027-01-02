@@ -202,12 +202,12 @@ this cost two of them. The rules that came out of it:
   artifact check still passes.
 - If a non-obvious choice was made: there is an ADR for it, with its revisit conditions.
 
-## Known debt: the kernel crate has no host-test harness
+## Where the pure logic is tested, and what still is not
 
-`kernel` has no `tests/` directory, no `#[cfg(test)]` modules and no
-dev-dependencies. Everything in it is proved by a boot, which is the right proof
-for a driver talking to real hardware but a poor one for logic that does not
-touch a device - a name parser, a signature rule, a FAT arithmetic.
+`kernel` has no `tests/` directory and no dev-dependencies. Everything in it is
+proved by a boot, which is the right proof for a driver talking to real hardware
+but a poor one for logic that does not touch a device - a name parser, a
+signature rule, a FAT arithmetic.
 
 It was paid for once already. On 2 January 2027 a 16-bit mask on the AHCI port
 signature turned an optical drive into a disk, and the only way to see it was to
@@ -215,15 +215,21 @@ boot: the fix now carries a check that prints on every boot
 (`ahci: the signature rule holds: a drive is a disk, an ATAPI device is not`),
 which is a boot-time test standing in for a unit test.
 
-The debt is recorded rather than silently accepted: the first piece of kernel
-logic that is pure should come with a host harness, `cargo test -p lubb-kernel
---target x86_64-unknown-linux-gnu` over an in-memory `Blocks`, and this section
-should be deleted in the commit that adds it.
+The answer is not to test the kernel crate on the host - it is `no_std`, it is
+built for `x86_64-unknown-none`, and it writes port registers - but to move the
+logic that has no device in it into a crate that can be. `crates/usb`
+(`lubb-usb`) is the first: descriptor walks, event decoding, context size,
+scratchpad counts and the port state decision, with no port I/O and no unsafe,
+tested on the host.
 
-That piece has now arrived and the debt was not paid: the long-name and path
-code in `src/fs.rs` (`scan`, `find_path`, `checksum_of`) landed proved by boots
-only - three names read through the volume and one damaged image whose long name
-must stop resolving - because the harness is a change of its own and the
-filesystem work was already the long pole. It is the next candidate for the
-harness, and its inputs are pure bytes, which is exactly what an in-memory
-`Blocks` gives.
+    cargo test -p lubb-usb --target x86_64-unknown-linux-gnu
+
+That harness paid for itself on the boot after it was written: the scratchpad
+count read bits 4:0 of HCSPARAMS2, which are the isochronous scheduling
+threshold, and reported fifteen scratchpad buffers on QEMU's controller, which
+wants none. The test now carries that value.
+
+What is still boot-proved only: the long-name and path code in `src/fs.rs`, and
+everything in `drivers/` that touches a controller. The next candidate for the
+same treatment is `src/fs.rs`'s name assembly, which takes bytes and returns
+names and needs nothing else.

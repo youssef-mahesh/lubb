@@ -406,6 +406,41 @@ pub fn probe(bar: u64) -> Summary {
     // numbers are USB 2 because they read zero is a guess, and this driver
     // does not run on guesses about which port a keyboard is on.
     let hccparams1 = registers.read(0x10);
+    // What the controller says about its own layout, read before a slot is
+    // asked for. This driver lays out 32-byte contexts and sets up no scratchpad
+    // buffers; a controller that declares otherwise would be driven into memory
+    // it does not own and would answer with a parameter error that says nothing
+    // about why. So the declaration is printed on every boot, and a controller
+    // that declares something else is not driven at all until this code can lay
+    // it out - a refusal that names the register is worth more than a fault that
+    // does not.
+    let context = usb::controller::context_bytes(hccparams1);
+    let scratchpads = usb::controller::scratchpad_count(registers.read(0x08));
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("xhci: contexts ")
+        .push_u64(context as u64)
+        .push_str(" bytes each, scratchpad buffers ")
+        .push_u64(scratchpads as u64)
+        .push_str(", scratchpad array ")
+        .push_u64(usb::controller::scratchpad_array_bytes(scratchpads) as u64)
+        .push_str(" bytes\n");
+    line(text.as_str().as_bytes());
+    if context != 32 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("xhci: DEFECT, this controller declares ")
+            .push_u64(context as u64)
+            .push_str("-byte contexts and this driver lays out 32-byte ones, so nothing is driven\n");
+        line(text.as_str().as_bytes());
+        return nothing;
+    }
+    if scratchpads != 0 {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("xhci: DEFECT, this controller wants ")
+            .push_u64(scratchpads as u64)
+            .push_str(" scratchpad buffers and this driver sets none up, so nothing is driven\n");
+        line(text.as_str().as_bytes());
+        return nothing;
+    }
     if hccparams1 & (1 << 16) != 0 {
         let mut offset = ((hccparams1 >> 16) & 0xffff) as usize * 4;
         let mut guard = 0;
@@ -707,6 +742,43 @@ fn set_byte(physical: usize, offset: usize, value: u8) {
     unsafe { core::ptr::write_volatile(crate::memory::direct(physical + offset) as *mut u8, value) }
 }
 
+/// The bytes a device sent, sixteen to a line in hex. Printed rather than kept,
+/// because a walk over descriptors that goes wrong is a walk over bytes nobody
+/// has looked at.
+fn dump_hex(label: &str, physical: usize, length: usize) {
+    line(label.as_bytes());
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut at = 0usize;
+    while at < length {
+        let mut row = [b' '; 16 * 3];
+        let mut used = 0usize;
+        let mut index = 0usize;
+        while index < 16 && at + index < length {
+            let byte = get_byte(physical, at + index);
+            row[used] = DIGITS[(byte >> 4) as usize];
+            row[used + 1] = DIGITS[(byte & 0xf) as usize];
+            used += 3;
+            index += 1;
+        }
+        line(&row[..used]);
+        at += 16;
+    }
+}
+
+/// The largest configuration descriptor set this driver will read. A stick's
+/// is a few dozen bytes; the bound is a stick that lies, not a device this
+/// driver means to support.
+const CONFIGURATION_BYTES: usize = 512;
+
+fn walk_reason(reason: usb::Walk) -> &'static str {
+    match reason {
+        usb::Walk::TooShort => "fewer bytes than the descriptor's own header",
+        usb::Walk::NotThatKind => "the bytes are not a configuration descriptor",
+        usb::Walk::Truncated => "it says it is longer than the bytes that arrived",
+        usb::Walk::BadLength(_) => "a length field points past the end of it",
+    }
+}
+
 fn get_byte(physical: usize, offset: usize) -> u8 {
     // SAFETY: as above.
     unsafe { core::ptr::read_volatile(crate::memory::direct(physical + offset) as *const u8) }
@@ -840,24 +912,49 @@ fn control_in(
     // Doorbell for this slot, endpoint one: endpoint zero is target one.
     registers.write(doorbell_array + 4 * slot as usize, 1);
 
+    // The wait is bounded in milliseconds, not in iterations: a count of polls
+    // says something different on every machine, and a controller that never
+    // completes looks exactly like one that completed with a success code until
+    // something says otherwise. The line printed when the wait runs out carries
+    // the ring's own position, so a dead end is evidence.
+    let started = crate::machine::millis();
     let mut polls = 0u32;
-    while polls < 1_000_000 {
+    loop {
         if let Some((status, control)) = rings.pop_event() {
-            if (control >> 10) & 0x3f == TRB_TRANSFER_EVENT {
-                let code = (status >> 24) & 0xff;
+            let event = usb::event::decode(status, control);
+            if event.kind == usb::event::TRANSFER {
                 let mut text = abi::fmt::Buf::new();
                 text.push_str("xhci: transfer event, code ")
-                    .push_u64(code as u64)
-                    .push_str(", ")
-                    .push_u64((status & 0xffffff) as u64)
+                    .push_u64(event.code as u64)
+                    .push_str(" (")
+                    .push_str(usb::event::code_name(event.code))
+                    .push_str("), ")
+                    .push_u64(event.remaining as u64)
                     .push_str(" bytes left\n");
                 line(text.as_str().as_bytes());
-                return code == 1;
+                return event.succeeded();
             }
         }
         polls += 1;
+        if crate::machine::millis().saturating_sub(started) > 500 {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("xhci: DEFECT, no completion after ")
+                .push_u64(crate::machine::millis().saturating_sub(started))
+                .push_str(" ms and ")
+                .push_u64(polls as u64)
+                .push_str(" polls, event ring at 0x")
+                .push_hex(rings.event as u64)
+                .push_str(" head ")
+                .push_u64(rings.event_index as u64)
+                .push_str(" cycle ")
+                .push_u64(rings.event_cycle as u64)
+                .push_str(", transfer trb ")
+                .push_u64(rings.transfer_index as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            return false;
+        }
     }
-    false
 }
 
 /// A control transfer with no data stage: a setup packet and a status stage
@@ -2106,59 +2203,92 @@ fn prepare_disk(
         return None;
     }
 
-    // The descriptors, walked by their own lengths: a walk that assumes a fixed
-    // stride reads a string descriptor as an endpoint.
-    let mut at = 0usize;
-    let mut storage = false;
-    let mut in_address = 0u8;
-    let mut in_max = 0usize;
-    let mut out_address = 0u8;
-    let mut out_max = 0usize;
-    while at + 2 <= total {
-        let length = get_byte(buffer, at) as usize;
-        let kind = get_byte(buffer, at + 1);
-        if length < 2 {
-            break;
-        }
-        if kind == 4 {
-            let class = get_byte(buffer, at + 5);
-            let subclass = get_byte(buffer, at + 6);
-            let protocol = get_byte(buffer, at + 7);
-            if class == 8 && subclass == 6 && protocol == 0x50 {
-                storage = true;
-                // The identity this driver matched on, printed rather than
-                // implied: mass storage, SCSI transparent command set, bulk-only
-                // transport. A log that says "port 1 is a disk" without these
-                // three bytes is a log that asks to be trusted.
-                let mut text = abi::fmt::Buf::new();
-                text.push_str("usb: mass storage initialised: interface class ")
-                    .push_u64(class as u64)
-                    .push_str(" subclass ")
-                    .push_u64(subclass as u64)
-                    .push_str(" protocol ")
-                    .push_hex(protocol as u64)
-                    .push_str(", so this is a bulk-only disk\n");
-                line(text.as_str().as_bytes());
-            }
-        } else if kind == 5 && storage {
-            let address = get_byte(buffer, at + 2);
-            let attributes = get_byte(buffer, at + 3);
-            let packet = get_byte(buffer, at + 4) as usize | ((get_byte(buffer, at + 5) as usize) << 8);
-            if attributes & 3 == 2 {
-                if address & 0x80 != 0 {
-                    in_address = address;
-                    in_max = packet & 0x7ff;
-                } else {
-                    out_address = address;
-                    out_max = packet & 0x7ff;
-                }
-            }
-        }
-        at += length;
-    }
-    if !storage || in_address == 0 || out_address == 0 {
+    // The bytes themselves, sixteen to a line, before anything is made of them:
+    // a walk can only be checked against what the device sent, and on a machine
+    // nobody here can boot the log is the only copy of that.
+    dump_hex("usb: the configuration descriptor, as it arrived", buffer, total.min(128));
+
+    // The descriptors, walked by their own lengths in a crate that is tested on
+    // the host: a walk that assumes a fixed stride reads a superspeed companion
+    // descriptor as an endpoint, and that mistake is cheap to make and hard to
+    // see on a boot.
+    if total > CONFIGURATION_BYTES {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("usb: DEFECT, port ")
+            .push_u64(port as u64)
+            .push_str(" sent a configuration of ")
+            .push_u64(total as u64)
+            .push_str(" bytes, past the ")
+            .push_u64(CONFIGURATION_BYTES as u64)
+            .push_str(" this driver reads\n");
+        line(text.as_str().as_bytes());
         return None;
     }
+    let mut bytes = [0u8; CONFIGURATION_BYTES];
+    for at in 0..total {
+        bytes[at] = get_byte(buffer, at);
+    }
+    let configuration = match usb::descriptor::configuration(&bytes[..total]) {
+        Ok(configuration) => configuration,
+        Err(reason) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: DEFECT, the configuration descriptor does not walk: ")
+                .push_str(walk_reason(reason))
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            return None;
+        }
+    };
+    let interface = match configuration.storage() {
+        Some(interface) => *interface,
+        None => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("usb: port ")
+                .push_u64(port as u64)
+                .push_str(" is not a bulk-only disk: interface class ")
+                .push_u64(configuration.interfaces[0].class as u64)
+                .push_str(" subclass ")
+                .push_u64(configuration.interfaces[0].subclass as u64)
+                .push_str(" protocol ")
+                .push_hex(configuration.interfaces[0].protocol as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+            return None;
+        }
+    };
+    // The identity this driver matched on, printed rather than implied: mass
+    // storage, SCSI transparent command set, bulk-only transport. A log that
+    // says "port 1 is a disk" without these three bytes is a log that asks to
+    // be trusted.
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("usb: mass storage initialised: interface class ")
+        .push_u64(interface.class as u64)
+        .push_str(" subclass ")
+        .push_u64(interface.subclass as u64)
+        .push_str(" protocol ")
+        .push_hex(interface.protocol as u64)
+        .push_str(", so this is a bulk-only disk\n");
+    line(text.as_str().as_bytes());
+
+    let (in_address, in_max, out_address, out_max) =
+        match (interface.bulk_in(), interface.bulk_out()) {
+            (Some(input), Some(output)) => (
+                input.address,
+                input.max_packet,
+                output.address,
+                output.max_packet,
+            ),
+            _ => {
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("usb: DEFECT, port ")
+                    .push_u64(port as u64)
+                    .push_str(" is a disk without both bulk endpoints: ")
+                    .push_u64(interface.endpoint_count as u64)
+                    .push_str(" endpoints\n");
+                line(text.as_str().as_bytes());
+                return None;
+            }
+        };
     let mut text = abi::fmt::Buf::new();
     text.push_str("usb: port ")
         .push_u64(port as u64)

@@ -1,0 +1,8 @@
+[package]
+name = "lubb-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lubb: the parts of USB and xHCI that are pure logic, and their host tests."
+
+[dependencies]
