@@ -60,6 +60,10 @@ for tree in vendor/*/; do
     family="unknown"
     grep -q 'Permission is hereby granted, free of charge' "$licence" && family="MIT"
     grep -q 'Redistribution and use in source and binary forms' "$licence" && family="BSD"
+    # 0BSD is the BSD family with the attribution clause removed, so it carries
+    # neither of the phrases above and used to be reported as unknown. The
+    # limine protocol header is 0BSD and the user's own rule allows it.
+    grep -q 'Permission to use, copy, modify, and/or distribute this software for any' "$licence" && family="0BSD"
     grep -q 'Apache License' "$licence" && family="Apache-2.0"
     echo "    $tree: $family ($licence)"
     if [ "$family" = "unknown" ]; then
