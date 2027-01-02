@@ -1519,6 +1519,7 @@ fn arm() {
 /// Called from the timer interrupt: takes any report the keyboard has sent,
 /// feeds it into the same key ring the 8042 feeds, and arms the next transfer.
 static CALLS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
+static EMPTY: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
 
 pub fn poll() {
     let calls = CALLS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
@@ -1529,6 +1530,8 @@ pub fn poll() {
             .push_u64(events)
             .push_str(", reports ")
             .push_u64(reports)
+            .push_str(", empty completions ")
+            .push_u64(EMPTY.load(::core::sync::atomic::Ordering::Relaxed))
             .push_str("\n");
         line(text.as_str().as_bytes());
         // What the controller thinks of the endpoint, read back from its own
@@ -1595,7 +1598,23 @@ pub fn poll() {
             let usage = unsafe {
                 core::ptr::read_volatile(crate::memory::direct(keyboard.report + 2) as *const u8)
             };
+            // A completion that moved no bytes is not a report, whatever its
+            // code says: the emulator's keyboard answers an armed IN with a
+            // zero-length packet when it has nothing to send, and counting
+            // those as reports made sixteen "reports" of all zeros look like a
+            // keyboard whose keys were being read and discarded.
+            let moved = 8usize.saturating_sub((status & 0xffffff) as usize);
+            if moved == 0 {
+                EMPTY.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+                arm();
+                return;
+            }
             REPORTS.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+            // The whole report and the event's own length, not only the key
+            // byte: a report of eight zero bytes and a completion that moved
+            // no bytes look the same through the key byte, and they mean
+            // different things - a keyboard nobody pressed, or a completion
+            // that was not a report.
             let mut text = abi::fmt::Buf::new();
             text.push_str("usb: report modifiers ")
                 .push_hex(unsafe {
@@ -1603,7 +1622,20 @@ pub fn poll() {
                 } as u64)
                 .push_str(", key ")
                 .push_u64(usage as u64)
-                .push_str("\n");
+                .push_str(", event moved ")
+                .push_u64((8 - (status & 0xffffff)) as u64)
+                .push_str(" bytes on slot ")
+                .push_u64(((control >> 24) & 0xff) as u64)
+                .push_str(" endpoint ")
+                .push_u64(((control >> 16) & 0x1f) as u64)
+                .push_str(", raw");
+            for index in 0..8 {
+                let byte = unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(keyboard.report + index) as *const u8)
+                };
+                text.push_str(" ").push_hex(byte as u64);
+            }
+            text.push_str("\n");
             line(text.as_str().as_bytes());
             if usage != keyboard.held {
                 if let Some(scancode) = scancode_for(usage) {
