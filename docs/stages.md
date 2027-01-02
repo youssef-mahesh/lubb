@@ -93,6 +93,24 @@ path is polled, not interrupt-driven; the TCP side is one handshake, one request
 one 512-byte response, with no retransmission or segmentation beyond that; and the
 half-close the emulator's own service leaves open is legal and is reported as such.
 
+**The stack above is gone, and the numbers above are the record of what it did.**
+The hand-written ARP, DHCP, DNS, TCP and HTTP were deleted in f9946cd; smoltcp
+(MIT) is the card's only owner now, and a program reaches it through three
+syscalls. What the same stage prints today, from one boot:
+
+    net: the address is 10.0.2.15 after 40 ms
+    net: the name resolves to 104.20.23.154 after 72 ms
+    net: connected to 104.20.23.154:443 after 1021 ms
+    net: the program's connection is handle 7
+    tls: handshake complete over the socket: TLSv1.3, TLS1-3-AES-256-GCM-SHA384, 1 attempts, checked against example.com
+
+Timing, measured the same way each time (power-on to the fetched page painted,
+QEMU 512M, e1000e through `-netdev`/`-device`, this host): **18 seconds** with
+`no-selftests` on the kernel command line, 59 seconds with the kernel's own
+disk self-tests in the same boot. Both are emulation on a developer host, not
+the machine: a headline boot number for the real hardware is not available
+until the real hardware boots it.
+
 ## 4. The filesystem on a real disk, end to end
 
 **Done on the USB stick, which is the disk a real machine boots from.** The bulk-only
