@@ -438,98 +438,39 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
-    // With the smoltcp feature on, the program's connect is smoltcp's: the
-    // hand-written stack below stays compiled but is not reached from here.
+    // A program's connect is the maintained stack's, and there is no other one:
+    // the hand-written connect this used to fall through to is gone, with its
+    // rings and its own ARP, DHCP, DNS and TCP. One owner for the card.
     #[cfg(feature = "smoltcp-net")]
     {
-        if let Ok(text) = core::str::from_utf8(name) {
-            let opened = crate::drivers::net::with_network(|network| {
-                network.connect_for_program(text, port as u16)
-            });
-            if let Some(Some(connection)) = opened {
-                let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
-                return match system.ipc.install_connection_in(process(), connection, rights) {
-                    Ok(handle) => {
-                        // The handle is the program's whole view of the
-                        // connection, so it is printed once here and again on
-                        // the first send and the first receive: three lines
-                        // with the same number are what shows the program kept
-                        // one connection across three syscalls.
-                        announce_handle(0, "the program's connection is handle", handle);
-                        handle as i64
-                    }
-                    Err(err) => error_code(err),
-                };
+        let Ok(text) = core::str::from_utf8(name) else {
+            return EINVAL;
+        };
+        let opened = crate::drivers::net::with_network(|network| {
+            network.connect_for_program(text, port as u16)
+        });
+        let Some(Some(connection)) = opened else {
+            return EAGAIN;
+        };
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
+        return match system.ipc.install_connection_in(process(), connection, rights) {
+            Ok(handle) => {
+                // The handle is the program's whole view of the connection, so
+                // it is printed once here and again on the first send and the
+                // first receive: three lines with the same number are what
+                // shows the program kept one connection across three syscalls.
+                announce_handle(0, "the program's connection is handle", handle);
+                handle as i64
             }
-            return EBADF;
-        }
+            Err(err) => error_code(err),
+        };
     }
-    #[allow(unreachable_code)]
-    let opened = crate::drivers::net::with_network(|network| {
-        let mut said = abi::fmt::Buf::new();
-        said.push_str("net: a program asked for ")
-            .push_str(core::str::from_utf8(name).unwrap_or("?"))
-            .push_str(" on port ")
-            .push_u64(port as u64)
-            .push_str("\n");
-        crate::drivers::net::announce(said.as_str().as_bytes());
-        match network.resolve(name) {
-            Some(peer) => {
-                let mut said = abi::fmt::Buf::new();
-                said.push_str("net: that name is ")
-                    .push_u64(peer[0] as u64)
-                    .push_str(".")
-                    .push_u64(peer[1] as u64)
-                    .push_str(".")
-                    .push_u64(peer[2] as u64)
-                    .push_str(".")
-                    .push_u64(peer[3] as u64)
-                    .push_str(", opening\n");
-                crate::drivers::net::announce(said.as_str().as_bytes());
-                network.report_rings("before the handshake");
-                // A port of its own: 40001 is the one the boot chain's own fetch
-                // uses, and reusing it in the same boot put a fresh SYN on a port
-                // the network still had a closed connection on. The dumps side by
-                // side are what showed it - same source port, different sequence,
-                // and only one of the two was answered.
-                // A source port per connection. One port for every connection
-                // looked fine until a second one was opened in the same boot: the
-                // network still had the first one's closed connection on 45000 and
-                // dropped the new SYN, which is exactly what the boot chain's own
-                // fetch taught once already.
-                static mut NEXT_PORT: u16 = 45000;
-                let our_port = unsafe {
-                    let port = NEXT_PORT;
-                    NEXT_PORT = if NEXT_PORT >= 45999 { 45000 } else { NEXT_PORT + 1 };
-                    port
-                };
-                let opened = network.connect(peer, port as u16, our_port);
-                network.report_rings("after the handshake");
-                crate::drivers::net::announce(if opened.is_some() {
-                    b"net: the handshake completed\n"
-                } else {
-                    b"net: the handshake did not complete\n"
-                });
-                opened
-            }
-            None => {
-                crate::drivers::net::announce(b"net: that name did not resolve\n");
-                None
-            }
-        }
-    });
-    match opened {
-        Some(Some(connection)) => {
-            // A connection is sendable and receivable and handable on, and
-            // nothing else: no right to close another program's connection, no
-            // right to reach the card.
-            let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
-            match system.ipc.install_connection_in(process(), connection, rights) {
-                Ok(handle) => handle as i64,
-                Err(err) => error_code(err),
-            }
-        }
-        _ => EAGAIN,
+    // Without the maintained stack there is no network for a program at all,
+    // and saying so is better than a handle that cannot work.
+    #[cfg(not(feature = "smoltcp-net"))]
+    {
+        let _ = (name, port);
+        EBADF
     }
 }
 
