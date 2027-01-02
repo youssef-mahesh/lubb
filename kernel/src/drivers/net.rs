@@ -842,7 +842,15 @@ pub mod program {
         // SAFETY: as in `send`.
         let program = unsafe { (*core::ptr::addr_of_mut!(PROGRAM)).as_mut() }?;
         let mut device = CardDevice::new(card);
-        for _ in 0..64 {
+        // One poll per call, not sixty-four. A caller that has nothing to do
+        // until bytes arrive polls again - that is what a poll is - and each of
+        // those calls costs one pass over the card's rings. Sixty-four here
+        // multiplied that by sixty-four inside the kernel, and a TLS read that
+        // waited for a slow server spent 56 seconds of a boot in this loop:
+        // "2001 empty polls at the end", measured on the stylesheet fetch. The
+        // loop stays at one because the first version of this returned after
+        // 64 passes and a program could not tell a slow peer from a silent one.
+        for _ in 0..1 {
             program.interface.poll(now(), &mut device, &mut program.sockets);
             let connection = program.sockets.get_mut::<tcp::Socket>(program.socket);
             if connection.can_recv() {
