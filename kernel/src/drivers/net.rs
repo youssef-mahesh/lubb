@@ -1565,6 +1565,16 @@ pub fn start(bar: u64) {
     #[cfg(feature = "smoltcp-net")]
     {
         fit::run(&mut card);
+        // The card is held for programs on this path too. With the feature on,
+        // a program's connect belongs to smoltcp, and smoltcp needs the card
+        // reachable from the syscall path - which is what holding it means. The
+        // hand-written chain below does not run: one live path to the card.
+        hold(Network {
+            card,
+            mac,
+            gateway_mac: [0, 0, 0, 0, 0, 0],
+            our_ip: [0, 0, 0, 0],
+        });
         return;
     }
 
@@ -1969,6 +1979,23 @@ fn hold(network: Network) {
 
 /// The network, for a caller that needs it. `None` before the chain has run and
 /// on a machine with no card, which is the honest answer in both cases.
+impl Network {
+    /// The card, for a caller that drives it with another stack. The syscall
+    /// path is the only caller: with the smoltcp feature on, a program's
+    /// connect belongs to smoltcp and needs the card itself, not the
+    /// hand-written stack's view of it.
+    pub fn card(&mut self) -> &mut Card {
+        &mut self.card
+    }
+
+    /// A program's connect, with smoltcp doing the work. Here rather than in
+    /// the syscall layer so the card never leaves this module.
+    #[cfg(feature = "smoltcp-net")]
+    pub fn connect_for_program(&mut self, name: &str, port: u16) -> i64 {
+        program::connect(&mut self.card, name, port)
+    }
+}
+
 pub fn with_network<R>(body: impl FnOnce(&mut Network) -> R) -> Option<R> {
     // SAFETY: written once before ring 3 and read only from the syscall path,
     // on one core. A second writer would be a second boot.
@@ -2419,6 +2446,187 @@ pub mod smoltcp_device {
         let ticks = crate::boot::rdtsc();
         let per_millisecond = 2_304_214u64; // printed by the program at boot
         Instant::from_millis((ticks / per_millisecond) as i64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The program's own path: a blocking connect served by smoltcp.
+//
+// Step one of making smoltcp the one socket layer. The hand-written stack is
+// still compiled and still answers send and receive; what changes here is that a
+// program's connect is resolved, dialled and established by smoltcp, and says so
+// with the milliseconds it took. The connection is closed before this returns
+// because nothing yet holds it across syscalls - step two is exactly that - and
+// a handle that pretended otherwise would be a handle a program could not use.
+#[cfg(feature = "smoltcp-net")]
+pub mod program {
+    use super::smoltcp_device::{now, CardDevice};
+    use super::{line, Card};
+    use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
+    use smoltcp::socket::{dhcpv4, dns, tcp};
+    use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, Ipv4Address};
+
+    const DNS_SERVER: [u8; 4] = [10, 0, 2, 3];
+    const STAGE_BUDGET_MS: u64 = 8_000;
+
+    fn say(text: &str) {
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("net: ").push_str(text).push_str("\n");
+        line(out.as_str().as_bytes());
+    }
+
+    fn say_stage(label: &str, address: Ipv4Address, milliseconds: u64) {
+        let mut out = abi::fmt::Buf::new();
+        out.push_str("net: ")
+            .push_str(label)
+            .push_str(" ")
+            .push_str(ipv4_text(address).as_str())
+            .push_str(" after ")
+            .push_u64(milliseconds)
+            .push_str(" ms\n");
+        line(out.as_str().as_bytes());
+    }
+
+    fn ipv4_text(address: Ipv4Address) -> abi::fmt::Buf {
+        let octets = address.octets();
+        let mut out = abi::fmt::Buf::new();
+        for (index, octet) in octets.iter().enumerate() {
+            if index > 0 {
+                out.push_str(".");
+            }
+            out.push_u64(*octet as u64);
+        }
+        out
+    }
+
+    fn as_v4(address: IpAddress) -> Option<Ipv4Address> {
+        match address {
+            IpAddress::Ipv4(v4) => Some(v4),
+            _ => None,
+        }
+    }
+
+    fn elapsed_ms(started: u64) -> u64 {
+        super::milliseconds(crate::boot::rdtsc() - started)
+    }
+
+    fn budget() -> u64 {
+        STAGE_BUDGET_MS * super::TICKS_PER_MILLISECOND
+    }
+
+    /// Connect a program's name and port, with smoltcp doing the address, the
+    /// name and the handshake. Returns 1 for a connection that was established
+    /// and closed here, or a negative error.
+    pub fn connect(card: &mut Card, name: &str, port: u16) -> i64 {
+        let mac = card.mac;
+        let mut device = CardDevice::new(card);
+        let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        let mut interface = Interface::new(config, &mut device, now());
+        interface.set_any_ip(true);
+
+        let mut storage = [SocketStorage::EMPTY; 4];
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut queries = [None, None];
+        let mut http_rx = [0u8; 2048];
+        let mut http_tx = [0u8; 512];
+
+        let dhcp = sockets.add(dhcpv4::Socket::new());
+        let started = crate::boot::rdtsc();
+        let mut address = None;
+        while crate::boot::rdtsc() - started < budget() {
+            interface.poll(now(), &mut device, &mut sockets);
+            if let Some(dhcpv4::Event::Configured(lease)) =
+                sockets.get_mut::<dhcpv4::Socket>(dhcp).poll()
+            {
+                address = Some(lease.address.address());
+                let cidr = lease.address;
+                interface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    let _ = addrs.push(smoltcp::wire::IpCidr::Ipv4(cidr));
+                });
+                if let Some(gateway) = lease.router {
+                    let _ = interface.routes_mut().add_default_ipv4_route(gateway);
+                }
+                break;
+            }
+        }
+        let Some(address) = address else {
+            say("DEFECT, smoltcp never got an address from dhcp for a program");
+            return -1;
+        };
+        say_stage("the address is", address, elapsed_ms(started));
+
+        let servers = [IpAddress::v4(DNS_SERVER[0], DNS_SERVER[1], DNS_SERVER[2], DNS_SERVER[3])];
+        let dns_socket = sockets.add(dns::Socket::new(&servers, &mut queries[..]));
+        let started = crate::boot::rdtsc();
+        let query = loop {
+            if crate::boot::rdtsc() - started > budget() {
+                say("DEFECT, the dns query for a program never finished");
+                return -2;
+            }
+            interface.poll(now(), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<dns::Socket>(dns_socket);
+            if let Ok(handle) = socket.start_query(interface.context(), name, DnsQueryType::A) {
+                break handle;
+            }
+        };
+        let peer = loop {
+            if crate::boot::rdtsc() - started > budget() {
+                say("DEFECT, the dns answer for a program never arrived");
+                return -3;
+            }
+            interface.poll(now(), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<dns::Socket>(dns_socket);
+            match socket.get_query_result(query) {
+                Ok(addresses) => {
+                    if let Some(first) = addresses.first().and_then(|a| as_v4(*a)) {
+                        break first;
+                    }
+                }
+                Err(_) => {}
+            }
+        };
+        say_stage("the name resolves to", peer, elapsed_ms(started));
+
+        let socket = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut http_rx[..]),
+            tcp::SocketBuffer::new(&mut http_tx[..]),
+        ));
+        let started = crate::boot::rdtsc();
+        loop {
+            if crate::boot::rdtsc() - started > budget() {
+                say("DEFECT, the connect to a program's peer never completed");
+                return -4;
+            }
+            interface.poll(now(), &mut device, &mut sockets);
+            let connection = sockets.get_mut::<tcp::Socket>(socket);
+            if connection.is_active() {
+                let mut out = abi::fmt::Buf::new();
+                out.push_str("net: connected to ")
+                    .push_str(ipv4_text(peer).as_str())
+                    .push_str(":")
+                    .push_u64(port as u64)
+                    .push_str(" after ")
+                    .push_u64(elapsed_ms(started))
+                    .push_str(" ms\n");
+                line(out.as_str().as_bytes());
+                connection.close();
+                for _ in 0..200 {
+                    interface.poll(now(), &mut device, &mut sockets);
+                }
+                say("the connection was closed; nothing holds it across syscalls yet");
+                return 1;
+            }
+            if !connection.is_open() && !connection.is_active() {
+                if connection
+                    .connect(interface.context(), (IpAddress::Ipv4(peer), port), 49152)
+                    .is_err()
+                {
+                    say("DEFECT, smoltcp refused to start the connection");
+                    return -5;
+                }
+            }
+        }
     }
 }
 

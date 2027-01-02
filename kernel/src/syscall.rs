@@ -438,6 +438,19 @@ fn net_connect(name_pointer: usize, name_length: usize, port: u32) -> i64 {
     let Some(system) = system() else {
         return EBADF;
     };
+    // With the smoltcp feature on, the program's connect is smoltcp's: the
+    // hand-written stack below stays compiled but is not reached from here.
+    #[cfg(feature = "smoltcp-net")]
+    {
+        if let Ok(text) = core::str::from_utf8(name) {
+            if let Some(handle) = crate::drivers::net::with_network(|network| {
+                network.connect_for_program(text, port as u16)
+            }) {
+                return handle;
+            }
+        }
+    }
+    #[allow(unreachable_code)]
     let opened = crate::drivers::net::with_network(|network| {
         let mut said = abi::fmt::Buf::new();
         said.push_str("net: a program asked for ")
