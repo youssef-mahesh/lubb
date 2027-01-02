@@ -26,6 +26,22 @@ mouse is read at the legacy PS/2 ports and a USB mouse is not read at all. So
 expect a desktop that draws, and expect input to be the part that may not
 arrive.
 
+## Injecting a key under QEMU
+
+`-display none` gives the monitor's `sendkey` no target: the command is accepted
+and nothing arrives at either keyboard, which looks exactly like a driver that
+never reads a key. Measured on 2 January 2027: with `-display none` a key held
+three seconds produced no scancode at all; with `-display vnc=:0` the same boot
+produced the make and break codes for `a` on the 8042:
+
+    DEBUG: scancode 0x1e
+    DEBUG: scancode 0x9e
+
+So a boot that tests input needs a display, even one nobody is watching:
+
+    python3 /workspace/boot2.py ... --cmd "12:sendkey a 3000" ...
+    # with -display vnc=:0 in the QEMU arguments instead of -display none
+
 ## Booting with the stick as the only disk
 
 Measured on 2 January 2027, on a machine with no SATA disk at all - which is the
