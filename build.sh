@@ -72,7 +72,10 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL" "$ISO_ROOT/kernel"
-cp limine.conf "$ISO_ROOT/"
+# The command line the bootloader hands the kernel. Empty by default; a job that
+# wants a boot with the self-tests skipped sets LUBB_CMDLINE=no-selftests, and
+# the boot prints which kind it is either way.
+sed "s/LUBB_CMDLINE_PLACEHOLDER/${LUBB_CMDLINE:-}/" limine.conf > "$ISO_ROOT/limine.conf"
 cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/"
 
 # The notices the licences require travel with the artifact, not only with the

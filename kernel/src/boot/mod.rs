@@ -91,6 +91,16 @@ struct RsdpResponse {
     address: *const u8,
 }
 
+/// The command line Limine was given for this kernel.
+///
+/// Layout and ID from vendor/limine-protocol/include/limine.h (0BSD), the copy
+/// in this tree: { revision, char *cmdline }.
+#[repr(C)]
+struct ExecutableCmdlineResponse {
+    revision: u64,
+    cmdline: *const u8,
+}
+
 #[repr(C)]
 struct FirmwareTypeResponse {
     revision: u64,
@@ -178,6 +188,11 @@ static FIRMWARE_TYPE_REQUEST: Request<FirmwareTypeResponse> =
 #[link_section = ".limine_requests"]
 static TSC_FREQUENCY_REQUEST: Request<TscFrequencyResponse> =
     Request::new(0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31);
+
+#[used]
+#[link_section = ".limine_requests"]
+static EXECUTABLE_CMDLINE_REQUEST: Request<ExecutableCmdlineResponse> =
+    Request::new(0x4b161536e598651e, 0xb390ad4a2f1f303a);
 
 #[used]
 #[link_section = ".limine_requests"]
@@ -312,6 +327,41 @@ impl Timing {
 /// machine is reset, which is what makes "milliseconds since power-on"
 /// possible at all.
 #[inline]
+/// The command line this kernel was started with, if the bootloader answered.
+///
+/// `None` means the bootloader did not answer the request at all, which is a
+/// different fact from an empty command line and is printed as such: one is a
+/// bootloader that does not speak this request, the other is a boot with
+/// nothing on its command line.
+pub fn command_line() -> Option<&'static str> {
+    let response = EXECUTABLE_CMDLINE_REQUEST.get()?;
+    if response.cmdline.is_null() {
+        return Some("");
+    }
+    let mut length = 0usize;
+    // SAFETY: the bootloader points at a NUL-terminated string in memory it
+    // loaded for us; reading until the NUL is the contract.
+    unsafe {
+        while *response.cmdline.add(length) != 0 && length < 4096 {
+            length += 1;
+        }
+        let bytes = ::core::slice::from_raw_parts(response.cmdline, length);
+        ::core::str::from_utf8(bytes).ok()
+    }
+}
+
+/// Whether this boot was told to skip the self-test suite.
+///
+/// One word, `no-selftests`, on the command line. It skips the disk and file
+/// proofs only: the card bring-up, the address, the name lookup and the program
+/// path all still run, and the boot prints which kind of boot it is either way.
+pub fn skip_self_tests() -> bool {
+    match command_line() {
+        Some(line) => line.split_whitespace().any(|word| word == "no-selftests"),
+        None => false,
+    }
+}
+
 pub fn rdtsc() -> u64 {
     let low: u32;
     let high: u32;

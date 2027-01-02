@@ -1437,6 +1437,25 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
     // The window layer sizes a surface against the screen, so it hears the
     // screen's size before anything can ask for one.
     kernel::windows::set_screen(screen.width, screen.height);
+    // Which boot this is, as a fact: the command line the bootloader answered
+    // with, or that it answered nothing. A flag that quietly did nothing would
+    // be worse than a slow boot, so the boot says which kind it is before it
+    // decides anything.
+    match boot::command_line() {
+        Some(line) => {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("boot: the command line is \"").push_str(line).push_str("\"\n");
+            boot::debug_print(text.as_str());
+        }
+        None => boot::debug_print(
+            "boot: the command line response was null - the bootloader did not answer that request\n",
+        ),
+    }
+    if boot::skip_self_tests() {
+        boot::debug_print("boot: the self-tests are skipped by the command line\n");
+    } else {
+        boot::debug_print("boot: the self-tests run\n");
+    }
     // What the kernel actually embedded, before anything else happens. Compare
     // this number with the one `build.sh` prints for the program it just built.
     {
@@ -2190,11 +2209,20 @@ fn kernel_main(handover: boot::Handover, entry_ticks: u64) -> ! {
         // Twenty rounds of the same open/read/seek/read/close/list sequence in
         // one boot, so the path is exercised repeatedly and not once: a driver
         // that only survives its first transaction is not a driver.
-        for round in 0..20 {
-            file_program(round > 0);
+        // The disk and file proofs, and nothing else, are what a boot with
+        // `no-selftests` on its command line skips. Everything around this -
+        // the loader, the capability demonstration, the window process, the
+        // desktop - still runs, because a boot that skipped those would not be
+        // the boot the assertion is about.
+        if boot::skip_self_tests() {
+            boot::debug_print("selftests: skipped by the command line\n");
+        } else {
+            for round in 0..20 {
+                file_program(round > 0);
+            }
+            fixture_tests();
+            raw_sector_tests();
         }
-        fixture_tests();
-        raw_sector_tests();
         // The capability demonstration, from a program: the volume is up here,
         // which the server needs, and the system exists.
         peer::start(&mut system);
