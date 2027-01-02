@@ -20,8 +20,38 @@ with the two lines above it saw the drive on port 0, read the model
 `QEMU HARDDISK`, and mounted 124990 clusters of 512 bytes.
 
 **Read the last section before you boot it.** The desktop appears and its clock
-ticks, and nothing responds to the keyboard or the mouse yet, because there is
-no USB driver. That is expected, not a crash.
+ticks. A keyboard on a USB port is driven by the xHCI controller's HID path,
+which so far has been exercised only against the emulator's own devices; the
+mouse is read at the legacy PS/2 ports and a USB mouse is not read at all. So
+expect a desktop that draws, and expect input to be the part that may not
+arrive.
+
+## Booting with the stick as the only disk
+
+Measured on 2 January 2027, on a machine with no SATA disk at all - which is the
+shape of a desktop whose only disk is NVMe, and the reason this is the test that
+matters before a real boot:
+
+    -device qemu-xhci,id=xhci \
+    -drive if=none,id=u0,format=raw,file=usb-fresh.img \
+    -device usb-storage,drive=u0,bus=xhci.0
+
+The kernel mounted the volume from the USB disk and read its files through it:
+the three names 56, 155 and 56 bytes, and the file an earlier boot had written
+present with its 33 bytes back. The same numbers at 512 MiB of RAM and at 1 GiB.
+
+Then two boots on the same stick, with the test file deleted from the image
+before the first: the first boot wrote it (`fs: wrote a file for the next boot
+and read it back, 1`), the second read it (`fs: the file an earlier boot wrote
+is there, 1`). That is the write path through USB and the persistence across
+boots, not only the mount.
+
+What has not been measured here: anything above 4 GiB of memory. The machine
+this is developed on has 2 GiB, so the largest boot in this repository's logs is
+1 GiB, and no boot here has carried a memory-map entry above the 4 GiB boundary.
+A 16 GiB machine has usable memory up there. That is the part of the path to a
+real boot that no emulator run has touched, and it should be read as unproved
+rather than as working.
 
 ## What you need
 
@@ -109,15 +139,22 @@ faster than an emulator's, and its memory and caches are real.
 
 ## What will not respond, and why
 
-- **The keyboard does nothing.** UEFI gives the machine a framebuffer and then
-  gives it nothing else. After `ExitBootServices` there is no keyboard unless
-  something drives the USB controller and speaks HID, and nothing here does
-  yet.
+- **The keyboard may do nothing.** After `ExitBootServices` there is no keyboard
+  unless something drives the USB controller and speaks HID. This kernel does:
+  the xHCI path addresses a HID device, configures its interrupt IN endpoint and
+  polls it. What it has not met is a real keyboard - the emulator boots in these
+  logs carry a mass storage device and no HID one - so a keyboard that does
+  nothing is the first thing to suspect and the first thing to report.
 - **The mouse does nothing, and the cursor does not move.** The pointer in the
   panel is the PS/2 mouse's, which the kernel reads at the legacy ports; a USB
   mouse is not there.
 - **Nothing can be clicked or typed.** The command bar at the bottom of the
   screen is drawn, not connected.
+- **A device behind a hub is not enumerated.** This driver addresses devices on
+  the controller's root ports. A desktop's keyboard and stick are on root ports,
+  so this costs nothing on such a machine; it is the limit that matters when a
+  machine whose ports are behind a hub turns up, and it is parked for that
+  reason rather than for lack of interest.
 - **The clock is UTC**, because the CMOS real-time clock is read as UTC and
   nothing converts it.
 - **The storage panel says mock volume.** There is no filesystem yet.
