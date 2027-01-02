@@ -41,6 +41,8 @@ pub trait Blocks {
 }
 
 const SECTOR: usize = 512;
+/// The most UTF-16 units a long name can hold: 255 characters.
+const LONG_UNITS: usize = 260;
 /// An entry's cluster number is split across two fields: high word at 20, low
 /// word at 26. The specification keeps them apart so the field offsets of
 /// FAT12 and FAT16 entries still line up.
@@ -220,12 +222,29 @@ impl<B: Blocks> Fat32<B> {
     }
 
     /// Walk the root directory. `each` is called once per live entry, and the
-    /// count of entries walked is returned. The chain is followed rather than
-    /// assuming the root is one cluster, because on a volume this size it is.
+    /// count of entries walked is returned.
     pub fn list(&self, mut each: impl FnMut(&Entry)) -> usize {
+        self.scan(self.root, |entry, _long| each(entry))
+    }
+
+    /// Walk one directory, calling `each` with every live entry and its long
+    /// name as UTF-16 (empty when the entry has none).
+    ///
+    /// The long-name entries sit in front of the short entry they belong to,
+    /// highest sequence number first, thirteen UTF-16 units each, and the last
+    /// one carries 0x40 in its sequence byte. Each also carries the checksum of
+    /// the short name it belongs to, which is how a name assembled from one
+    /// entry is not attached to the next one when a directory has been damaged:
+    /// the run is kept only when its checksum matches the short entry that
+    /// follows it. The layout is the Microsoft FAT specification's, section 6,
+    /// "Long directory entries".
+    fn scan(&self, directory: u32, mut each: impl FnMut(&Entry, &[u16])) -> usize {
         let mut sector = [0u8; SECTOR];
-        let mut cluster = 2u32;
+        let mut cluster = if directory < 2 { self.root } else { directory };
         let mut walked = 0usize;
+        let mut long = [0u16; LONG_UNITS];
+        let mut long_used = 0usize;
+        let mut long_checksum = 0u8;
         loop {
             let first = match self.cluster_sector(cluster) {
                 Some(lba) => lba,
@@ -240,15 +259,59 @@ impl<B: Blocks> Fat32<B> {
                     if sector[base] == 0x00 {
                         return walked;
                     }
-                    let entry = read_entry(&sector, base);
-                    if entry.is_deleted() || entry.is_long_name() {
+                    if sector[base] == 0xe5 {
+                        long_used = 0;
                         continue;
                     }
+                    if sector[base + 11] & 0x3f == 0x0f {
+                        /* A long-name entry. Its sequence byte is 1-based from
+                         * the start of the name; the first one seen carries
+                         * 0x40, so a run starts there and the buffer is
+                         * cleared. */
+                        let sequence = sector[base] & 0x3f;
+                        let checksum = sector[base + 13];
+                        if sector[base] & 0x40 != 0 || checksum != long_checksum {
+                            long_used = 0;
+                            long_checksum = checksum;
+                        }
+                        if sequence == 0 || sequence as usize > LONG_UNITS / 13 {
+                            long_used = 0;
+                            continue;
+                        }
+                        let at = (sequence as usize - 1) * 13;
+                        let mut unit = 0usize;
+                        while unit < 13 {
+                            let offset = match unit {
+                                0..=4 => base + 1 + unit * 2,
+                                5..=10 => base + 14 + (unit - 5) * 2,
+                                _ => base + 28 + (unit - 11) * 2,
+                            };
+                            long[at + unit] = (sector[offset] as u16) | ((sector[offset + 1] as u16) << 8);
+                            unit += 1;
+                        }
+                        long_used = long_used.max(at + 13);
+                        continue;
+                    }
+                    let entry = read_entry(&sector, base);
                     if entry.attributes & 0x08 != 0 {
+                        long_used = 0;
                         continue; // the volume label
                     }
-                    each(&entry);
+                    let named = long_used != 0 && checksum_of(&entry.name) == long_checksum;
+                    /* 0x0000 and 0xFFFF end the name: the rest of the buffer is
+                     * padding the specification fills with 0xFFFF. */
+                    let mut length = if named { long_used } else { 0 };
+                    let mut at = 0usize;
+                    while at < length {
+                        if long[at] == 0 || long[at] == 0xffff {
+                            length = at;
+                            break;
+                        }
+                        at += 1;
+                    }
+                    each(&entry, &long[..length]);
                     walked += 1;
+                    long_used = 0;
                 }
             }
             match self.next_cluster(cluster) {
@@ -257,6 +320,43 @@ impl<B: Blocks> Fat32<B> {
             }
         }
         walked
+    }
+
+    /// Find a path, one component at a time. A component matches an entry's
+    /// long name when it has one and its 8.3 name otherwise, compared without
+    /// regard to ASCII case - which is what a reader expects of a file name and
+    /// what the volume's own tools do. Components are separated by `/`.
+    pub fn find_path(&self, path: &str) -> Option<Entry> {
+        let mut directory = self.root;
+        let mut entry = None;
+        let mut any = false;
+        for component in path.split('/').filter(|part| !part.is_empty()) {
+            any = true;
+            let short = Self::name(component);
+            let mut found: Option<Entry> = None;
+            self.scan(directory, |candidate, long| {
+                if found.is_some() {
+                    return;
+                }
+                if let Some(short) = short {
+                    if candidate.name == short {
+                        found = Some(*candidate);
+                        return;
+                    }
+                }
+                if !long.is_empty() && name_matches(long, component) {
+                    found = Some(*candidate);
+                }
+            });
+            let found = found?;
+            entry = Some(found);
+            directory = found.cluster;
+        }
+        if any {
+            entry
+        } else {
+            None
+        }
     }
 
     /// Find one name in the root directory.
@@ -743,5 +843,46 @@ fn read_entry(sector: &[u8; 512], base: usize) -> Entry {
         attributes: sector[base + ENTRY_ATTRIBUTE],
         cluster: (high << 16) | low,
         size: dword(sector, base + ENTRY_SIZE),
+    }
+}
+
+/// The checksum a long-name entry carries: the short name's eleven bytes added
+/// with a rotate right, which is the Microsoft FAT specification's algorithm
+/// (section 6, "Long directory entries").
+fn checksum_of(name: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for byte in name.iter() {
+        sum = ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(*byte);
+    }
+    sum
+}
+
+/// Whether a long name equals a path component, ignoring ASCII case. Not full
+/// Unicode case folding: this compares UTF-16 units, which is right for every
+/// name a directory on this volume can hold and is named as the limit.
+fn name_matches(long: &[u16], component: &str) -> bool {
+    let mut count = 0usize;
+    for character in component.chars() {
+        let value = match long.get(count) {
+            Some(value) => *value,
+            None => return false,
+        };
+        let wanted = character as u32;
+        if wanted > 0xffff {
+            return false;
+        }
+        if lower(value) != lower(wanted as u16) {
+            return false;
+        }
+        count += 1;
+    }
+    count == long.len()
+}
+
+fn lower(value: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&value) {
+        value + 32
+    } else {
+        value
     }
 }

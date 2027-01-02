@@ -216,7 +216,14 @@ boot: the fix now carries a check that prints on every boot
 which is a boot-time test standing in for a unit test.
 
 The debt is recorded rather than silently accepted: the first piece of kernel
-logic that is pure - the long-name and path code in `src/fs.rs` is the obvious
-candidate - should come with a host harness, `cargo test -p lubb-kernel
+logic that is pure should come with a host harness, `cargo test -p lubb-kernel
 --target x86_64-unknown-linux-gnu` over an in-memory `Blocks`, and this section
 should be deleted in the commit that adds it.
+
+That piece has now arrived and the debt was not paid: the long-name and path
+code in `src/fs.rs` (`scan`, `find_path`, `checksum_of`) landed proved by boots
+only - three names read through the volume and one damaged image whose long name
+must stop resolving - because the harness is a change of its own and the
+filesystem work was already the long pole. It is the next candidate for the
+harness, and its inputs are pure bytes, which is exactly what an in-memory
+`Blocks` gives.

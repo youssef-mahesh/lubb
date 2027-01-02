@@ -240,15 +240,11 @@ pub fn size_of(path: &[u8]) -> usize {
         Ok(text) => text,
         Err(_) => return 0,
     };
-    let name = match Fat32::<Volume>::name(text.trim_end_matches(['\n', '\r', '\0'])) {
-        Some(name) => name,
-        None => return 0,
-    };
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
         None => return 0,
     };
-    match filesystem.find(&name) {
+    match filesystem.find_path(text.trim_end_matches(['\n', '\r', '\0'])) {
         Some(entry) => entry.size as usize,
         None => 0,
     }
@@ -263,18 +259,21 @@ pub fn open(path: &[u8]) -> Result<File, i64> {
     // name from somewhere will have; stripping it here is cheaper than a rule
     // every caller has to remember.
     let text = text.trim_end_matches(['\n', '\r', '\0']);
-    let name = match Fat32::<Volume>::name(text) {
-        Some(name) => name,
-        None => return Err(EINVAL),
-    };
+    /* A path, not an 8.3 name: the filesystem matches each component against
+     * an entry's long name when it has one and its short name otherwise, so
+     * "a long name.txt" and "SUB/a long name.txt" are names a program can use.
+     * A path that names nothing is ENOENT, which is the honest answer: a name
+     * that cannot be found and a name that is malformed are the same thing to
+     * the program that asked. */
     let filesystem = match volume() {
         Some(filesystem) => filesystem,
         None => return Err(ENOENT),
     };
-    let entry = match filesystem.find(&name) {
+    let entry = match filesystem.find_path(text) {
         Some(entry) => entry,
         None => return Err(ENOENT),
     };
+    let name = entry.name;
     if entry.is_directory() {
         return Err(EINVAL);
     }

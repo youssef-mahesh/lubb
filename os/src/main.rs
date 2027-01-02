@@ -893,21 +893,28 @@ fn capability_checks() {
 /// What the reader makes of names that are not 8.3, and of a file inside a
 /// directory.
 ///
-/// Three names for the same 56 bytes on the volume: an 8.3 name at the root,
-/// the same file written with a long name, and the long name inside a
-/// subdirectory. The first is the control - if it does not open, the volume is
-/// not mounted and the other two say nothing. Today the second and third are
-/// refused when the name is parsed, before the disk is touched, and the error
-/// numbers printed here are the "before" of the measurement.
+/// Three names on the volume, each a different way of naming a file: an 8.3
+/// name at the root, a long name at the root written by Limine's own tooling,
+/// and a long name inside a subdirectory. The first is the control - if it does
+/// not open, the volume is not mounted and the other two say nothing. The
+/// numbers printed are bytes read, so a name that opens but resolves to the
+/// wrong entry reads the wrong length. Before long names were read, the second
+/// and third were refused when the name was parsed, before the disk was
+/// touched: 0xea each, which is the "before" of this measurement.
+/// The image's root has no long-named file of its own - LONGNAME.TXT there is
+/// 8.3 - so the root long name is limine.conf, whose 0x0F entry the boot
+/// tooling wrote and whose checksum is therefore not this kernel's own.
 fn names_test() {
     for (label, name) in [
         ("fs: 8.3 name at the root, bytes ", &b"LONGNAME.TXT"[..]),
-        ("fs: long name at the root, error ", &b"a long name.txt"[..]),
-        ("fs: long name in a directory, error ", &b"SUB/a long name.txt"[..]),
+        ("fs: long name at the root, bytes ", &b"limine.conf"[..]),
+        ("fs: long name in a directory, bytes ", &b"SUB/a long name.txt"[..]),
     ] {
         match kernel::files::open(name) {
             Ok(mut file) => {
-                let mut buffer = [0u8; 96];
+                /* Bigger than any of the three files, so the number printed is
+                 * the length the name resolved to and not the buffer's. */
+                let mut buffer = [0u8; 256];
                 let got = kernel::files::read(&mut file, &mut buffer);
                 kernel::memory::print_line(label, got as usize, "");
             }
