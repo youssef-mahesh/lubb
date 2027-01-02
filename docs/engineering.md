@@ -237,3 +237,17 @@ What is still boot-proved only: the long-name and path code in `src/fs.rs`, and
 everything in `drivers/` that touches a controller. The next candidate for the
 same treatment is `src/fs.rs`'s name assembly, which takes bytes and returns
 names and needs nothing else.
+
+## The wheel cannot be proved on this emulator
+
+A PS/2 mouse with a wheel is asked for its fourth packet byte the way
+Microsoft's driver did: three sample-rate changes (200, 100, 80) and then a
+device id read, which answers 3 on a mouse with a wheel. On QEMU's emulated
+mouse the first three are acknowledged and the id command is not answered at
+all - measured on 2 January 2027, `ps2: wheel handshake steps 3 of 4`, with the
+status byte 0x1c at the failure (no output buffer full, no aux data), so it is
+not the driver reading the answer wrongly: there is no answer.
+
+So the wheel stays unproved here, and scroll is driven by keys instead - arrows,
+Home and End - which moves the same page offset a wheel would. The `Scroll`
+event stays in the ABI for the machine that has one.
