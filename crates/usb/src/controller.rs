@@ -40,6 +40,27 @@ pub fn scratchpad_array_bytes(count: u32) -> usize {
     (count as usize * 8 + 63) & !63
 }
 
+/// Where each context sits inside an input or output context, for a controller
+/// that lays out contexts of `bytes` each. Index zero is the input control
+/// context (or, in a device context, the slot context); the endpoints follow in
+/// order, so endpoint n's context is at index n + 1.
+///
+/// The layout is the multiplication nobody notices: at 32 bytes endpoint one IN
+/// is at 128, and at 64 bytes the same endpoint is at 256. A driver that writes
+/// 128 on a controller that declares 64 puts an interrupt endpoint's context
+/// inside the endpoint-zero context and gets a parameter error from a controller
+/// that is behaving correctly.
+pub fn context_at(bytes: usize, index: usize) -> usize {
+    bytes * index
+}
+
+/// Endpoint context index for a device context index: the slot is index zero of
+/// a device context and the endpoints start at one, while a DCI numbers the slot
+/// as one and the endpoints from two.
+pub fn endpoint_context(bytes: usize, dci: u32) -> usize {
+    context_at(bytes, 1 + dci as usize)
+}
+
 /// The device context base address array is one pointer per slot plus one: slot
 /// zero's entry is the scratchpad array, not a device.
 pub fn context_array_bytes(slots: usize) -> usize {
@@ -168,6 +189,41 @@ mod tests {
         assert_eq!(scratchpad_array_bytes(4), 64);
         assert_eq!(scratchpad_array_bytes(8), 64);
         assert_eq!(scratchpad_array_bytes(9), 128);
+    }
+
+    #[test]
+    fn the_layout_moves_every_context_when_the_size_changes() {
+        // 32-byte contexts: control 0, slot 32, endpoint zero 64, endpoint one
+        // in (dci 3) 128 - which is where the driver wrote it before this
+        // function existed, and the reason the 32-byte path still works.
+        assert_eq!(context_at(32, 0), 0);
+        assert_eq!(context_at(32, 1), 32);
+        assert_eq!(context_at(32, 2), 64);
+        assert_eq!(endpoint_context(32, 3), 128);
+        // 64-byte contexts: the same contexts, twice as far apart.
+        assert_eq!(context_at(64, 1), 64);
+        assert_eq!(context_at(64, 2), 128);
+        assert_eq!(endpoint_context(64, 3), 256);
+    }
+
+    #[test]
+    fn no_two_contexts_overlap_at_either_size() {
+        for bytes in [32usize, 64] {
+            let mut seen = [0usize; 34];
+            for index in 0..34 {
+                let at = context_at(bytes, index);
+                assert_eq!(at, index * bytes);
+                assert!(at + bytes <= 4096, "a context runs past the frame");
+                seen[index] = at;
+            }
+            // Every offset is its own: a context written over another is the
+            // fault this layout exists to prevent.
+            for first in 0..seen.len() {
+                for second in (first + 1)..seen.len() {
+                    assert_ne!(seen[first], seen[second]);
+                }
+            }
+        }
     }
 
     #[test]

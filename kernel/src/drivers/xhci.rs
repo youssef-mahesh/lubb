@@ -127,6 +127,9 @@ fn line(bytes: &[u8]) {
 /// what the specification requires and what Linux's xhci-ring does with its
 /// read and write barriers.
 struct Rings {
+    /// The size of one context, which the controller declares and this driver
+    /// no longer assumes: every context offset is a multiple of it.
+    context: usize,
     command: usize,
     event: usize,
     erst: usize,
@@ -148,8 +151,9 @@ struct Rings {
 }
 
 impl Rings {
-    fn new() -> Option<Self> {
+    fn new(context: usize) -> Option<Self> {
         Some(Self {
+            context,
             command: crate::memory::user_frames_contiguous(1).ok()?,
             event: crate::memory::user_frames_contiguous(1).ok()?,
             erst: crate::memory::user_frames_contiguous(1).ok()?,
@@ -429,16 +433,19 @@ pub fn probe(bar: u64) -> Summary {
     // does, because on a machine nobody here can boot the two readings a person
     // needs to tell apart are "refused, and here is the register value that did
     // it" and "never got that far".
-    if context != 32 || scratchpads != 0 {
-        let mut text = abi::fmt::Buf::new();
-        text.push_str("xhci: DEFECT, declared contexts ")
-            .push_u64(context as u64)
-            .push_str(" bytes each and scratchpad buffers ")
-            .push_u64(scratchpads as u64)
-            .push_str("; this driver lays out 32-byte contexts and sets up no scratchpads, so nothing is driven\n");
-        line(text.as_str().as_bytes());
-        return nothing;
-    }
+    // Both are laid out now, so there is nothing to refuse here; what is left
+    // is to say which layout this boot is using, because the two sizes put every
+    // context at a different offset and a log that does not say which one is in
+    // use cannot be compared with the specification.
+    let mut text = abi::fmt::Buf::new();
+    text.push_str("xhci: laying out ")
+        .push_u64(context as u64)
+        .push_str("-byte contexts, endpoint one in at ")
+        .push_u64(usb::controller::endpoint_context(context, 3) as u64)
+        .push_str(", scratchpad buffers ")
+        .push_u64(scratchpads as u64)
+        .push_str("\n");
+    line(text.as_str().as_bytes());
     if hccparams1 & (1 << 16) != 0 {
         let mut offset = ((hccparams1 >> 16) & 0xffff) as usize * 4;
         let mut guard = 0;
@@ -554,7 +561,7 @@ pub fn probe(bar: u64) -> Summary {
     // written at the top of `Rings` and the doorbell below is what makes the
     // write visible: a TRB written after the doorbell is a TRB the controller
     // never sees.
-    if let Some(mut rings) = Rings::new() {
+    if let Some(mut rings) = Rings::new(context) {
         let doorbell_array = (registers.read(DBOFF) & !3) as usize;
         let runtime = (registers.read(RTSOFF) & !0x1f) as usize;
         // The event ring's one owner, set before the first command can produce
@@ -579,6 +586,40 @@ pub fn probe(bar: u64) -> Summary {
         // The command ring: its physical address with the ring cycle state
         // set, so the controller knows the first TRB is valid.
         registers.write64(caplength + CRCR, (rings.command as u64) | 1);
+        // The scratchpad buffers, if the controller wants any: an array of
+        // one address per buffer, page-aligned, whose address goes in the
+        // device context array's entry zero. A controller that asks for them
+        // and is handed none faults on its first command, and the fault reads
+        // as a parameter error from a controller that is working.
+        if scratchpads > 0 {
+            let bytes = usb::controller::scratchpad_array_bytes(scratchpads);
+            let pages = (bytes + 4095) / 4096;
+            let array = match crate::memory::user_frames_contiguous(pages) {
+                Ok(array) => array,
+                Err(_) => {
+                    line(b"xhci: DEFECT, no memory for the scratchpad array\n");
+                    return nothing;
+                }
+            };
+            for index in 0..scratchpads as usize {
+                let buffer = match crate::memory::user_frames_contiguous(1) {
+                    Ok(buffer) => buffer,
+                    Err(_) => {
+                        line(b"xhci: DEFECT, no memory for a scratchpad buffer\n");
+                        return nothing;
+                    }
+                };
+                write64(array, index * 8, buffer as u64);
+            }
+            write64(rings.contexts, 0, array as u64);
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("xhci: ")
+                .push_u64(scratchpads as u64)
+                .push_str(" scratchpad buffers set up, array at 0x")
+                .push_hex(array as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
         registers.write64(caplength + DCBAAP, rings.contexts as u64);
         // How many slots the host will use. Two, not one: a machine with a stick
         // and a keyboard needs a device slot for each, and a slot count of one
@@ -819,16 +860,18 @@ fn address_device(
 
     // The input context: what to add (slot and endpoint zero), then the slot
     // context and the endpoint context themselves.
+    let slot_at = usb::controller::context_at(rings.context, 1);
+    let zero_at = usb::controller::context_at(rings.context, 2);
     write32(device.input, 4, 0b11);
     // Slot context: one context entry, this speed, this root hub port.
-    write32(device.input, 32, (1 << 27) | (speed << 20));
-    write32(device.input, 36, port << 16);
+    write32(device.input, slot_at, (1 << 27) | (speed << 20));
+    write32(device.input, slot_at + 4, port << 16);
     // Endpoint zero: control, 64-byte packets, three retries, dequeue pointer
     // at the start of the transfer ring with the cycle state set.
-    write32(device.input, 64, 64 << 16);
-    write32(device.input, 68, (3 << 1) | (4 << 3));
-    write64(device.input, 72, (device.transfer as u64) | 1);
-    write32(device.input, 80, 8);
+    write32(device.input, zero_at, 64 << 16);
+    write32(device.input, zero_at + 4, (3 << 1) | (4 << 3));
+    write64(device.input, zero_at + 8, (device.transfer as u64) | 1);
+    write32(device.input, zero_at + 16, 8);
 
     // The slot the controller gave us goes in the command's slot field: an
     // Address Device with slot zero is a command about no device, and the
@@ -1190,13 +1233,14 @@ fn configure_endpoint(
     // used to be written from scratch with the speed and the port and nothing
     // else, so the address was zero and the endpoint the command configured came
     // back in state zero, disabled, with the command reporting success.
+    let slot_at = usb::controller::context_at(rings.context, 1);
     let context = crate::memory::read_word(rings.contexts + 8 * slot as usize) as usize;
     for dword in 0..8 {
         let value = crate::memory::read_word(context + dword * 4) as u32;
-        write32(input, 32 + dword * 4, value);
+        write32(input, slot_at + dword * 4, value);
     }
-    let entries = (crate::memory::read_word(input + 32) as u32 & !(0x1f << 27)) | (2 << 27);
-    write32(input, 32, entries);
+    let entries = (crate::memory::read_word(input + slot_at) as u32 & !(0x1f << 27)) | (2 << 27);
+    write32(input, slot_at, entries);
     // Endpoint one: interrupt IN, eight-byte packets, interval 7, three
     // retries, dequeue pointer at the start of its ring with the cycle state
     // set. Endpoint type 7 is interrupt IN; the interval lives in bits 16-23
@@ -1208,10 +1252,11 @@ fn configure_endpoint(
     // controller configured an OUT endpoint and the reports the keyboard sent had
     // nowhere to land - the endpoint was configured, the command succeeded, and
     // the device context's endpoint one IN stayed zero.
-    write32(input, 128, 8 << 16);
-    write32(input, 132, (3 << 1) | (7 << 3) | (7 << 16));
-    write64(input, 136, (endpoint_ring as u64) | 1);
-    write32(input, 144, 8);
+    let one_at = usb::controller::endpoint_context(rings.context, 3);
+    write32(input, one_at, 8 << 16);
+    write32(input, one_at + 4, (3 << 1) | (7 << 3) | (7 << 16));
+    write64(input, one_at + 8, (endpoint_ring as u64) | 1);
+    write32(input, one_at + 16, 8);
 
     rings.push_command_for(input as u64, 0, TRB_CONFIGURE_ENDPOINT, slot);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
