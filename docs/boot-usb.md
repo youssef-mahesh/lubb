@@ -85,6 +85,27 @@ holding three files:
 It is a raw image of a whole disk, which is why it is written to the stick
 byte for byte rather than copied onto it.
 
+## Writing it on Linux, with dd
+
+`lsblk` first, and read it twice: the stick is the whole device (`/dev/sdb`),
+not a partition on it (`/dev/sdb1`). `dd` to a partition writes a disk image
+into a filesystem and produces a stick that does not boot; `dd` to the wrong
+device erases that device.
+
+    lsblk -o NAME,SIZE,MODEL,TRAN
+    sudo dd if=build/lubb-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
+    sync
+
+`of=` takes the whole device. Nothing else on that device survives.
+
+Check the write before trusting it: read the first 64 MiB back and compare with
+the file.
+
+    sudo dd if=/dev/sdX of=/tmp/readback.img bs=4M count=16 status=none
+    sha256sum build/lubb-usb.img /tmp/readback.img
+
+The two hashes are equal when the write is what the file was.
+
 ## Writing it on Windows, with Rufus
 
 1. Download Rufus from <https://rufus.ie>. Take the portable version if you do
