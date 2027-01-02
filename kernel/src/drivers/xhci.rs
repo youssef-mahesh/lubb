@@ -37,7 +37,6 @@ const PORT_RESET: u32 = 1 << 4;
 const PORT_CHANGE_RESET: u32 = 1 << 21;
 /// The bits of PORTSC a driver may write. The status bits are read only, and
 /// the change bits are write-one-to-clear, so they go back as zero.
-const PORT_WRITE_KEEP: u32 = (0x7ff << 16) | (1 << 9) | (0xf << 5) | PORT_RESET;
 
 /// Capability registers: where the doorbell array and the runtime register
 /// set begin, both as offsets from the start of the block.
@@ -368,6 +367,11 @@ pub fn probe(bar: u64) -> Summary {
     let params1 = registers.read(0x04);
     let slots = (params1 & 0xff) as usize;
     let ports = ((params1 >> 24) & 0xff) as usize;
+    // Bit 3 says whether the ports are switched on by software. A machine whose
+    // firmware left them off reads every port as empty until this driver writes
+    // the power bit, and an empty port is not a fault - it is a port nobody has
+    // powered yet.
+    let port_power_control = params1 & (1 << 3) != 0;
 
     // Stop the controller if the firmware left it running: a reset while it is
     // running is undefined, and the halted bit is how it says it has stopped.
@@ -475,6 +479,38 @@ pub fn probe(bar: u64) -> Summary {
         }
     }
 
+    // Power, before anything is read as a fault: a port with no power has no
+    // device whatever its connect bit says, and on a real machine the firmware
+    // often leaves the ports off. The wait is bounded in milliseconds and says
+    // what it saw, so a port that never comes up is evidence rather than a
+    // silence.
+    if port_power_control {
+        for index in 0..ports {
+            let offset = caplength + PORT_BASE + index * PORT_STRIDE;
+            let port = registers.read(offset);
+            if port & usb::controller::PP != 0 {
+                continue;
+            }
+            registers.write(offset, usb::controller::power_on(port));
+            let started = crate::machine::millis();
+            let mut state = registers.read(offset);
+            while state & usb::controller::PP == 0
+                && crate::machine::millis().saturating_sub(started) < 100
+            {
+                state = registers.read(offset);
+            }
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("xhci: port ")
+                .push_u64(index as u64 + 1)
+                .push_str(" powered after ")
+                .push_u64(crate::machine::millis().saturating_sub(started))
+                .push_str(" ms, portsc 0x")
+                .push_hex(state as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+    }
+
     // Reset every port that has a device and is not enabled. This is what
     // moves a port out of polling and into enabled, and it is the step before a
     // slot can be addressed. The reset is done when the port says so - the
@@ -486,7 +522,7 @@ pub fn probe(bar: u64) -> Summary {
         if port & PORT_CONNECTED == 0 || port & PORT_ENABLED != 0 {
             continue;
         }
-        registers.write(offset, (port & PORT_WRITE_KEEP) | PORT_RESET);
+        registers.write(offset, usb::controller::write_value(port, PORT_RESET));
         let mut polls = 0u32;
         let mut state = 0u32;
         while polls < 200_000 {
@@ -513,7 +549,7 @@ pub fn probe(bar: u64) -> Summary {
         line(text.as_str().as_bytes());
         // Clear the change bit, or the next read thinks the port just changed.
         if state & PORT_CHANGE_RESET != 0 {
-            registers.write(offset, (state & PORT_WRITE_KEEP) | PORT_CHANGE_RESET);
+            registers.write(offset, usb::controller::write_value(state, PORT_CHANGE_RESET));
         }
     }
 
@@ -548,6 +584,9 @@ pub fn probe(bar: u64) -> Summary {
             .push_hex(port as u64)
             .push_str("\n");
         line(text.as_str().as_bytes());
+        // Acknowledged after it is printed, never before: the change bits are
+        // what the log is evidence of.
+        registers.write(offset, usb::controller::clear_changes(port));
     }
     let mut text = abi::fmt::Buf::new();
     text.push_str("xhci: ")

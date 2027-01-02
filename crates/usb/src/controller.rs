@@ -150,6 +150,24 @@ pub fn write_value(state: u32, set: u32) -> u32 {
     (state & KEEP) | set
 }
 
+/// The port change bits: write a one to a bit to say the change has been seen.
+/// A driver that never clears them reads a port that has "just changed" for the
+/// rest of the boot, and a port whose change bit is set is a port a controller
+/// may refuse to reset again.
+pub const CHANGES: u32 = (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 18) | (1 << 17);
+
+/// A write that turns the port's power on and changes nothing else.
+pub fn power_on(state: u32) -> u32 {
+    write_value(state, PP)
+}
+
+/// A write that acknowledges every change bit and leaves the port's state
+/// alone: no reset, no power change, and above all no one in the enable bit,
+/// where a one disables the port.
+pub fn clear_changes(state: u32) -> u32 {
+    write_value(state, CHANGES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +287,26 @@ mod tests {
         // zero changes nothing. Keeping it would only hide which bits of the
         // word a write is allowed to mean anything in.
         assert_eq!(value & (0xf << SPEED_SHIFT), 0);
+    }
+
+    #[test]
+    fn powering_a_port_changes_only_its_power() {
+        let state = CCS | (3 << SPEED_SHIFT);
+        let value = power_on(state);
+        assert_eq!(value & PP, PP);
+        assert_eq!(value & PED, 0);
+        assert_eq!(value & PR, 0);
+        assert_eq!(value & CHANGES, 0);
+    }
+
+    #[test]
+    fn clearing_the_change_bits_acknowledges_every_one_and_disables_nothing() {
+        let state = CCS | PP | PED | PRC | (1 << 17) | (1 << 23) | (4 << SPEED_SHIFT);
+        let value = clear_changes(state);
+        assert_eq!(value & CHANGES, CHANGES, "each change bit is written one");
+        assert_eq!(value & PED, 0, "a one in PED disables the port");
+        assert_eq!(value & PR, 0, "a one in PR would reset it again");
+        assert_eq!(value & PP, PP, "the power state is kept as it was");
     }
 
     #[test]
