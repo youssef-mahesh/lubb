@@ -4,6 +4,21 @@ This is the shortest path from this repository to the desktop appearing on a
 real machine. It is one file, one program to write it, and one setting in the
 firmware.
 
+## Testing a disk image under QEMU
+
+`-drive file=image,format=raw,media=disk,index=0` does **not** put a disk on an
+AHCI port on this QEMU: port 0 reports "no device" and the only device on the
+controller is the DVD-ROM, so a driver bug that mixes the two up stays hidden.
+Attach it explicitly:
+
+    -drive if=none,id=d0,format=raw,file=image.img \
+    -device ide-hd,drive=d0,bus=ide.0
+
+Measured on 2 January 2027: with `media=disk,index=0` the kernel saw one device
+on port 2 with signature 0xeb140101 (the optical drive) and no volume mounted;
+with the two lines above it saw the drive on port 0, read the model
+`QEMU HARDDISK`, and mounted 124990 clusters of 512 bytes.
+
 **Read the last section before you boot it.** The desktop appears and its clock
 ticks, and nothing responds to the keyboard or the mouse yet, because there is
 no USB driver. That is expected, not a crash.

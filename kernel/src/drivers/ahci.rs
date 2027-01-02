@@ -137,6 +137,16 @@ pub fn probe(bar: u64, size: u64) {
     // system boots from and is never written to; a second disk is the scratch
     // volume the destructive tests use.
     let mut disk_number = 0u64;
+    /* The rule, checked every boot: a drive must be a disk and an ATAPI device
+     * must not be. A function this small is exactly the kind that gets "tidied"
+     * back into a mask, and the symptom - an optical drive asked for its
+     * geometry - looks like a broken disk, not like a wrong comparison. */
+    if is_disk(0x0000_0101) && !is_disk(0xeb14_0101) {
+        line(b"ahci: the signature rule holds: a drive is a disk, an ATAPI device is not\n");
+    } else {
+        line(b"ahci: DEFECT, the signature rule is wrong\n");
+    }
+
     // Every implemented port, and what is attached to it. The signature is the
     // controller's own answer, not a guess from the presence of a device.
     for index in 0..32usize {
@@ -171,7 +181,7 @@ pub fn probe(bar: u64, size: u64) {
          * The signatures are the AHCI specification's, PxSIG: 0x00000101 is a
          * drive, 0xeb140101 a SATAPI device, 0xc33c0101 an enclosure and
          * 0x96690101 a port multiplier. */
-        if detection == 3 && signature == 0x0000_0101 {
+        if detection == 3 && is_disk(signature) {
             bring_up(&read, window, index);
             read_disk(window, index, disk_number);
             disk_number += 1;
@@ -180,6 +190,19 @@ pub fn probe(bar: u64, size: u64) {
         }
     }
     let _ = (GHC, IS);
+}
+
+/// Whether a port's PxSIG says a disk.
+///
+/// The whole thirty-two bits, and that is the point: the low half of an ATAPI
+/// device's signature is 0x0101, exactly the low half of a drive's, so a mask
+/// of 0xffff turns an optical drive into a disk. That mistake cost three days
+/// of a volume that would not mount and is checked on every boot below.
+/// The values are the AHCI specification's, PxSIG: 0x00000101 a drive,
+/// 0xeb140101 a SATAPI device, 0xc33c0101 an enclosure, 0x96690101 a port
+/// multiplier.
+pub fn is_disk(signature: u32) -> bool {
+    signature == 0x0000_0101
 }
 
 /// Takes a port through a reset and waits for the device to be ready.
