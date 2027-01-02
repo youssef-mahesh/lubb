@@ -150,13 +150,13 @@ pub fn probe(bar: u64, size: u64) {
         // of it.
         let status = read(at + 0x28);
         let detection = status & 0xf;
-        let signature = read(at + PORT_SIG) & 0xffff;
+        let signature = read(at + PORT_SIG);
         let mut text = abi::fmt::Buf::new();
         text.push_str("ahci: port ")
             .push_u64(index as u64)
             .push_str(" ");
         if detection == 3 {
-            text.push_str("device, signature ")
+            text.push_str("device, full signature ")
                 .push_hex(signature as u64);
         } else {
             text.push_str("no device, detection ")
@@ -164,10 +164,19 @@ pub fn probe(bar: u64, size: u64) {
         }
         text.push_str("\n");
         line(text.as_str().as_bytes());
-        if detection == 3 {
+        /* Only a SATA drive is a disk. An optical drive answers the same port
+         * with the ATAPI signature 0xeb140101, and it ABORTS IDENTIFY DEVICE -
+         * so treating it as a disk is a defect that looks exactly like a broken
+         * disk: the command comes back with ABRT and the volume never mounts.
+         * The signatures are the AHCI specification's, PxSIG: 0x00000101 is a
+         * drive, 0xeb140101 a SATAPI device, 0xc33c0101 an enclosure and
+         * 0x96690101 a port multiplier. */
+        if detection == 3 && signature == 0x0000_0101 {
             bring_up(&read, window, index);
             read_disk(window, index, disk_number);
             disk_number += 1;
+        } else if detection == 3 {
+            line(b"ahci: a device that is not a disk, left alone\n");
         }
     }
     let _ = (GHC, IS);
@@ -294,6 +303,37 @@ fn run_bytes(command: &Command, slot: usize, fis: &[u8; 20], bytes: usize) -> bo
     let read = |offset: usize| -> u32 {
         unsafe { core::ptr::read_volatile((command.window + offset) as *const u32) }
     };
+    /* What the controller is about to fetch, read through a cache-off window
+     * BEFORE the command is issued: the header's four dwords and the PRDT's
+     * four. After completion these fields may be cleared by the controller, so
+     * only this read says what was actually issued. */
+    if slot == 1 {
+        if let Ok(list_window) = crate::memory::map_mmio(command.list, 1) {
+            if let Ok(table_window) = crate::memory::map_mmio(command.table, 1) {
+                let mut text = abi::fmt::Buf::new();
+                text.push_str("ahci: before issue, header");
+                for word in 0..4 {
+                    let value = unsafe {
+                        core::ptr::read_volatile(
+                            (list_window + slot * 32 + word * 4) as *const u32,
+                        )
+                    };
+                    text.push_str(" ").push_hex(value as u64);
+                }
+                text.push_str(", prdt");
+                for word in 0..4 {
+                    let value = unsafe {
+                        core::ptr::read_volatile((table_window + 0x80 + word * 4) as *const u32)
+                    };
+                    text.push_str(" ").push_hex(value as u64);
+                }
+                text.push_str(", ci before ");
+                text.push_hex(read(ci) as u64);
+                text.push_str("\n");
+                line(text.as_str().as_bytes());
+            }
+        }
+    }
     write(ci, 1 << slot);
     let mut polls = 0u32;
     while polls < 2_000_000 {
@@ -1342,6 +1382,132 @@ pub fn read_disk(window: usize, index: usize, disk_number: u64) {
         port,
         window,
     };
+
+    /* The control the parent asked for, and the one that splits the fault:
+     * a plain READ of sector 0 before IDENTIFY. If this succeeds the port, the
+     * command list, the table and the PRDT are all right and the fault is in
+     * the IDENTIFY FIS alone; if it aborts too, the port setup is the fault and
+     * rewriting the FIS would be wasted work. */
+    {
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: clb ")
+            .push_hex(read(port + PORT_CLB) as u64)
+            .push_str(" fb ")
+            .push_hex(read(port + PORT_FB) as u64)
+            .push_str(" list ")
+            .push_hex(list as u64)
+            .push_str(" table ")
+            .push_hex(table as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+        /* The port's own state, decoded, and the latched errors cleared before
+         * anything is issued: a fatal interface error left over from a previous
+         * attempt makes every later command fail on a port that is otherwise
+         * fine, and it looks exactly like a fresh fault. PxCMD bits are the
+         * AHCI specification's: 0 ST, 4 FRE, 14 FR, 15 CR. */
+        {
+            let command_register = read(port + PORT_CMD);
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("ahci: cmd ")
+                .push_hex(command_register as u64)
+                .push_str(" st ")
+                .push_u64((command_register & 1) as u64)
+                .push_str(" fre ")
+                .push_u64(((command_register >> 4) & 1) as u64)
+                .push_str(" fr ")
+                .push_u64(((command_register >> 14) & 1) as u64)
+                .push_str(" cr ")
+                .push_u64(((command_register >> 15) & 1) as u64)
+                .push_str(" serr ")
+                .push_hex(read(port + PORT_SERR) as u64)
+                .push_str(" is ")
+                .push_hex(read(port + PORT_IS) as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+        /* The memory test, with no device involved: a pattern through the same
+         * write32 the command header goes through, flushed the same way, read
+         * back the same way. If the whole pattern survives, the frame path is
+         * sound and something else changed the header; if only the low byte
+         * survives, the fault is in the store and not in the HBA. */
+        {
+            write32(command.list + 32, 0, 0xdead_beef);
+            crate::memory::flush_lines(command.list + 32, 4);
+            let back = unsafe {
+                core::ptr::read_volatile(crate::memory::direct(command.list + 32) as *const u32)
+            };
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("ahci: memory test wrote 0xdeadbeef read ")
+                .push_hex(back as u64)
+                .push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+        write(port + PORT_IS, 0xffff_ffff);
+        write(port + PORT_SERR, 0xffff_ffff);
+        let read_ok = read_lba(&command, 1, 0);
+        /* What the controller would read: the header and the FIS as they lie in
+         * memory after the write, read back through the direct map. If these
+         * are not the bytes that were written, the fault is memory and not the
+         * device. */
+        {
+            let mut text = abi::fmt::Buf::new();
+            text.push_str("ahci: data ")
+                .push_hex(command.data as u64)
+                .push_str(" sact ")
+                .push_hex(read(port + 0x34) as u64)
+                .push_str(" header");
+            for word in 0..4 {
+                let value = unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(command.list + 32 + word * 4))
+                };
+                text.push_str(" ").push_hex(value as u64);
+            }
+            text.push_str(" fis");
+            for word in 0..5 {
+                let value = unsafe {
+                    core::ptr::read_volatile(crate::memory::direct(command.table + word * 4))
+                };
+                text.push_str(" ").push_hex(value as u64);
+            }
+            text.push_str("\n");
+            line(text.as_str().as_bytes());
+        }
+        /* Read the frame through a cache-off window, not through the direct
+         * map: the HBA wrote it by DMA, which does not touch the CPU's cache,
+         * and the pattern written before the command is still in that cache.
+         * Reading through the direct map returns the pattern whether the device
+         * answered or not - which is what made this look like a command that
+         * never ran. */
+        let mut first = 0u32;
+        let mut first_mmio = 0u32;
+        for byte in 0..4 {
+            first |= (unsafe {
+                core::ptr::read_volatile(crate::memory::direct(command.data + byte))
+            } as u32)
+                << (byte * 8);
+        }
+        if let Ok(window_data) = crate::memory::map_mmio(command.data, 1) {
+            for byte in 0..4 {
+                first_mmio |= (unsafe {
+                    core::ptr::read_volatile((window_data + byte) as *const u8)
+                } as u32)
+                    << (byte * 8);
+            }
+        }
+        let mut text = abi::fmt::Buf::new();
+        text.push_str("ahci: read of sector 0 before identify ")
+            .push_u64(read_ok as u64)
+            .push_str(", first word ")
+            .push_hex(first as u64)
+            .push_str(" through a cache-off window ")
+            .push_hex(first_mmio as u64)
+            .push_str(", tfd ")
+            .push_hex(read(port + PORT_TFD) as u64)
+            .push_str(", serr ")
+            .push_hex(read(port + PORT_SERR) as u64)
+            .push_str("\n");
+        line(text.as_str().as_bytes());
+    }
 
     // IDENTIFY DEVICE: command 0xec, no address, no count.
     // The port, as the controller has it after being started: a command issued

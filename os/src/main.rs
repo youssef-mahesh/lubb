@@ -734,6 +734,7 @@ fn fixture_tests() {
     capability_cost_check();
     security_tests();
     persistence_test();
+    names_test();
     let names: [&[u8]; 8] = [
         b"FIXEMPTY.BIN",
         b"FIX1.BIN",
@@ -889,6 +890,32 @@ fn capability_checks() {
 /// the disk, and the volume on it, is the only place the content can be. The
 /// image on the host is checked with mtools after the boot, which is the check
 /// that does not come from the code that wrote it.
+/// What the reader makes of names that are not 8.3, and of a file inside a
+/// directory.
+///
+/// Three names for the same 56 bytes on the volume: an 8.3 name at the root,
+/// the same file written with a long name, and the long name inside a
+/// subdirectory. The first is the control - if it does not open, the volume is
+/// not mounted and the other two say nothing. Today the second and third are
+/// refused when the name is parsed, before the disk is touched, and the error
+/// numbers printed here are the "before" of the measurement.
+fn names_test() {
+    for (label, name) in [
+        ("fs: 8.3 name at the root, bytes ", &b"LONGNAME.TXT"[..]),
+        ("fs: long name at the root, error ", &b"a long name.txt"[..]),
+        ("fs: long name in a directory, error ", &b"SUB/a long name.txt"[..]),
+    ] {
+        match kernel::files::open(name) {
+            Ok(mut file) => {
+                let mut buffer = [0u8; 96];
+                let got = kernel::files::read(&mut file, &mut buffer);
+                kernel::memory::print_line(label, got as usize, "");
+            }
+            Err(error) => kernel::memory::print_line(label, error as usize, ""),
+        }
+    }
+}
+
 fn persistence_test() {
     const NAME: &[u8] = b"WRITTEST.TXT";
     const CONTENT: &[u8] = b"lubb wrote this sector by sector\n";
